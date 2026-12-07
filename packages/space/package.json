@@ -12,8 +12,23 @@
       "default": "./dist/index.js"
     }
   },
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "dependencies": {
-    "@megabrain/contracts": "workspace:*"
+    "@aws-sdk/client-s3": "^3.1185.0",
+    "@aws-sdk/s3-request-presigner": "^3.1185.0",
+    "@megabrain/auth": "workspace:*",
+    "@megabrain/contracts": "workspace:*",
+    "fastify": "^5.12.8",
+    "pg": "^8.23.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@megabrain/cortex-stub": "workspace:*",
+    "@types/pg": "^8.23.1"
+  },
+  "scripts": {
+    "build:sql": "mkdir -p dist/migrations && cp src/migrations/*.sql dist/migrations/"
   }
 }

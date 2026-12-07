@@ -7,7 +7,7 @@
     "node": ">=22.12"
   },
   "scripts": {
-    "build": "tsc -b",
+    "build": "tsc -b && pnpm --filter @megabrain/space build:sql",
     "clean": "tsc -b --clean",
     "typecheck": "tsc -b",
     "lint": "eslint . && redocly lint docs/api/space.openapi.json",
