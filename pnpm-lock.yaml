@@ -53,6 +53,24 @@ importers:
         specifier: workspace:*
         version: link:../contracts
 
+  packages/worker:
+    dependencies:
+      '@megabrain/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@megabrain/workflows':
+        specifier: workspace:*
+        version: link:../workflows
+      '@temporalio/client':
+        specifier: 1.27.0
+        version: 1.27.0(long@5.3.2)(protobufjs@8.8.1)
+      '@temporalio/common':
+        specifier: 1.27.0
+        version: 1.27.0(long@5.3.2)(protobufjs@8.8.1)
+      '@temporalio/worker':
+        specifier: 1.27.0
+        version: 1.27.0(long@5.3.2)(protobufjs@8.8.1)
+
   packages/workflows:
     dependencies:
       '@megabrain/contracts':

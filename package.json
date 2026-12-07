@@ -11,12 +11,13 @@
     "clean": "tsc -b --clean",
     "typecheck": "tsc -b",
     "lint": "eslint .",
-    "test": "vitest run",
+    "test": "vitest run --project unit",
     "check": "pnpm build && pnpm lint && pnpm test",
     "stand:up": "infra/stand/scripts/up.sh",
     "stand:check": "infra/stand/scripts/check.sh",
     "stand:down": "docker compose --env-file infra/stand/.env -f infra/stand/compose.yaml down",
-    "stand:reset": "docker compose --env-file infra/stand/.env -f infra/stand/compose.yaml down -v"
+    "stand:reset": "docker compose --env-file infra/stand/.env -f infra/stand/compose.yaml down -v",
+    "test:int": "vitest run --project integration"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.0",

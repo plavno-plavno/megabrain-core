@@ -1,0 +1,10 @@
+export { DEPLOYMENTS, isWorkerRole, type DeploymentSpec, type WorkerRole } from "./deployments.js";
+export { ConfigError, loadWorkerConfig, type WorkerConfig } from "./config.js";
+export { createWorkflowWorker, type CreateWorkflowWorkerOptions } from "./create-worker.js";
+export {
+  countRunningOnVersion,
+  runningOnVersionQuery,
+  setCurrentDeploymentVersion,
+  waitForDeploymentVersion,
+  wakeWorkflowsOnVersion,
+} from "./deployment-admin.js";

@@ -5,3 +5,12 @@ export const PACKAGE_NAME = "@megabrain/workflows";
 export const workflowsPath = new URL("./workflows/index.js", import.meta.url).pathname;
 
 export type { PingResult } from "./workflows/ping.js";
+export {
+  addPendingSignal,
+  probeStateQuery,
+  resolvePendingSignal,
+  stopSignal,
+  wakeSignal,
+  VERSION_PROBE_STATE_FORMAT,
+  type VersionProbeState,
+} from "./workflows/version-probe.js";

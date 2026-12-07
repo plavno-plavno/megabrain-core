@@ -1,0 +1,33 @@
+{
+  "name": "@megabrain/worker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Процессы воркеров Temporal: развёртывания harness и фермы, очереди инструментов",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "megabrain-worker": "./dist/main.js",
+    "megabrain-rollout": "./dist/rollout-cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "start": "node dist/main.js",
+    "rollout": "node dist/rollout-cli.js"
+  },
+  "dependencies": {
+    "@megabrain/contracts": "workspace:*",
+    "@megabrain/workflows": "workspace:*",
+    "@temporalio/client": "1.27.0",
+    "@temporalio/common": "1.27.0",
+    "@temporalio/worker": "1.27.0"
+  }
+}
