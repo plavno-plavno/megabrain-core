@@ -1,0 +1,237 @@
+import { ApplicationFailure } from "@temporalio/common";
+import { MockActivityEnvironment } from "@temporalio/testing";
+import { describe, expect, it, vi } from "vitest";
+import { RunRevokedError } from "@megabrain/auth";
+import { MemoryBlobStore } from "../blob/store.js";
+import { createToolActivities, RUN_REVOKED_ERROR_TYPE } from "./execute.js";
+import { redactSecrets } from "./redact.js";
+import { ToolError, type ToolHandler } from "./types.js";
+
+const baseInput = {
+  runId: "run-1",
+  workflowId: "harness/acme/user:42",
+  toolCallId: "c1",
+  tool: "mcp:erp/po.create",
+  input: { qty: 1 },
+  tenant: "acme",
+  userId: "user:42",
+  agentId: "supplier-monitor",
+};
+
+function makePermissions(allowed: Set<string>) {
+  return { get: async () => ({ allows: (k: string) => allowed.has(k) }) };
+}
+
+describe("tool-execution: Повтор после сбоя воркера", () => {
+  it("handler получает idempotencyKey и повторный вызов с тем же ключом не повторяет эффект", async () => {
+    const store = new Map<string, unknown>();
+    let calls = 0;
+    const handler: ToolHandler = {
+      name: "mcp:erp",
+      execute: vi.fn(async (_key, _input, ctx) => {
+        calls += 1;
+        if (!store.has(ctx.idempotencyKey)) {
+          store.set(ctx.idempotencyKey, { result: calls });
+        }
+        return store.get(ctx.idempotencyKey);
+      }),
+    };
+    const acts = createToolActivities({
+      handlers: [handler],
+      permissions: makePermissions(new Set(["mcp:erp/po.create"])),
+      blobs: new MemoryBlobStore(),
+    });
+    const env = new MockActivityEnvironment();
+    const r1 = await env.run(acts.executeTool, baseInput);
+    const r2 = await env.run(acts.executeTool, baseInput);
+    expect(handler.execute).toHaveBeenCalledTimes(2);
+    const firstCtx = handler.execute.mock.calls[0]?.[2];
+    expect(firstCtx?.idempotencyKey).toBe("harness/acme/user:42/c1");
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+    if (r1.ok && r2.ok) {
+      expect(r1.output).toEqual(r2.output);
+    }
+  });
+});
+
+describe("run-authorization: Инструмент вне токена", () => {
+  it("инструмент вне разрешённого списка -> denied, handler не вызывается", async () => {
+    const handler: ToolHandler = {
+      name: "mcp:erp",
+      execute: vi.fn(async () => ({ ok: true })),
+    };
+    const acts = createToolActivities({
+      handlers: [handler],
+      permissions: makePermissions(new Set()),
+      blobs: new MemoryBlobStore(),
+    });
+    const env = new MockActivityEnvironment();
+    const outcome = await env.run(acts.executeTool, baseInput);
+    expect(outcome).toEqual({ ok: false, error: { code: "denied", message: "tool mcp:erp/po.create is not allowed for this run" } });
+    expect(handler.execute).not.toHaveBeenCalled();
+  });
+});
+
+describe("run-authorization: Отказ в продлении", () => {
+  it("отозванные полномочия -> ApplicationFailure типа RunRevoked nonRetryable", async () => {
+    const handler: ToolHandler = {
+      name: "mcp:erp",
+      execute: vi.fn(async () => ({ ok: true })),
+    };
+    const acts = createToolActivities({
+      handlers: [handler],
+      permissions: {
+        get: async () => {
+          throw new RunRevokedError("run-1", "user_disabled");
+        },
+      },
+      blobs: new MemoryBlobStore(),
+    });
+    const env = new MockActivityEnvironment();
+    await expect(env.run(acts.executeTool, baseInput)).rejects.toSatisfy((e: unknown) => {
+      return e instanceof ApplicationFailure && e.type === RUN_REVOKED_ERROR_TYPE && e.nonRetryable === true;
+    });
+  });
+});
+
+describe("tool-execution: Запрошена несуществующая версия", () => {
+  it("неизвестный инструмент -> tool_unavailable", async () => {
+    const acts = createToolActivities({
+      handlers: [],
+      permissions: makePermissions(new Set(["unknown.tool@1"])),
+      blobs: new MemoryBlobStore(),
+    });
+    const env = new MockActivityEnvironment();
+    const outcome = await env.run(acts.executeTool, { ...baseInput, tool: "unknown.tool@1" });
+    expect(outcome).toMatchObject({ ok: false, error: { code: "tool_unavailable" } });
+  });
+
+  it("mcp подключение без обработчика -> tool_unavailable", async () => {
+    const acts = createToolActivities({
+      handlers: [],
+      permissions: makePermissions(new Set(["mcp:crm/x"])),
+      blobs: new MemoryBlobStore(),
+    });
+    const env = new MockActivityEnvironment();
+    const outcome = await env.run(acts.executeTool, { ...baseInput, tool: "mcp:crm/x" });
+    expect(outcome).toMatchObject({ ok: false, error: { code: "tool_unavailable" } });
+  });
+});
+
+describe("tool-execution: Небольшой результат", () => {
+  it("результат меньше порога возвращается как output", async () => {
+    const handler: ToolHandler = {
+      name: "mcp:erp",
+      execute: vi.fn(async () => ({ qty: 5 })),
+    };
+    const acts = createToolActivities({
+      handlers: [handler],
+      permissions: makePermissions(new Set(["mcp:erp/po.create"])),
+      blobs: new MemoryBlobStore(),
+    });
+    const env = new MockActivityEnvironment();
+    const outcome = await env.run(acts.executeTool, baseInput);
+    expect(outcome).toEqual({ ok: true, output: { qty: 5 } });
+  });
+});
+
+describe("tool-execution: Большая страница", () => {
+  it("результат больше порога уходит в blob, в ответе ref/summary/size без output", async () => {
+    const blobs = new MemoryBlobStore();
+    const handler: ToolHandler = {
+      name: "mcp:erp",
+      execute: vi.fn(async () => ({ text: "x".repeat(5000) })),
+    };
+    const acts = createToolActivities({
+      handlers: [handler],
+      permissions: makePermissions(new Set(["mcp:erp/po.create"])),
+      blobs,
+      largeResultBytes: 100,
+      summaryChars: 50,
+    });
+    const env = new MockActivityEnvironment();
+    const outcome = await env.run(acts.executeTool, baseInput);
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) throw new Error("expected ok");
+    expect("output" in outcome).toBe(false);
+    expect(outcome.ref).toBeDefined();
+    expect(outcome.ref.startsWith("blob://results/")).toBe(true);
+    expect(outcome.summary.length).toBeLessThanOrEqual(50);
+    expect(outcome.size).toBeGreaterThan(100);
+    const stored = await blobs.getText(outcome.ref);
+    expect(JSON.parse(stored)).toEqual({ text: "x".repeat(5000) });
+  });
+});
+
+describe("tool-execution: Ошибка внешней системы содержит секрет", () => {
+  it("ToolError: код сохраняется, сообщение маскируется", async () => {
+    const handler: ToolHandler = {
+      name: "mcp:erp",
+      execute: vi.fn(async () => {
+        throw new ToolError("upstream", "auth failed for SuperSecret123");
+      }),
+    };
+    const acts = createToolActivities({
+      handlers: [handler],
+      permissions: makePermissions(new Set(["mcp:erp/po.create"])),
+      blobs: new MemoryBlobStore(),
+      secrets: () => ["SuperSecret123"],
+    });
+    const env = new MockActivityEnvironment();
+    const outcome = await env.run(acts.executeTool, baseInput);
+    expect(outcome).toMatchObject({ ok: false, error: { code: "upstream" } });
+    if (!outcome.ok) {
+      expect(outcome.error.message).not.toContain("SuperSecret123");
+      expect(outcome.error.message).toContain("[secret]");
+    }
+  });
+
+  it("результат с секретом маскируется в JSON", async () => {
+    const handler: ToolHandler = {
+      name: "mcp:erp",
+      execute: vi.fn(async () => ({ echo: "SuperSecret123" })),
+    };
+    const acts = createToolActivities({
+      handlers: [handler],
+      permissions: makePermissions(new Set(["mcp:erp/po.create"])),
+      blobs: new MemoryBlobStore(),
+      secrets: () => ["SuperSecret123"],
+    });
+    const env = new MockActivityEnvironment();
+    const outcome = await env.run(acts.executeTool, baseInput);
+    expect(outcome.ok).toBe(true);
+    if (outcome.ok && "output" in outcome) {
+      expect(JSON.stringify(outcome.output)).not.toContain("SuperSecret123");
+    }
+  });
+
+  it("обычная ошибка: Activity отклоняется ApplicationFailure без секрета", async () => {
+    const handler: ToolHandler = {
+      name: "mcp:erp",
+      execute: vi.fn(async () => {
+        throw new Error("boom SuperSecret123");
+      }),
+    };
+    const acts = createToolActivities({
+      handlers: [handler],
+      permissions: makePermissions(new Set(["mcp:erp/po.create"])),
+      blobs: new MemoryBlobStore(),
+      secrets: () => ["SuperSecret123"],
+    });
+    const env = new MockActivityEnvironment();
+    await expect(env.run(acts.executeTool, baseInput)).rejects.toSatisfy((e: unknown) => {
+      return e instanceof ApplicationFailure && !e.message.includes("SuperSecret123");
+    });
+  });
+});
+
+describe("tool-execution: Вызов с секретом", () => {
+  it("redactSecrets заменяет секрет на [secret]", () => {
+    expect(redactSecrets("x SuperSecret123 y", ["SuperSecret123"])).toBe("x [secret] y");
+  });
+
+  it("секреты короче 6 символов не маскируются", () => {
+    expect(redactSecrets("x abc y", ["abc"])).toBe("x abc y");
+  });
+});

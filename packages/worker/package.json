@@ -24,6 +24,7 @@
     "rollout": "node dist/rollout-cli.js"
   },
   "dependencies": {
+    "@megabrain/activities": "workspace:*",
     "@megabrain/contracts": "workspace:*",
     "@megabrain/workflows": "workspace:*",
     "@temporalio/client": "1.27.0",

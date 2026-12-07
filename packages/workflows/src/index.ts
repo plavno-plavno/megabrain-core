@@ -14,3 +14,4 @@ export {
   VERSION_PROBE_STATE_FORMAT,
   type VersionProbeState,
 } from "./workflows/version-probe.js";
+export { QUEUE_ACTIVITY_OPTIONS, toolTaskQueue, type ToolActivities, type ToolOutcomeLike } from "./agent/dispatch.js";
