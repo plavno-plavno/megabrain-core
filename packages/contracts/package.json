@@ -10,12 +10,21 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./cortex": {
+      "types": "./dist/cortex.d.ts",
+      "default": "./dist/cortex.js"
+    },
+    "./cortex-contract": {
+      "types": "./dist/cortex-contract.d.ts",
+      "default": "./dist/cortex-contract.js"
     }
   },
   "files": [
     "dist"
   ],
   "dependencies": {
+    "jose": "^6.3.0",
     "zod": "^4.6.7"
   }
 }

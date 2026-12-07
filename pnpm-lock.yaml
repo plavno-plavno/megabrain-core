@@ -35,6 +35,9 @@ importers:
 
   packages/contracts:
     dependencies:
+      jose:
+        specifier: ^6.3.0
+        version: 6.3.0
       zod:
         specifier: ^4.6.7
         version: 4.6.7
@@ -1044,6 +1047,9 @@ packages:
   jest-worker@27.5.1:
     resolution: {integrity: sha512-7vuh85V5cdDofPyxn58nrPjBktZo0u9x1g8WtjQol+jZDaE+fhN+cIvTj11GndBnMnyfrUOG1sZQxCdjKh+DKg==}
     engines: {node: '>= 10.13.0'}
+
+  jose@6.3.0:
+    resolution: {integrity: sha512-LlJZRLi7aBKfJWPFaikQ28HrxWWDU6a0j6zW0L/N+4rpZ5zdTWuf6QlBwGlsJufZuh/rajqt1Hx4JIZ6LaSqFg==}
 
   json-schema-traverse@0.4.1:
     resolution: {integrity: sha512-xbbCH5dCYU5T8LcEhhuh7HJ88HXuW3qsI3Y0zOZFKfZEHcpWiHU/Jxzk629Brsab/mMiHQti9wMP+845RPe3Vg==}
@@ -2564,6 +2570,8 @@ snapshots:
       '@types/node': 24.19.4
       merge-stream: 2.0.0
       supports-color: 8.1.1
+
+  jose@6.3.0: {}
 
   json-schema-traverse@0.4.1: {}
 

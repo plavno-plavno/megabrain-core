@@ -1,0 +1,246 @@
+import { describe, expect, it } from "vitest";
+import { APPROVAL_POLICIES } from "./approval.js";
+import {
+  CAPABILITY_TOKEN_AUDIENCE,
+  CORTEX_EVENTS_TOPIC,
+  CORTEX_INTERNAL_PREFIX,
+  CapabilityTokenClaims,
+  CortexEvent,
+  EXAMPLE_CAPABILITY_CLAIMS_HASH,
+  EXAMPLE_CAPABILITY_CLAIMS_LIST,
+  EXAMPLE_GRANTED_TOOLS,
+  GrantedTool,
+  JWKS_PATH,
+  SESSION_TOKEN_AUDIENCE,
+  SessionTokenClaims,
+  TOKEN_ALG,
+  toolsHash,
+  UserContacts,
+} from "./cortex.js";
+
+const eventBase = {
+  id: "e1",
+  time: "2026-12-07T10:00:00.000Z",
+  tenant: "acme",
+  pv: 5,
+};
+
+describe("run-[redacted] прав перечнем или хэшем", () => {
+  it("EXAMPLE_CAPABILITY_CLAIMS_LIST парсится CapabilityTokenClaims", () => {
+    const res = CapabilityTokenClaims.safeParse(EXAMPLE_CAPABILITY_CLAIMS_LIST);
+    expect(res.success).toBe(true);
+  });
+
+  it("EXAMPLE_CAPABILITY_CLAIMS_HASH парсится CapabilityTokenClaims", () => {
+    const res = CapabilityTokenClaims.safeParse(EXAMPLE_CAPABILITY_CLAIMS_HASH);
+    expect(res.success).toBe(true);
+  });
+
+  it("tools_hash в EXAMPLE_CAPABILITY_CLAIMS_HASH равен toolsHash(EXAMPLE_GRANTED_TOOLS)", () => {
+    expect(EXAMPLE_CAPABILITY_CLAIMS_HASH.tools_hash).toBe(toolsHash(EXAMPLE_GRANTED_TOOLS));
+  });
+
+  it("toolsHash не зависит от порядка инструментов", () => {
+    const reversed = [...EXAMPLE_GRANTED_TOOLS].reverse();
+    expect(toolsHash(reversed)).toBe(toolsHash(EXAMPLE_GRANTED_TOOLS));
+  });
+
+  it("изменение approval одного инструмента меняет toolsHash", () => {
+    const modified = EXAMPLE_GRANTED_TOOLS.map((t) =>
+      t.key === "web.fetch@1" ? { ...t, approval: "always" as const } : t,
+    );
+    expect(toolsHash(modified)).not.toBe(toolsHash(EXAMPLE_GRANTED_TOOLS));
+  });
+
+  it("изменение risk одного инструмента меняет toolsHash", () => {
+    const modified = EXAMPLE_GRANTED_TOOLS.map((t) =>
+      t.key === "web.fetch@1" ? { ...t, risk: "write" as const } : t,
+    );
+    expect(toolsHash(modified)).not.toBe(toolsHash(EXAMPLE_GRANTED_TOOLS));
+  });
+
+  it("toolsHash соответствует /^sha256:[0-9a-f]{64}$/", () => {
+    expect(toolsHash(EXAMPLE_GRANTED_TOOLS)).toMatch(/^sha256:[0-9a-f]{64}$/);
+  });
+
+  it("claims с обоими tools и tools_hash не парсятся", () => {
+    const claims = {
+      ...EXAMPLE_CAPABILITY_CLAIMS_LIST,
+      tools_hash: toolsHash(EXAMPLE_GRANTED_TOOLS),
+    };
+    const res = CapabilityTokenClaims.safeParse(claims);
+    expect(res.success).toBe(false);
+  });
+
+  it("claims без tools и tools_hash не парсятся", () => {
+    const { tools, ...rest } = EXAMPLE_CAPABILITY_CLAIMS_LIST;
+    const res = CapabilityTokenClaims.safeParse(rest);
+    expect(res.success).toBe(false);
+  });
+});
+
+describe("run-[redacted] токена полномочий", () => {
+  it.each(EXAMPLE_GRANTED_TOOLS)(
+    "инструмент '%s' имеет валидный approval и risk",
+    (tool) => {
+      expect(APPROVAL_POLICIES).toContain(tool.approval);
+      expect(["read", "write", "external", "irreversible"]).toContain(tool.risk);
+    },
+  );
+
+  it("GrantedTool с risk 'unknown' не парсится", () => {
+    const res = GrantedTool.safeParse({ key: "x", approval: "never", risk: "unknown" });
+    expect(res.success).toBe(false);
+  });
+
+  it("CapabilityTokenClaims с aud 'megabrain-session' не парсится", () => {
+    const claims = { ...EXAMPLE_CAPABILITY_CLAIMS_LIST, aud: SESSION_TOKEN_AUDIENCE };
+    const res = CapabilityTokenClaims.safeParse(claims);
+    expect(res.success).toBe(false);
+  });
+});
+
+describe("client-gateway: Аутентификация соединения", () => {
+  const validSession = {
+    iss: "megabrain-cortex",
+    iat: 1,
+    exp: 2,
+    jti: "j",
+    aud: SESSION_TOKEN_AUDIENCE,
+    sub: "user:42",
+    tenant: "acme",
+    roles: ["employee"],
+    pv: 3,
+    sid: "s1",
+  };
+
+  it("SessionTokenClaims парсит валидный объект без device_id", () => {
+    const res = SessionTokenClaims.safeParse(validSession);
+    expect(res.success).toBe(true);
+  });
+
+  it("SessionTokenClaims парсит валидный объект с device_id", () => {
+    const res = SessionTokenClaims.safeParse({ ...validSession, device_id: "dev-1" });
+    expect(res.success).toBe(true);
+  });
+
+  it("SessionTokenClaims с aud CAPABILITY_TOKEN_AUDIENCE не парсится", () => {
+    const res = SessionTokenClaims.safeParse({ ...validSession, aud: CAPABILITY_TOKEN_AUDIENCE });
+    expect(res.success).toBe(false);
+  });
+
+  it("SessionTokenClaims без tenant не парсится", () => {
+    const { tenant, ...rest } = validSession;
+    const res = SessionTokenClaims.safeParse(rest);
+    expect(res.success).toBe(false);
+  });
+});
+
+describe("run-[redacted] на события отзыва", () => {
+  it("CortexEvent парсит user.disabled", () => {
+    const res = CortexEvent.safeParse({ type: "user.disabled", ...eventBase, userId: "user:42" });
+    expect(res.success).toBe(true);
+  });
+
+  it("CortexEvent парсит user.roles_changed", () => {
+    const res = CortexEvent.safeParse({ type: "user.roles_changed", ...eventBase, userId: "user:42" });
+    expect(res.success).toBe(true);
+  });
+
+  it("CortexEvent парсит agent.stopped", () => {
+    const res = CortexEvent.safeParse({ type: "agent.stopped", ...eventBase, agentId: "supplier-monitor" });
+    expect(res.success).toBe(true);
+  });
+
+  it("CortexEvent парсит device.revoked", () => {
+    const res = CortexEvent.safeParse({
+      type: "device.revoked",
+      ...eventBase,
+      userId: "user:42",
+      deviceId: "dev-1",
+      revokedAt: "2026-12-07T10:00:00.000Z",
+    });
+    expect(res.success).toBe(true);
+  });
+
+  it("CortexEvent парсит connection.closed с connectionId 'mcp:erp'", () => {
+    const res = CortexEvent.safeParse({ type: "connection.closed", ...eventBase, connectionId: "mcp:erp" });
+    expect(res.success).toBe(true);
+  });
+
+  it("CortexEvent не парсит connection.closed с connectionId 'erp'", () => {
+    const res = CortexEvent.safeParse({ type: "connection.closed", ...eventBase, connectionId: "erp" });
+    expect(res.success).toBe(false);
+  });
+
+  it("CortexEvent не парсит device.revoked без revokedAt", () => {
+    const res = CortexEvent.safeParse({
+      type: "device.revoked",
+      ...eventBase,
+      userId: "user:42",
+      deviceId: "dev-1",
+    });
+    expect(res.success).toBe(false);
+  });
+
+  it("CortexEvent не парсит неизвестный тип 'user.enabled'", () => {
+    const res = CortexEvent.safeParse({ type: "user.enabled", ...eventBase, userId: "user:42" });
+    expect(res.success).toBe(false);
+  });
+});
+
+describe("notifications: Выбор внешнего канала", () => {
+  it("UserContacts принимает email, phone и preferredChannel 'whatsapp'", () => {
+    const res = UserContacts.safeParse({
+      email: "user@example.com",
+      phone: "+375291234567",
+      preferredChannel: "whatsapp",
+    });
+    expect(res.success).toBe(true);
+  });
+
+  it("UserContacts принимает email с null phone и null preferredChannel", () => {
+    const res = UserContacts.safeParse({
+      email: "user@example.com",
+      phone: null,
+      preferredChannel: null,
+    });
+    expect(res.success).toBe(true);
+  });
+
+  it("UserContacts отклоняет phone '80291234567' (не E.164)", () => {
+    const res = UserContacts.safeParse({
+      email: "user@example.com",
+      phone: "80291234567",
+      preferredChannel: "email",
+    });
+    expect(res.success).toBe(false);
+  });
+
+  it("UserContacts отклоняет preferredChannel 'sms'", () => {
+    const res = UserContacts.safeParse({
+      email: "user@example.com",
+      phone: null,
+      preferredChannel: "sms",
+    });
+    expect(res.success).toBe(false);
+  });
+});
+
+describe("cortex: Общие константы", () => {
+  it("CORTEX_EVENTS_TOPIC === 'mb.cortex.events'", () => {
+    expect(CORTEX_EVENTS_TOPIC).toBe("mb.cortex.events");
+  });
+
+  it("CORTEX_INTERNAL_PREFIX === '/internal/v1'", () => {
+    expect(CORTEX_INTERNAL_PREFIX).toBe("/internal/v1");
+  });
+
+  it("TOKEN_ALG === 'ES256'", () => {
+    expect(TOKEN_ALG).toBe("ES256");
+  });
+
+  it("JWKS_PATH === '/.well-known/jwks.json'", () => {
+    expect(JWKS_PATH).toBe("/.well-known/jwks.json");
+  });
+});

@@ -1,0 +1,244 @@
+/**
+ * Контракт megabrain-cortex для runtime (задача 3.4; design, решения 8, 9, 14).
+ *
+ * Владелец контракта — cortex (`openspec/config.yaml`); здесь он записан со стороны потребителя,
+ * чтобы core, заглушка cortex и настоящий cortex проверялись одними и теми же схемами и примерами.
+ * Расхождения с change `stage-1-first-launch` — в `docs/contracts/cortex.md`.
+ */
+import { createHash } from "node:crypto";
+import { z } from "zod";
+import { ApprovalPolicy } from "./approval.js";
+import { AgentSpec } from "./agent-spec.js";
+
+// ---------------------------------------------------------------------------------------------
+// Токены
+// ---------------------------------------------------------------------------------------------
+
+/** Алгоритм подписи обоих токенов. Ключи публикуются в JWKS с `kid`. */
+export const TOKEN_ALG = "ES256";
+/** Разные `aud`, чтобы сессионный токен нельзя было предъявить как токен полномочий (cortex, design, решение 3). */
+export const SESSION_TOKEN_AUDIENCE = "megabrain-session";
+export const CAPABILITY_TOKEN_AUDIENCE = "megabrain-run";
+export const JWKS_PATH = "/.well-known/jwks.json";
+
+/** Класс риска инструмента (cortex, `tool-registry`): чтение, запись, внешняя отправка, необратимое. */
+export const RiskClass = z.enum(["read", "write", "external", "irreversible"]);
+export type RiskClass = z.infer<typeof RiskClass>;
+
+const jwtTimes = {
+  iss: z.string().min(1),
+  iat: z.number().int(),
+  exp: z.number().int(),
+  jti: z.string().min(1),
+};
+
+/** Сессионный токен: проверяет шлюз (спека `client-gateway`, «Аутентификация соединения»). */
+export const SessionTokenClaims = z.object({
+  ...jwtTimes,
+  aud: z.literal(SESSION_TOKEN_AUDIENCE),
+  /** Пользователь. */
+  sub: z.string().min(1),
+  tenant: z.string().min(1),
+  roles: z.array(z.string().min(1)),
+  /** Версия политики клиента на момент выдачи. */
+  pv: z.number().int().nonnegative(),
+  /** Сессия cortex, к которой привязан токен. */
+  sid: z.string().min(1),
+  /** Зарегистрированное устройство, с которого выполнен вход (cortex, `device-registry`). */
+  device_id: z.string().min(1).optional(),
+});
+export type SessionTokenClaims = z.infer<typeof SessionTokenClaims>;
+
+/** Разрешённый запуску инструмент: ключ как в `specTools`, политика согласования токена и класс риска. */
+export const GrantedTool = z.object({
+  key: z.string().min(1).max(300),
+  approval: ApprovalPolicy,
+  risk: RiskClass,
+});
+export type GrantedTool = z.infer<typeof GrantedTool>;
+
+export const RunLimits = z.object({
+  maxSteps: z.number().int().positive(),
+  maxTokens: z.number().int().positive(),
+  timeout: z.string().min(2),
+});
+
+/**
+ * Токен полномочий запуска (спека `run-authorization`). Набор прав — перечнем (`tools`) или,
+ * если он больше порога, хэшем (`tools_hash`); полный набор тогда отдаёт `GET /runs/{id}/permissions`.
+ */
+export const CapabilityTokenClaims = z
+  .object({
+    ...jwtTimes,
+    aud: z.literal(CAPABILITY_TOKEN_AUDIENCE),
+    sub: z.string().min(1),
+    tenant: z.string().min(1),
+    run_id: z.string().min(1),
+    agent: z.object({ id: z.string().min(1), version: z.number().int().positive() }),
+    tools: z.array(GrantedTool).optional(),
+    tools_hash: z.string().regex(/^sha256:[0-9a-f]{64}$/).optional(),
+    limits: RunLimits,
+    pv: z.number().int().nonnegative(),
+  })
+  .refine((c) => (c.tools === undefined) !== (c.tools_hash === undefined), {
+    message: "exactly one of tools or tools_hash is required",
+    path: ["tools"],
+  });
+export type CapabilityTokenClaims = z.infer<typeof CapabilityTokenClaims>;
+
+/**
+ * Хэш набора прав по каноническому виду: инструменты по возрастанию ключа, поля в порядке key, approval, risk.
+ * Одна функция у издателя (cortex) и потребителя (core) — спека `run-authorization`, «Набор прав перечнем или хэшем».
+ */
+export function toolsHash(tools: readonly GrantedTool[]): string {
+  const canonical = [...tools]
+    .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+    .map((t) => [t.key, t.approval, t.risk]);
+  return `sha256:${createHash("sha256").update(JSON.stringify(canonical)).digest("hex")}`;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Внутренний API cortex для runtime (технические учётки, Bearer)
+// ---------------------------------------------------------------------------------------------
+
+export const CORTEX_INTERNAL_PREFIX = "/internal/v1";
+
+/** Ошибка внутреннего API: HTTP-статус плюс машинный код. */
+export const CortexErrorCode = z.enum([
+  "unauthorized",
+  "forbidden",
+  "not_found",
+  "user_disabled",
+  "agent_stopped",
+  "version_not_found",
+  "version_not_published",
+  "permissions_outdated",
+  "invalid_request",
+]);
+export type CortexErrorCode = z.infer<typeof CortexErrorCode>;
+export const CortexError = z.object({ code: CortexErrorCode, message: z.string() });
+export type CortexError = z.infer<typeof CortexError>;
+
+/** `GET /internal/v1/agents/{agentId}` — агент, его статус и текущая версия. */
+export const AgentInfo = z.object({
+  id: z.string().min(1),
+  status: z.enum(["active", "stopped"]),
+  currentVersion: z.number().int().positive().nullable(),
+});
+export type AgentInfo = z.infer<typeof AgentInfo>;
+
+/** `GET /internal/v1/agents/{agentId}/versions/{version}` — неизменяемая версия спеки. */
+export const AgentVersionResponse = z.object({
+  agentId: z.string().min(1),
+  version: z.number().int().positive(),
+  spec: AgentSpec,
+});
+export type AgentVersionResponse = z.infer<typeof AgentVersionResponse>;
+
+/** `GET /internal/v1/users/{userId}/agents` — опубликованные агенты, которые пользователь вправе запускать. */
+export const AvailableAgents = z.object({
+  agents: z.array(
+    z.object({
+      id: z.string().min(1),
+      title: z.string(),
+      description: z.string(),
+      version: z.number().int().positive(),
+    }),
+  ),
+});
+export type AvailableAgents = z.infer<typeof AvailableAgents>;
+
+/** `POST /internal/v1/runs` — выдать токен полномочий при старте запуска. */
+export const AuthorizeRunRequest = z.object({
+  runId: z.string().min(1),
+  userId: z.string().min(1),
+  agentId: z.string().min(1),
+  version: z.number().int().positive(),
+  /** Запуск-инициатор: права дочернего запуска не шире его прав. */
+  parentRunId: z.string().min(1).optional(),
+});
+export type AuthorizeRunRequest = z.infer<typeof AuthorizeRunRequest>;
+
+export const TokenResponse = z.object({ token: z.string().min(1), expiresAt: z.iso.datetime() });
+export type TokenResponse = z.infer<typeof TokenResponse>;
+
+/** `POST /internal/v1/runs/{runId}/renew` — продлить с пересчётом прав на той же версии агента. */
+export const RenewRunRequest = z.object({ token: z.string().min(1) });
+
+/** `POST /internal/v1/runs/{runId}/upgrade` — полномочия для новой опубликованной версии идущего запуска. */
+export const UpgradeRunRequest = z.object({ token: z.string().min(1), version: z.number().int().positive() });
+
+/** `GET /internal/v1/runs/{runId}/permissions?hash=...` — полный набор прав для токена с `tools_hash`. */
+export const PermissionsResponse = z.object({ hash: z.string(), tools: z.array(GrantedTool) });
+export type PermissionsResponse = z.infer<typeof PermissionsResponse>;
+
+/** `GET /internal/v1/users/{userId}/contacts` — контакты для уведомлений (cortex, `identity-access`). */
+export const UserContacts = z.object({
+  email: z.email(),
+  phone: z.string().regex(/^\+[1-9]\d{6,14}$/).nullable(),
+  preferredChannel: z.enum(["email", "whatsapp"]).nullable(),
+});
+export type UserContacts = z.infer<typeof UserContacts>;
+
+// ---------------------------------------------------------------------------------------------
+// События mb.cortex.events
+// ---------------------------------------------------------------------------------------------
+
+export const CORTEX_EVENTS_TOPIC = "mb.cortex.events";
+
+const eventBase = {
+  id: z.string().min(1),
+  time: z.iso.datetime(),
+  tenant: z.string().min(1),
+  /** Версия политики клиента после изменения. */
+  pv: z.number().int().nonnegative(),
+};
+
+export const CortexEvent = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("user.disabled"), ...eventBase, userId: z.string().min(1) }),
+  z.object({ type: z.literal("user.roles_changed"), ...eventBase, userId: z.string().min(1) }),
+  z.object({ type: z.literal("agent.stopped"), ...eventBase, agentId: z.string().min(1) }),
+  z.object({
+    type: z.literal("device.revoked"),
+    ...eventBase,
+    userId: z.string().min(1),
+    deviceId: z.string().min(1),
+    /** Время отзыва: шлюз отклоняет токены устройства с `iat` не позже него. */
+    revokedAt: z.iso.datetime(),
+  }),
+  z.object({ type: z.literal("connection.closed"), ...eventBase, connectionId: z.string().regex(/^mcp:\S+$/) }),
+]);
+export type CortexEvent = z.infer<typeof CortexEvent>;
+
+// ---------------------------------------------------------------------------------------------
+// Общие примеры токена полномочий (задача 3.4a): одни и те же у издателя и потребителя
+// ---------------------------------------------------------------------------------------------
+
+export const EXAMPLE_GRANTED_TOOLS: readonly GrantedTool[] = [
+  { key: "web.fetch@1", approval: "never", risk: "read" },
+  { key: "doc.parse@2", approval: "never", risk: "read" },
+  { key: "mcp:erp/stock.get", approval: "never", risk: "read" },
+  { key: "mcp:erp/po.create", approval: "always", risk: "irreversible" },
+];
+
+const exampleClaims = {
+  iss: "megabrain-cortex",
+  iat: 1_796_634_000,
+  exp: 1_796_634_300,
+  jti: "tok-1",
+  aud: CAPABILITY_TOKEN_AUDIENCE,
+  sub: "user:42",
+  tenant: "acme",
+  run_id: "run-1",
+  agent: { id: "supplier-monitor", version: 8 },
+  limits: { maxSteps: 60, maxTokens: 2_000_000, timeout: "2h" },
+  pv: 17,
+} as const;
+
+/** Токен полномочий с перечнем прав. */
+export const EXAMPLE_CAPABILITY_CLAIMS_LIST: CapabilityTokenClaims = { ...exampleClaims, tools: [...EXAMPLE_GRANTED_TOOLS] };
+/** Тот же набор прав хэшем: полный набор отдаётся отдельным запросом. */
+export const EXAMPLE_CAPABILITY_CLAIMS_HASH: CapabilityTokenClaims = {
+  ...exampleClaims,
+  tools_hash: toolsHash(EXAMPLE_GRANTED_TOOLS),
+};
