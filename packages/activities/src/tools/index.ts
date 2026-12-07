@@ -5,3 +5,5 @@ export * from "./builtin/index.js";
 export * from "./mcp/index.js";
 export { listAgentsTool, runAgentTool, skillLoadTool, SA_KIND, SA_OWNER, SA_STATUS, SA_TENANT, type RunAgentDeps } from "./system.js";
 export { deviceCallId, deviceTools, type DeviceToolOptions } from "./device.js";
+export { SpaceClient, spaceTools } from "./space.js";
+export { uploadFlow } from "./upload.js";

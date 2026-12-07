@@ -16,8 +16,11 @@ import {
   mcpTool,
   runAgentTool,
   S3BlobStore,
+  SpaceClient,
   SpecRepository,
   skillLoadTool,
+  spaceTools,
+  uploadFlow,
   streamDeltaSink,
   VaultSecretReader,
   webFetchTool,
@@ -44,6 +47,9 @@ export interface RuntimeConfig {
   readonly egressProxy?: string;
   /** MCP-подключения, которые обслуживают воркеры очереди `mcp`. */
   readonly mcpConnections: readonly string[];
+  /** Адрес Space-сервиса; без него инструменты пространства и вложения недоступны. */
+  readonly spaceUrl?: string;
+  readonly technicalToken?: string;
   /** Очереди workflow; в тестах — свои, чтобы не мешать другим воркерам стенда. */
   readonly harnessTaskQueue?: string;
   readonly farmTaskQueue?: string;
@@ -112,18 +118,41 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
       return (ref) => ds(ref.id);
     })();
 
+  const space = cfg.spaceUrl ? new SpaceClient(cfg.spaceUrl, permissions) : undefined;
+  const uploads = space ? uploadFlow({ space, redis }) : undefined;
+  const grant = space
+    ? async (ownerRunId: string, childRunId: string, resource: string, expiresAt: string) => {
+        await space.call(ownerRunId, "POST", "/v1/grants", { runId: childRunId, resource, expiresAt });
+      }
+    : undefined;
   const handlers: ToolHandler[] = [
     webFetchTool(cfg.egressProxy ? { proxyUrl: cfg.egressProxy } : {}),
     docParseTool(blobDocumentSource(blobs)),
     skillLoadTool({ specs, blobs, permissions }),
     listAgentsTool(cortex),
-    runAgentTool({ client, cortex, permissions, farmTaskQueue }),
+    runAgentTool({ client, cortex, permissions, farmTaskQueue, ...(grant ? { grant } : {}) }),
+    ...(space ? spaceTools(space) : []),
     ...mcp,
-    ...deviceTools({ bridge, presence }),
+    ...deviceTools({
+      bridge,
+      presence,
+      ...(uploads ? { prepareArgs: async (tool, args, ctx) => (tool === "fs.upload" ? uploads.prepareArgs(args, ctx) : args) } : {}),
+    }),
     ...(o.extraHandlers ?? []),
   ];
   const tools = createToolActivities({ handlers, permissions, blobs });
-  const createSpace: CreateSpace = o.createSpace ?? (async () => ({ created: false }));
+  const createSpace: CreateSpace =
+    o.createSpace ??
+    (async (tenant, userId) => {
+      if (!cfg.spaceUrl || !cfg.technicalToken) return { created: false };
+      const res = await fetch(`${cfg.spaceUrl}/v1/spaces`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${cfg.technicalToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ tenant, user: userId }),
+      });
+      if (!res.ok) throw new Error(`space: HTTP ${res.status}`);
+      return (await res.json()) as { created: boolean };
+    });
   const systemActivities = {
     ...createRunActivities({
       permissions,
@@ -136,6 +165,10 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     ...createStreamActivities(stream),
     ...createProvisioningActivities({ client, cortex, permissions, harnessTaskQueue, createSpace }),
     ...tools,
+    async confirmUpload(input: { runId: string; workflowId: string; toolCallId: string; result: unknown }) {
+      if (!uploads) throw new Error("space service is not configured");
+      return uploads.confirmUpload({ ...input, result: input.result as { size: number; sha256: string } });
+    },
   };
 
   const wf = async (role: "harness" | "farm", taskQueue: string) =>
@@ -153,6 +186,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     act("mcp", tools),
     act("web-fetch", tools),
     act("docs", tools),
+    act("space", tools),
     act("device", tools),
   ]);
 

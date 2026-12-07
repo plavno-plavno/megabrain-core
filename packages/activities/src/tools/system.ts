@@ -42,6 +42,8 @@ export function listAgentsTool(cortex: CortexClient): ToolHandler {
 }
 
 export interface RunAgentDeps {
+  /** Создание грантов на вложения запуска (Space-сервис, от имени harness'а-владельца). */
+  readonly grant?: (ownerRunId: string, childRunId: string, resource: string, expiresAt: string) => Promise<void>;
   readonly client: Client;
   readonly cortex: CortexClient;
   readonly permissions: PermissionCache;
@@ -75,6 +77,12 @@ export function runAgentTool(deps: RunAgentDeps): ToolHandler {
       } catch (e) {
         if (e instanceof CortexRefusedError) throw new ToolError(e.code, `cortex refused the run: ${e.code}`);
         throw e;
+      }
+      // Вложения: грант на чтение только этому запуску (согласование пользователя — в цикле агента, до вызова).
+      for (const resource of input.data.attach ?? []) {
+        if (!deps.grant) throw new ToolError("attachments_unavailable", "space service is not configured");
+        if (!/^files:(inbox|docs|artifacts)\/\S*$/.test(resource)) throw new ToolError("invalid_input", `attachment ${resource} must be files:{path}`);
+        await deps.grant(ctx.runId, taskId, resource, new Date(Date.now() + 7 * 86_400_000).toISOString());
       }
       try {
         await deps.client.workflow.start("agentWorkflow", {

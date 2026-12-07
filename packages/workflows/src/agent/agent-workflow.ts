@@ -57,6 +57,8 @@ export interface RunActivities {
   loadTranscript(input: { ref: string }): Promise<ChatMessageData[]>;
   currentAgentVersion(input: { agentId: string }): Promise<number | null>;
   finishRun(input: { runId: string; status: RunStatus }): Promise<void>;
+  /** Подтверждение загрузки `fs.upload` в Space после ответа устройства. */
+  confirmUpload(input: { runId: string; workflowId: string; toolCallId: string; result: unknown }): Promise<unknown>;
 }
 
 export interface ModelActivities {
@@ -361,6 +363,9 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     if (cs.status === "new") {
       const plan = planApproval(tool, { onceApproved, localReadInTurn: t.localRead, othersJoinedTurn: false });
       let ask = plan.kind === "ask" ? plan : undefined;
+      // Вложения запуска открывают файлы пользователя агенту — только с его согласия (спека `harness`, «Вложения запуска»).
+      const attach = call.tool === "run_agent" ? (call.input as { attach?: unknown[] } | undefined)?.attach : undefined;
+      if (Array.isArray(attach) && attach.length > 0) ask = { kind: "ask", scope: "call", reason: "policy" };
       if (plan.kind === "classify") {
         const verdict = await classify(tool, call);
         if (verdict !== "clear") ask = { kind: "ask", scope: "call", reason: "policy" };
@@ -430,6 +435,15 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       out = { ok: false, error: { code: "failed", message: e instanceof Error ? e.message : "tool failed" } };
     }
     t.activeMs += Date.now() - started;
+    if (out.ok && call.tool === "fs.upload" && "output" in out) {
+      // Устройство сообщило размер и хэш; файл принят, когда платформа подтвердила его Space-сервису.
+      try {
+        out = { ok: true, output: { file: await run.confirmUpload({ runId: input.runId, workflowId, toolCallId: call.id, result: out.output }) } };
+      } catch (e) {
+        if (isCancellation(e)) throw e;
+        out = { ok: false, error: { code: "upload_not_confirmed", message: e instanceof Error ? e.message : "upload was not confirmed" } };
+      }
+    }
     if (tool.source === "local" && (call.tool === "fs.read" || call.tool === "fs.search")) t.localRead = true;
     await publish([{ type: "tool.finished", toolCallId: call.id, tool: call.tool, outcome: out.ok ? "ok" : out.error.code === "denied" ? "denied" : "failed" }]);
     cs.status = "done";

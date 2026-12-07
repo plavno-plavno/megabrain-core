@@ -30,3 +30,24 @@ jobs:
         run: pnpm lint
       - name: Test (unit, workflow, replay of stored histories)
         run: pnpm test
+
+  integration:
+    name: integration on the stand
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Stand (Temporal, Postgres, Redis, Redpanda, SeaweedFS, OpenBao)
+        run: pnpm stand:up
+      - name: Integration tests, including isolation between users (task 11.10)
+        run: pnpm test:int
+      - name: Stand logs on failure
+        if: failure()
+        run: docker compose --env-file infra/stand/.env -f infra/stand/compose.yaml logs --tail 100

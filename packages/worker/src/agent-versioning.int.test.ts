@@ -36,6 +36,9 @@ const run: RunActivities = {
     return null;
   },
   async finishRun() {},
+  async confirmUpload() {
+    return {};
+  },
 };
 let modelDelayMs = 0;
 const model: ModelActivities = {

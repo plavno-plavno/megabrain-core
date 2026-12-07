@@ -114,6 +114,9 @@ export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentT
       return opts.currentAgentVersion?.() ?? null;
     },
     async finishRun() {},
+    async confirmUpload(input) {
+      return { path: "inbox/uploaded", result: input.result };
+    },
   };
   let modelCall = 0;
   const modelActivities: ModelActivities = {
