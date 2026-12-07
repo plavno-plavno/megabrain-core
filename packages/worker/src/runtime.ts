@@ -1,0 +1,181 @@
+import { createDeepSeek } from "@ai-sdk/deepseek";
+import { Client, Connection } from "@temporalio/client";
+import { NativeConnection, Worker } from "@temporalio/worker";
+import { Redis } from "ioredis";
+import {
+  AiSdkModelPort,
+  createModelActivities,
+  createProvisioningActivities,
+  createRunActivities,
+  createStreamActivities,
+  createToolActivities,
+  docParseTool,
+  blobDocumentSource,
+  listAgentsTool,
+  mcpTool,
+  runAgentTool,
+  S3BlobStore,
+  SpecRepository,
+  skillLoadTool,
+  streamDeltaSink,
+  VaultSecretReader,
+  webFetchTool,
+  type CreateSpace,
+  type LanguageModelResolver,
+  type ToolHandler,
+} from "@megabrain/activities";
+import { CortexClient, PermissionCache, TokenVerifier, type TokenStore } from "@megabrain/auth";
+import { PresenceRegistry, RedisStreamPort } from "@megabrain/stream";
+import { toolTaskQueue, workflowsPath } from "@megabrain/workflows";
+import { createWorkflowWorker } from "./create-worker.js";
+import { DEPLOYMENTS } from "./deployments.js";
+
+export interface RuntimeConfig {
+  readonly temporalAddress: string;
+  readonly namespace: string;
+  readonly buildId: string;
+  readonly redisUrl: string;
+  readonly cortexUrl: string;
+  readonly cortexToken: string;
+  readonly s3: { readonly endpoint: string; readonly bucket: string; readonly accessKeyId: string; readonly secretAccessKey: string };
+  readonly vault: { readonly address: string; readonly token: string };
+  readonly deepseek?: { readonly apiKey: string; readonly baseUrl?: string };
+  readonly egressProxy?: string;
+  /** MCP-подключения, которые обслуживают воркеры очереди `mcp`. */
+  readonly mcpConnections: readonly string[];
+  /** Очереди workflow; в тестах — свои, чтобы не мешать другим воркерам стенда. */
+  readonly harnessTaskQueue?: string;
+  readonly farmTaskQueue?: string;
+  /** Без версионирования воркеров (тесты на одном развёртывании). */
+  readonly unversioned?: boolean;
+}
+
+export interface RuntimeOverrides {
+  readonly modelResolver?: LanguageModelResolver;
+  readonly createSpace?: CreateSpace;
+  readonly extraHandlers?: readonly ToolHandler[];
+}
+
+/** Токены полномочий в Redis: общий кэш для воркеров всех процессов (design, решение 8). */
+class RedisTokenStore implements TokenStore {
+  constructor(private readonly redis: Redis) {}
+  get(runId: string) {
+    return this.redis.get(`mb:run-token:${runId}`).then((v) => v ?? undefined);
+  }
+  async set(runId: string, token: string, ttlMs: number) {
+    await this.redis.set(`mb:run-token:${runId}`, token, "PX", Math.max(1, ttlMs + 60 * 60_000));
+  }
+  async delete(runId: string) {
+    await this.redis.del(`mb:run-token:${runId}`);
+  }
+}
+
+export interface Runtime {
+  readonly client: Client;
+  readonly workers: readonly Worker[];
+  readonly stream: RedisStreamPort;
+  readonly presence: PresenceRegistry;
+  run(): Promise<void>;
+  shutdown(): Promise<void>;
+}
+
+/** Собирает исполняющий контур: workflow harness'а и фермы, все очереди инструментов, общие хранилища. */
+export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}): Promise<Runtime> {
+  const native = await NativeConnection.connect({ address: cfg.temporalAddress });
+  const client = new Client({ connection: await Connection.connect({ address: cfg.temporalAddress }), namespace: cfg.namespace });
+  const redis = new Redis(cfg.redisUrl);
+  const stream = new RedisStreamPort({ redis });
+  const presence = new PresenceRegistry(redis);
+  const cortex = new CortexClient({ baseUrl: cfg.cortexUrl, technicalToken: cfg.cortexToken });
+  const permissions = new PermissionCache({ cortex, verifier: new TokenVerifier({ cortexUrl: cfg.cortexUrl }), store: new RedisTokenStore(redis) });
+  const specs = new SpecRepository(cortex);
+  const blobs = new S3BlobStore({
+    bucket: cfg.s3.bucket,
+    config: { endpoint: cfg.s3.endpoint, credentials: { accessKeyId: cfg.s3.accessKeyId, secretAccessKey: cfg.s3.secretAccessKey } },
+  });
+  const secrets = new VaultSecretReader({ address: cfg.vault.address, token: cfg.vault.token });
+  const mcp = cfg.mcpConnections.map((id) =>
+    mcpTool({ connectionId: id, connections: (c) => fetchConnection(cfg, c), secrets }),
+  );
+  const harnessTaskQueue = cfg.harnessTaskQueue ?? DEPLOYMENTS.harness.taskQueue;
+  const farmTaskQueue = cfg.farmTaskQueue ?? DEPLOYMENTS.farm.taskQueue;
+
+  const modelResolver: LanguageModelResolver =
+    o.modelResolver ??
+    (() => {
+      if (!cfg.deepseek) throw new Error("no model provider configured");
+      const ds = createDeepSeek({ apiKey: cfg.deepseek.apiKey, baseURL: `${cfg.deepseek.baseUrl ?? "https://api.deepseek.com"}/v1` });
+      return (ref) => ds(ref.id);
+    })();
+
+  const handlers: ToolHandler[] = [
+    webFetchTool(cfg.egressProxy ? { proxyUrl: cfg.egressProxy } : {}),
+    docParseTool(blobDocumentSource(blobs)),
+    skillLoadTool({ specs, blobs, permissions }),
+    listAgentsTool(cortex),
+    runAgentTool({ client, cortex, permissions, farmTaskQueue }),
+    ...mcp,
+    ...(o.extraHandlers ?? []),
+  ];
+  const tools = createToolActivities({ handlers, permissions, blobs });
+  const createSpace: CreateSpace = o.createSpace ?? (async () => ({ created: false }));
+  const systemActivities = {
+    ...createRunActivities({
+      permissions,
+      specs,
+      blobs,
+      presence,
+      cortex,
+      mcpCatalog: async (conn) => (await mcp.find((m) => m.name === conn)?.listTools()) ?? {},
+    }),
+    ...createStreamActivities(stream),
+    ...createProvisioningActivities({ client, cortex, permissions, harnessTaskQueue, createSpace }),
+    ...tools,
+  };
+
+  const wf = async (role: "harness" | "farm", taskQueue: string) =>
+    cfg.unversioned
+      ? Worker.create({ connection: native, namespace: cfg.namespace, taskQueue, workflowsPath })
+      : createWorkflowWorker({ connection: native, namespace: cfg.namespace, role, buildId: cfg.buildId, taskQueue });
+  const act = (queue: Parameters<typeof toolTaskQueue>[0], activities: object) =>
+    Worker.create({ connection: native, namespace: cfg.namespace, taskQueue: toolTaskQueue(queue), activities });
+
+  const workers = await Promise.all([
+    wf("harness", harnessTaskQueue),
+    wf("farm", farmTaskQueue),
+    act("system", systemActivities),
+    act("llm", createModelActivities({ port: new AiSdkModelPort(modelResolver), sink: streamDeltaSink(stream) })),
+    act("mcp", tools),
+    act("web-fetch", tools),
+    act("docs", tools),
+  ]);
+
+  let running: Promise<unknown> | undefined;
+  return {
+    client,
+    workers,
+    stream,
+    presence,
+    run() {
+      running = Promise.allSettled(workers.map((w) => w.run()));
+      return running.then(() => undefined);
+    },
+    async shutdown() {
+      for (const w of workers) if (w.getState() === "RUNNING") w.shutdown();
+      await running;
+      for (const m of mcp) await m.close();
+      redis.disconnect();
+      await client.connection.close();
+      await native.close();
+    },
+  };
+}
+
+async function fetchConnection(cfg: RuntimeConfig, connectionId: string) {
+  const { ConnectionInfo } = await import("@megabrain/contracts/cortex");
+  const res = await fetch(`${cfg.cortexUrl}/internal/v1/connections/${encodeURIComponent(connectionId)}`, {
+    headers: { authorization: `Bearer ${cfg.cortexToken}` },
+  });
+  if (!res.ok) throw new Error(`cortex connection ${connectionId}: HTTP ${res.status}`);
+  return ConnectionInfo.parse(await res.json());
+}

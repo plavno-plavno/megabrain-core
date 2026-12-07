@@ -19,3 +19,4 @@ export * from "./agent/types.js";
 export * from "./agent/messages.js";
 export { planApproval, onceSessionExpired, ONCE_SESSION_IDLE_MS, type ApprovalContext, type ApprovalDecisionPlan } from "./agent/policy.js";
 export { harnessWorkflowId, type RunActivities, type ModelActivities } from "./agent/agent-workflow.js";
+export type { ProvisionResult, ProvisioningActivities } from "./workflows/provision.js";

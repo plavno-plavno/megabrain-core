@@ -5,7 +5,27 @@
     "outDir": "dist",
     "tsBuildInfoFile": "dist/.tsbuildinfo"
   },
-  "include": ["src"],
-  "exclude": ["src/**/*.test.ts"],
-  "references": [{ "path": "../contracts" }, { "path": "../workflows" }]
+  "include": [
+    "src"
+  ],
+  "exclude": [
+    "src/**/*.test.ts"
+  ],
+  "references": [
+    {
+      "path": "../contracts"
+    },
+    {
+      "path": "../workflows"
+    },
+    {
+      "path": "../activities"
+    },
+    {
+      "path": "../auth"
+    },
+    {
+      "path": "../stream"
+    }
+  ]
 }

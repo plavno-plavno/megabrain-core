@@ -5,6 +5,6 @@ export * from "./spec/index.js";
 export * from "./blob/index.js";
 export * from "./tools/index.js";
 export * from "./secrets/index.js";
-export { FakeLanguageModel, type FakeStep } from "./testing/fake-model.js";
+export { FakeLanguageModel, ScriptedLanguageModel, type FakeStep, type ScriptedReply } from "./testing/fake-model.js";
 export { startTestMcpServer, type TestMcpServer } from "./testing/mcp-server.js";
 export * from "./run/index.js";

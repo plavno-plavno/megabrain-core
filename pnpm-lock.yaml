@@ -56,6 +56,9 @@ importers:
       '@temporalio/activity':
         specifier: 1.27.0
         version: 1.27.0(long@5.3.2)(protobufjs@8.8.1)
+      '@temporalio/client':
+        specifier: 1.27.0
+        version: 1.27.0(long@5.3.2)(protobufjs@8.8.1)
       '@temporalio/common':
         specifier: 1.27.0
         version: 1.27.0(long@5.3.2)(protobufjs@8.8.1)
@@ -179,12 +182,21 @@ importers:
 
   packages/worker:
     dependencies:
+      '@ai-sdk/deepseek':
+        specifier: 3.0.94
+        version: 3.0.94(zod@4.6.7)
       '@megabrain/activities':
         specifier: workspace:*
         version: link:../activities
+      '@megabrain/auth':
+        specifier: workspace:*
+        version: link:../auth
       '@megabrain/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@megabrain/stream':
+        specifier: workspace:*
+        version: link:../stream
       '@megabrain/workflows':
         specifier: workspace:*
         version: link:../workflows
@@ -197,6 +209,16 @@ importers:
       '@temporalio/worker':
         specifier: 1.27.0
         version: 1.27.0(long@5.3.2)(protobufjs@8.8.1)
+      ioredis:
+        specifier: ^6.1.1
+        version: 6.1.1
+    devDependencies:
+      '@ai-sdk/provider':
+        specifier: ^4.0.40
+        version: 4.0.40
+      '@megabrain/cortex-stub':
+        specifier: workspace:*
+        version: link:../cortex-stub
 
   packages/workflows:
     dependencies:

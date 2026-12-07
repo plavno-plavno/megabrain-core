@@ -8,3 +8,4 @@ export {
   waitForDeploymentVersion,
   wakeWorkflowsOnVersion,
 } from "./deployment-admin.js";
+export { createRuntime, type Runtime, type RuntimeConfig, type RuntimeOverrides } from "./runtime.js";

@@ -35,5 +35,15 @@ export interface RunSnapshot {
   readonly pendingApprovals: readonly PendingApproval[];
   readonly usage: UsageData;
 }
+/** Итог запуска агента фермы, отправленный harness'у владельца (спека `harness`, «Результат фермы возвращается в harness»). */
+export interface TaskResult {
+  readonly taskId: string;
+  readonly agentId: string;
+  readonly title: string;
+  readonly status: RunStatus;
+  readonly text: string;
+}
+export const taskResultSignal = defineSignal<[TaskResult]>("taskResult");
+
 /** Снимок состояния — для `stream.snapshot` и восстановления диалога. */
 export const snapshotQuery = defineQuery<RunSnapshot>("snapshot");

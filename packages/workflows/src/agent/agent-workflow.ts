@@ -7,6 +7,7 @@ import {
   allHandlersFinished,
   CancellationScope,
   condition,
+  getExternalWorkflowHandle,
   isCancellation,
   makeContinueAsNewFunc,
   proxyActivities,
@@ -21,9 +22,11 @@ import {
   decideApprovalUpdate,
   permissionsChangedSignal,
   snapshotQuery,
+  taskResultSignal,
   userMessageSignal,
   wakeSignal,
   type ApprovalDecisionAck,
+  type TaskResult,
   type RunSnapshot,
 } from "./messages.js";
 import { onceSessionExpired, planApproval } from "./policy.js";
@@ -133,6 +136,10 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     onceApproved = new Set(); // изменение прав сбрасывает запомненные одобрения
   });
   setHandler(wakeSignal, () => undefined);
+  const taskResults: TaskResult[] = [];
+  setHandler(taskResultSignal, (r) => {
+    taskResults.push(r);
+  });
   setHandler(
     decideApprovalUpdate,
     (d): ApprovalDecisionAck => {
@@ -175,6 +182,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   };
 
   if (!isHarness && input.task && messages.length === 0 && !turn) queue.push({ clientMessageId: "task", text: input.task });
+  const taskTitle = (input.task ?? "").slice(0, 120);
+  if (!isHarness && !c) await publish([{ type: "task.update", taskId: workflowId, kind: "agent_run", title: taskTitle, status: "running" }]);
 
   // --- Основной цикл ---
   for (;;) {
@@ -185,8 +194,12 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     if (!turn) {
       if (isHarness) {
         status = "idle";
-        await condition(() => queue.length > 0 || cancelled !== undefined || needsContinueAsNew());
+        await condition(() => queue.length > 0 || taskResults.length > 0 || cancelled !== undefined || needsContinueAsNew());
         if (cancelled) continue;
+        if (taskResults.length > 0) {
+          await deliverTaskResults();
+          continue;
+        }
         if (queue.length === 0) {
           await continueAsNew();
         }
@@ -229,7 +242,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       break;
     }
     if (outcome.kind === "limit") {
-      await publish([{ type: "assistant.message", responseId: `${workflowId}#${messages.length}`, text: outcome.message }]);
+      if (isHarness) await publish([{ type: "assistant.message", responseId: `${workflowId}#${messages.length}`, text: outcome.message }]);
       messages.push({ role: "assistant", content: outcome.message });
       if (!isHarness) {
         finalStatus = outcome.status;
@@ -239,7 +252,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     }
     if (outcome.kind === "failed") {
       const text = "Не удалось получить ответ модели. Попробуйте повторить запрос.";
-      await publish([{ type: "assistant.message", responseId: `${workflowId}#${messages.length}`, text }]);
+      if (isHarness) await publish([{ type: "assistant.message", responseId: `${workflowId}#${messages.length}`, text }]);
       if (!isHarness) {
         finalStatus = "failed";
         break;
@@ -252,6 +265,16 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   status = finalStatus as RunStatus;
   await run.finishRun({ runId: input.runId, status: finalStatus as RunStatus });
   const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant");
+  if (!isHarness) {
+    const text = lastAssistant && lastAssistant.role === "assistant" ? lastAssistant.content : "";
+    await publish([{ type: "task.update", taskId: workflowId, kind: "agent_run", title: taskTitle, status: finalStatus === "completed" ? "completed" : finalStatus === "cancelled" ? "cancelled" : "failed", ...(text ? { summary: text.slice(0, 4000) } : {}) }]);
+    // Итог — harness'у владельца при любом исходе (спека `harness`, «Результат фермы возвращается в harness»).
+    if (input.parent) {
+      await getExternalWorkflowHandle(input.parent.workflowId)
+        .signal(taskResultSignal, { taskId: input.parent.taskId, agentId: input.agentId, title: taskTitle, status: finalStatus as RunStatus, text })
+        .catch(() => undefined);
+    }
+  }
   return { status: finalStatus as RunStatus, text: lastAssistant && lastAssistant.role === "assistant" ? lastAssistant.content : "", usage, ...(cancelled ? { reason: cancelled } : {}) };
 
   // =========================================================================================
@@ -307,7 +330,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
 
       if (resp.toolCalls.length === 0) {
         messages.push({ role: "assistant", content: resp.text });
-        await publish([{ type: "assistant.message", responseId, text: resp.text }]);
+        // Ответ агента фермы в диалог не пишется: пользователь получает итог через task.update и harness.
+        if (isHarness) await publish([{ type: "assistant.message", responseId, text: resp.text }]);
         return { kind: "done" };
       }
       messages.push({ role: "assistant", content: resp.text, toolCalls: resp.toolCalls });
@@ -452,6 +476,19 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     const ids = [...pending.keys()];
     pending.clear();
     await CancellationScope.nonCancellable(() => publish(ids.map((requestId) => ({ type: "approval.resolved" as const, requestId, outcome }))));
+  }
+
+  /** Итоги задач фермы: в диалог и в поток — пользователь видит их и при закрытом клиенте после подключения. */
+  async function deliverTaskResults(): Promise<void> {
+    const results = taskResults.splice(0);
+    const events: StreamEventDraft[] = [];
+    for (const r of results) {
+      const verdict = r.status === "completed" ? "завершена" : r.status === "cancelled" ? "отменена" : "завершилась с ошибкой";
+      const text = `Задача «${r.title}» (${r.agentId}) ${verdict}.${r.text ? `\n\n${r.text}` : ""}`;
+      messages.push({ role: "assistant", content: text });
+      events.push({ type: "assistant.message", responseId: `${workflowId}#task:${r.taskId}`, text });
+    }
+    await publish(events);
   }
 
   async function continueAsNew(): Promise<never> {

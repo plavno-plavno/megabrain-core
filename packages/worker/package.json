@@ -24,11 +24,19 @@
     "rollout": "node dist/rollout-cli.js"
   },
   "dependencies": {
+    "@ai-sdk/deepseek": "3.0.94",
     "@megabrain/activities": "workspace:*",
+    "@megabrain/auth": "workspace:*",
     "@megabrain/contracts": "workspace:*",
+    "@megabrain/stream": "workspace:*",
     "@megabrain/workflows": "workspace:*",
     "@temporalio/client": "1.27.0",
     "@temporalio/common": "1.27.0",
-    "@temporalio/worker": "1.27.0"
+    "@temporalio/worker": "1.27.0",
+    "ioredis": "^6.1.1"
+  },
+  "devDependencies": {
+    "@ai-sdk/provider": "^4.0.40",
+    "@megabrain/cortex-stub": "workspace:*"
   }
 }

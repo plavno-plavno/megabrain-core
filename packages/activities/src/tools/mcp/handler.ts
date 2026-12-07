@@ -29,7 +29,7 @@ export interface McpToolOptions {
  * Секрет берётся из хранилища в момент вызова, передаётся только в заголовке соединения и вырезается из
  * результата и ошибок; в аргументы activity, историю workflow и контекст модели он не попадает.
  */
-export function mcpTool(opts: McpToolOptions): ToolHandler & { close(): Promise<void> } {
+export function mcpTool(opts: McpToolOptions): ToolHandler & { close(): Promise<void>; listTools(): Promise<Record<string, { description: string; inputSchema: Record<string, unknown> }>> } {
   let pooled: Pooled | undefined;
   const idleMs = opts.idleMs ?? 5 * 60_000;
   const timer = setInterval(() => {
@@ -92,6 +92,16 @@ export function mcpTool(opts: McpToolOptions): ToolHandler & { close(): Promise<
         conn.refs -= 1;
         conn.lastUsed = Date.now();
       }
+    },
+    /** Описания инструментов подключения для модели (`tools/list` сервера). */
+    async listTools() {
+      const info = await opts.connections(opts.connectionId);
+      const secret = info.auth.mode === "service_account" ? await opts.secrets.read(info.auth.secretRef) : undefined;
+      const conn = await connect(info, secret);
+      const res = await conn.client.listTools();
+      return Object.fromEntries(
+        res.tools.map((t) => [t.name, { description: t.description ?? t.name, inputSchema: (t.inputSchema ?? { type: "object" }) as Record<string, unknown> }]),
+      );
     },
     async close() {
       clearInterval(timer);

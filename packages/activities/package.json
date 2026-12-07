@@ -24,6 +24,7 @@
     "@megabrain/stream": "workspace:*",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@temporalio/activity": "1.27.0",
+    "@temporalio/client": "1.27.0",
     "@temporalio/common": "1.27.0",
     "ai": "7.1.1",
     "mammoth": "^1.13.1",

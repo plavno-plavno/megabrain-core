@@ -3,3 +3,4 @@ export { createToolActivities, RUN_REVOKED_ERROR_TYPE, type ToolActivityDeps } f
 export { redactSecrets } from "./redact.js";
 export * from "./builtin/index.js";
 export * from "./mcp/index.js";
+export { listAgentsTool, runAgentTool, skillLoadTool, SA_KIND, SA_OWNER, SA_STATUS, SA_TENANT, type RunAgentDeps } from "./system.js";

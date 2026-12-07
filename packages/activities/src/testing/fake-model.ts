@@ -11,6 +11,32 @@ const usage = { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite:
  * Поддельная модель AI SDK для тестов `ModelPort`: каждый вызов берёт следующий шаг из списка.
  * `calls` хранит параметры вызовов — по ним проверяются переданные сообщения и инструменты.
  */
+/** Ответ сценарной модели на конкретный запрос. */
+export interface ScriptedReply {
+  readonly text?: readonly string[];
+  readonly toolCalls?: readonly { id: string; name: string; input: unknown }[];
+}
+
+/**
+ * Модель, отвечающая по содержимому запроса — для сквозных тестов, где одновременно идут несколько workflow.
+ * `script` получает параметры вызова AI SDK (prompt и инструменты с именами провайдера).
+ */
+export class ScriptedLanguageModel implements LanguageModelV4 {
+  readonly specificationVersion = "v4" as const;
+  readonly provider = "scripted";
+  readonly modelId = "scripted";
+  readonly supportedUrls = {};
+  readonly calls: LanguageModelV4CallOptions[] = [];
+  constructor(private readonly script: (options: LanguageModelV4CallOptions) => ScriptedReply) {}
+  doGenerate(): never {
+    throw new Error("ScriptedLanguageModel supports streaming only");
+  }
+  async doStream(options: LanguageModelV4CallOptions) {
+    this.calls.push(options);
+    return new FakeLanguageModel([this.script(options)]).doStream(options);
+  }
+}
+
 export class FakeLanguageModel implements LanguageModelV4 {
   readonly specificationVersion = "v4" as const;
   readonly provider = "fake";
