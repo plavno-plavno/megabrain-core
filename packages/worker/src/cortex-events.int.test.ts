@@ -1,0 +1,136 @@
+import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import type { LanguageModelV4CallOptions } from "@ai-sdk/provider";
+import { S3BlobStore, ScriptedLanguageModel, SA_AGENT, SA_KIND, SA_OWNER, SA_TENANT, type ScriptedReply } from "@megabrain/activities";
+import { startStub, KafkaEventPublisher, type RunningStub } from "@megabrain/cortex-stub";
+import { DEVICE_REVOKED_CHANNEL, DeviceRevocations } from "@megabrain/stream";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { startCortexEventsConsumer } from "./cortex-events.js";
+import { createRuntime, type Runtime } from "./runtime.js";
+
+// Задача 4.5 на стенде: события cortex из Redpanda доходят до затронутых workflow и шлюзов, повтор безопасен.
+const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret" };
+
+describe("run-authorization: Реакция на события отзыва (стенд)", () => {
+  const tag = randomUUID().slice(0, 8);
+  let stub: RunningStub;
+  let rt: Runtime;
+  let consumer: { close(): Promise<void> };
+  const model = new ScriptedLanguageModel((o: LanguageModelV4CallOptions): ScriptedReply => {
+    const last = o.prompt[o.prompt.length - 1];
+    if (last?.role === "user") {
+      // Агент фермы застревает на согласовании — так его можно застать идущим.
+      if ((o.tools ?? []).some((t) => "name" in t && t.name === "mcp_erp_po_create")) return { toolCalls: [{ id: `p-${randomUUID().slice(0, 6)}`, name: "mcp_erp_po_create", input: { qty: 1 } }] };
+      return { text: ["ок"] };
+    }
+    return { text: ["готово"] };
+  });
+  const until = async (fn: () => Promise<boolean>, ms = 30_000) => {
+    const deadline = Date.now() + ms;
+    while (!(await fn())) {
+      if (Date.now() > deadline) throw new Error("timeout");
+      await delay(200);
+    }
+  };
+  const statusOf = async (id: string) => (await rt.client.workflow.getHandle(id).describe()).status.name;
+  const signals = async (id: string) =>
+    (await rt.client.workflow.getHandle(id).fetchHistory()).events?.flatMap((e) => (e.workflowExecutionSignaledEventAttributes?.signalName ? [e.workflowExecutionSignaledEventAttributes.signalName] : [])) ?? [];
+
+  beforeAll(async () => {
+    stub = await startStub();
+    const blobs = new S3BlobStore({ bucket: s3.bucket, config: { endpoint: s3.endpoint, credentials: { accessKeyId: s3.accessKeyId, secretAccessKey: s3.secretAccessKey } } });
+    for (const [a, v] of [["harness", 1], ["supplier-monitor", 8]] as const) await blobs.putText(`blob://specs/${a}/${v}/instructions.md`, "test");
+    rt = await createRuntime(
+      {
+        temporalAddress: "127.0.0.1:7233",
+        namespace: "acme",
+        buildId: "test",
+        redisUrl: "redis://127.0.0.1:16379",
+        cortexUrl: stub.baseUrl,
+        cortexToken: stub.technicalToken,
+        s3,
+        vault: { address: "http://127.0.0.1:18200", token: "dev-root" },
+        mcpConnections: [],
+        harnessTaskQueue: `harness-${tag}`,
+        farmTaskQueue: `farm-${tag}`,
+        unversioned: true,
+      },
+      { modelResolver: () => model },
+    );
+    for (const u of ["user:42", "user:7"]) await rt.client.workflow.getHandle(`harness/acme/${u}`).terminate("setup").catch(() => undefined);
+    void rt.run();
+    consumer = await startCortexEventsConsumer(["127.0.0.1:19092"], { client: rt.client, redis: rt.redis, revocations: new DeviceRevocations(rt.redis) }, `test-${tag}`);
+    await delay(2_000);
+  }, 120_000);
+
+  afterAll(async () => {
+    await consumer?.close();
+    for (const u of ["user:42", "user:7"]) await rt.client.workflow.getHandle(`harness/acme/${u}`).terminate("done").catch(() => undefined);
+    await rt?.shutdown();
+    await stub?.close();
+  }, 60_000);
+
+  const publisher = () => new KafkaEventPublisher(["127.0.0.1:19092"]);
+  const event = (body: Record<string, unknown>) => ({ id: `e-${randomUUID()}`, time: new Date().toISOString(), tenant: "acme", pv: 99, ...body });
+
+  it("run-authorization: Изменение ролей — harness получает сигнал пересчёта; повтор события ничего не меняет", async () => {
+    await rt.client.workflow.execute("provisionUserWorkflow", { taskQueue: `harness-${tag}`, workflowId: `provision/acme/user:7/${tag}`, args: [{ tenant: "acme", userId: "user:7" }] });
+    await delay(1_500); // видимость поисковых атрибутов
+    const pub = publisher();
+    const e = event({ type: "user.roles_changed", userId: "user:7" });
+    await pub.publish(e as never);
+    await pub.publish(e as never);
+    await until(async () => (await signals("harness/acme/user:7")).includes("permissionsChanged"));
+    await delay(1_500);
+    expect((await signals("harness/acme/user:7")).filter((s) => s === "permissionsChanged")).toHaveLength(1);
+    await pub.close();
+  }, 60_000);
+
+  it("run-authorization: Остановлен агент — идущие запуски агента отменяются", async () => {
+    const runId = `run/acme/stop-${tag}`;
+    // Токен полномочий — до старта workflow и в общий кэш, как при run_agent.
+    const res = await fetch(`${stub.baseUrl}/internal/v1/runs`, { method: "POST", headers: { authorization: `Bearer ${stub.technicalToken}`, "content-type": "application/json" }, body: JSON.stringify({ runId, userId: "user:42", agentId: "supplier-monitor", version: 8 }) });
+    await rt.redis.set(`mb:run-token:${runId}`, ((await res.json()) as { token: string }).token, "EX", 3600);
+    await rt.client.workflow.start("agentWorkflow", {
+      taskQueue: `farm-${tag}`,
+      workflowId: runId,
+      args: [{ runId, kind: "farm", tenant: "acme", userId: "user:42", agentId: "supplier-monitor", agentVersion: 8, task: "создай заказ" }],
+      typedSearchAttributes: [
+        { key: SA_TENANT, value: "acme" },
+        { key: SA_OWNER, value: "user:42" },
+        { key: SA_KIND, value: "agent_run" },
+        { key: SA_AGENT, value: "supplier-monitor" },
+      ],
+    });
+    await delay(1_500);
+    const pub = publisher();
+    await pub.publish(event({ type: "agent.stopped", agentId: "supplier-monitor" }) as never);
+    await until(async () => (await statusOf(runId)) === "COMPLETED");
+    const result = (await rt.client.workflow.getHandle(runId).result()) as { status: string };
+    expect(result.status).toBe("cancelled");
+    await pub.close();
+  }, 60_000);
+
+  it("run-authorization: Отключён пользователь — его harness останавливается", async () => {
+    await rt.client.workflow.execute("provisionUserWorkflow", { taskQueue: `harness-${tag}`, workflowId: `provision/acme/user:42/${tag}`, args: [{ tenant: "acme", userId: "user:42" }] });
+    await delay(1_500);
+    const pub = publisher();
+    await pub.publish(event({ type: "user.disabled", userId: "user:42" }) as never);
+    await until(async () => (await statusOf("harness/acme/user:42")) === "COMPLETED");
+    await pub.close();
+  }, 60_000);
+
+  it("client-gateway: Устройство отозвано — время отзыва записано и шлюзы оповещены", async () => {
+    const sub = rt.redis.duplicate();
+    const got: string[] = [];
+    await sub.subscribe(DEVICE_REVOKED_CHANNEL);
+    sub.on("message", (_c: string, m: string) => got.push(m));
+    const pub = publisher();
+    const revokedAt = new Date().toISOString();
+    await pub.publish(event({ type: "device.revoked", userId: "user:42", deviceId: `dev-${tag}`, revokedAt }) as never);
+    await until(async () => got.some((m) => m.includes(`dev-${tag}`)));
+    expect(await new DeviceRevocations(rt.redis).isRevoked(`dev-${tag}`, Math.floor(Date.parse(revokedAt) / 1000) - 1)).toBe(true);
+    sub.disconnect();
+    await pub.close();
+  }, 60_000);
+});

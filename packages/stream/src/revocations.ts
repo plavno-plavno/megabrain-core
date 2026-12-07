@@ -1,5 +1,8 @@
 import type { Redis } from "ioredis";
 
+/** Канал Redis, по которому шлюзы узнают об отозванных устройствах (`{ deviceId, revokedAt }`). */
+export const DEVICE_REVOKED_CHANNEL = "mb:device-revoked";
+
 /**
  * Отозванные устройства (спека `client-gateway`, «Соединение привязано к зарегистрированному устройству»):
  * время отзыва по `deviceId` из события `device.revoked`. Токены устройства с `iat` не позже этого времени

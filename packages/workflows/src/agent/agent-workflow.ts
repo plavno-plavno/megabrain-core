@@ -50,7 +50,7 @@ import type {
 
 /** Activity служебной очереди `system`, нужные циклу. */
 export interface RunActivities {
-  prepareRun(input: { runId: string; kind: "harness" | "farm"; tenant: string; userId: string; agentId: string; version: number; upgrade?: boolean }): Promise<RunSetup>;
+  prepareRun(input: { runId: string; kind: "harness" | "farm"; tenant: string; userId: string; agentId: string; version: number; upgrade?: boolean; refresh?: boolean }): Promise<RunSetup>;
   turnTools(input: { runId: string; kind: "harness" | "farm"; tenant: string; userId: string; deviceId?: string }): Promise<RunTool[]>;
   publishStream(input: StreamPublish): Promise<void>;
   storeTranscript(input: { runId: string; messages: readonly ChatMessageData[] }): Promise<string>;
@@ -218,7 +218,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     if (onceSessionExpired(input.kind, lastUserActivityMs, Date.now())) onceApproved = new Set();
     if (permissionsDirty) {
       permissionsDirty = false;
-      setup = await run.prepareRun({ runId: input.runId, kind: input.kind, tenant: input.tenant, userId: input.userId, agentId: input.agentId, version: agentVersion });
+      // Права изменились: пересчитать у cortex сейчас, не дожидаясь продления токена.
+      setup = await run.prepareRun({ runId: input.runId, kind: input.kind, tenant: input.tenant, userId: input.userId, agentId: input.agentId, version: agentVersion, refresh: true });
     }
 
     scope = new CancellationScope();

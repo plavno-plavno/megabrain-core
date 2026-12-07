@@ -228,6 +228,9 @@ importers:
       '@megabrain/workflows':
         specifier: workspace:*
         version: link:../workflows
+      '@platformatic/kafka':
+        specifier: ^2.20.0
+        version: 2.20.0
       '@temporalio/client':
         specifier: 1.27.0
         version: 1.27.0(long@5.3.2)(protobufjs@8.8.1)

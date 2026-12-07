@@ -1,0 +1,82 @@
+import { Consumer, stringDeserializers } from "@platformatic/kafka";
+import type { Client } from "@temporalio/client";
+import type { Redis } from "ioredis";
+import { CORTEX_EVENTS_TOPIC, CortexEvent } from "@megabrain/contracts/cortex";
+import { DEVICE_REVOKED_CHANNEL, type DeviceRevocations } from "@megabrain/stream";
+import { cancelSignal, permissionsChangedSignal } from "@megabrain/workflows";
+
+export { DEVICE_REVOKED_CHANNEL };
+
+export interface CortexEventDeps {
+  readonly client: Client;
+  readonly redis: Redis;
+  readonly revocations: DeviceRevocations;
+}
+
+const quote = (v: string) => `'${v.replace(/'/g, "\\'")}'`;
+
+async function signalAll(client: Client, query: string, send: (workflowId: string) => Promise<void>): Promise<number> {
+  let n = 0;
+  for await (const wf of client.workflow.list({ query: `${query} AND ExecutionStatus = 'Running'` })) {
+    try {
+      await send(wf.workflowId);
+      n += 1;
+    } catch {
+      // workflow завершился между списком и сигналом
+    }
+  }
+  return n;
+}
+
+/**
+ * Реакция runtime на событие cortex (спека `run-authorization`, «Реакция на события отзыва»; design, решение 8).
+ * Затронутые workflow находятся по поисковым атрибутам. Повторная доставка события ничего не меняет:
+ * событие обрабатывается один раз по `id`.
+ */
+export async function handleCortexEvent(raw: unknown, deps: CortexEventDeps): Promise<{ handled: boolean; affected: number }> {
+  const parsed = CortexEvent.safeParse(raw);
+  if (!parsed.success) return { handled: false, affected: 0 };
+  const e = parsed.data;
+  const first = await deps.redis.set(`mb:cortex-event:${e.id}`, "1", "EX", 7 * 86_400, "NX");
+  if (first !== "OK") return { handled: false, affected: 0 };
+  const { client } = deps;
+  const tenant = `tenant = ${quote(e.tenant)}`;
+  switch (e.type) {
+    case "user.disabled":
+      // Harness, запуски и наблюдения пользователя останавливаются.
+      return { handled: true, affected: await signalAll(client, `${tenant} AND owner = ${quote(e.userId)}`, (id) => client.workflow.getHandle(id).signal(cancelSignal, { reason: "user disabled" })) };
+    case "agent.stopped":
+      return { handled: true, affected: await signalAll(client, `${tenant} AND agent = ${quote(e.agentId)}`, (id) => client.workflow.getHandle(id).signal(cancelSignal, { reason: "agent stopped" })) };
+    case "user.roles_changed":
+      return { handled: true, affected: await signalAll(client, `${tenant} AND owner = ${quote(e.userId)}`, (id) => client.workflow.getHandle(id).signal(permissionsChangedSignal, { eventId: e.id })) };
+    case "connection.closed":
+      return { handled: true, affected: await signalAll(client, tenant, (id) => client.workflow.getHandle(id).signal(permissionsChangedSignal, { eventId: e.id })) };
+    case "device.revoked": {
+      const at = Date.parse(e.revokedAt);
+      await deps.revocations.revoke(e.deviceId, at);
+      await deps.redis.publish(DEVICE_REVOKED_CHANNEL, JSON.stringify({ deviceId: e.deviceId, revokedAt: at }));
+      return { handled: true, affected: 0 };
+    }
+  }
+}
+
+/** Потребитель `mb.cortex.events` в Redpanda. */
+export async function startCortexEventsConsumer(brokers: string[], deps: CortexEventDeps, groupId = "megabrain-core-cortex-events"): Promise<{ close(): Promise<void> }> {
+  const consumer = new Consumer({ groupId, clientId: "megabrain-core", bootstrapBrokers: brokers, deserializers: stringDeserializers });
+  const stream = await consumer.consume({ autocommit: true, topics: [CORTEX_EVENTS_TOPIC], sessionTimeout: 10_000, heartbeatInterval: 500, mode: "latest" } as never);
+  void (async () => {
+    for await (const message of stream as AsyncIterable<{ value: string }>) {
+      try {
+        await handleCortexEvent(JSON.parse(message.value), deps);
+      } catch {
+        // ошибка разбора или Temporal: запасной предел — срок токена полномочий
+      }
+    }
+  })();
+  return {
+    async close() {
+      await stream.close?.();
+      await consumer.close(true);
+    },
+  };
+}

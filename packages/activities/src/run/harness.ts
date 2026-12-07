@@ -1,6 +1,6 @@
 import { WorkflowExecutionAlreadyStartedError, type Client } from "@temporalio/client";
 import type { CortexClient, PermissionCache } from "@megabrain/auth";
-import { SA_KIND, SA_OWNER, SA_STATUS, SA_TENANT } from "../tools/system.js";
+import { SA_AGENT, SA_KIND, SA_OWNER, SA_STATUS, SA_TENANT } from "../tools/system.js";
 
 export const HARNESS_AGENT_ID = "harness";
 
@@ -40,6 +40,7 @@ export async function ensureHarness(deps: HarnessStarterDeps, tenant: string, us
         { key: SA_TENANT, value: tenant },
         { key: SA_OWNER, value: userId },
         { key: SA_KIND, value: "harness" },
+        { key: SA_AGENT, value: HARNESS_AGENT_ID },
         { key: SA_STATUS, value: "running" },
       ],
     });

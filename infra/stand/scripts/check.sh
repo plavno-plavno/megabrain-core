@@ -18,7 +18,7 @@ $DC exec -T temporal-ui true >/dev/null 2>&1 && ok temporal-ui || bad temporal-u
 health=$($DC run --rm -T --no-deps -e TEMPORAL_ADDRESS=temporal:7233 --entrypoint temporal temporal-init operator cluster health 2>&1)
 echo "$health" | grep -q SERVING && ok "temporal ${TEMPORAL_VERSION}" || bad temporal "$health"
 sas=$($DC run --rm -T --no-deps -e TEMPORAL_ADDRESS=temporal:7233 --entrypoint temporal temporal-init operator search-attribute list -n "$MB_TENANT" -o json 2>&1)
-for sa in tenant owner kind status; do
+for sa in tenant owner kind status agent; do
   echo "$sas" | grep -q "\"$sa\"" && ok "search attribute $sa" || bad "search attribute $sa" missing
 done
 [ "$($DC exec -T redis redis-cli ping 2>/dev/null | tr -d '\r')" = PONG ] && ok redis || bad redis "no PONG"

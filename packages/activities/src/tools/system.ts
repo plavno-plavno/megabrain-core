@@ -14,6 +14,7 @@ export const SA_TENANT = defineSearchAttributeKey("tenant", SearchAttributeType.
 export const SA_OWNER = defineSearchAttributeKey("owner", SearchAttributeType.KEYWORD);
 export const SA_KIND = defineSearchAttributeKey("kind", SearchAttributeType.KEYWORD);
 export const SA_STATUS = defineSearchAttributeKey("status", SearchAttributeType.KEYWORD);
+export const SA_AGENT = defineSearchAttributeKey("agent", SearchAttributeType.KEYWORD);
 
 /** `skill.load`: текст скилла по запросу модели (спека `agent-spec`, «Модель запрашивает скилл»). */
 export function skillLoadTool(deps: { specs: SpecRepository; blobs: BlobStore; permissions: PermissionCache }): ToolHandler {
@@ -105,6 +106,7 @@ export function runAgentTool(deps: RunAgentDeps): ToolHandler {
             { key: SA_TENANT, value: ctx.tenant },
             { key: SA_OWNER, value: ctx.userId },
             { key: SA_KIND, value: "agent_run" },
+            { key: SA_AGENT, value: agentId },
             { key: SA_STATUS, value: "running" },
           ],
         });

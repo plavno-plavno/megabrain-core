@@ -30,6 +30,7 @@
     "@megabrain/contracts": "workspace:*",
     "@megabrain/stream": "workspace:*",
     "@megabrain/workflows": "workspace:*",
+    "@platformatic/kafka": "^2.20.0",
     "@temporalio/client": "1.27.0",
     "@temporalio/common": "1.27.0",
     "@temporalio/worker": "1.27.0",

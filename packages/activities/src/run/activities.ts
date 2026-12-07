@@ -63,8 +63,12 @@ export function createRunActivities(deps: RunActivityDeps) {
   }
 
   return {
-    async prepareRun(input: { runId: string; kind: RunKind; tenant: string; userId: string; agentId: string; version: number; upgrade?: boolean }): Promise<RunSetupData> {
-      const grant = input.upgrade ? await deps.permissions.upgrade(input.runId, input.version) : await deps.permissions.get(input.runId);
+    async prepareRun(input: { runId: string; kind: RunKind; tenant: string; userId: string; agentId: string; version: number; upgrade?: boolean; refresh?: boolean }): Promise<RunSetupData> {
+      const grant = input.upgrade
+        ? await deps.permissions.upgrade(input.runId, input.version)
+        : input.refresh
+          ? await deps.permissions.refresh(input.runId)
+          : await deps.permissions.get(input.runId);
       const spec = await deps.specs.get(input.agentId, grant.claims.agent.version);
       const ctx = await buildAgentContext(spec, deps.blobs);
       const tools: RunToolData[] = [];
