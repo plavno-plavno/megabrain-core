@@ -1,0 +1,54 @@
+# Как добавить встроенный инструмент
+
+Встроенный инструмент (`registry:{имя}@{версия}`) — код в воркерах платформы. Цикл агента (`packages/workflows`) о конкретных инструментах не знает: он берёт список из спеки и токена полномочий, выбирает очередь по ключу и вызывает одну activity `executeTool`. Поэтому новый инструмент добавляется без правки workflow.
+
+## Шаги
+
+1. **Обработчик.** В `packages/activities/src/tools/builtin/` — функция, возвращающая `ToolHandler`:
+
+   ```ts
+   import { z } from "zod";
+   import { ToolError, type ToolHandler } from "../types.js";
+
+   const Input = z.object({ text: z.string().max(10_000) });
+
+   export function textStatsTool(): ToolHandler {
+     return {
+       name: "text.stats", // ключ без версии
+       async execute(_key, raw, ctx) {
+         const input = Input.safeParse(raw);
+         if (!input.success) throw new ToolError("invalid_input", "expected { text }");
+         ctx.heartbeat(); // для долгих вызовов — регулярно
+         return { chars: input.data.text.length, words: input.data.text.split(/\s+/).filter(Boolean).length };
+       },
+     };
+   }
+   ```
+
+   Правила:
+   - Ошибка, которую должна увидеть модель (неверные аргументы, отказ внешней системы), — `ToolError` с кодом: она становится результатом вызова, activity не повторяется.
+   - Любая другая ошибка — временный сбой: activity повторится по политике очереди.
+   - Побочный эффект — только с `ctx.idempotencyKey` (`workflowId/toolCallId`): по нему внешняя система или сам инструмент отсекают повтор.
+   - Отмена — через `ctx.signal`.
+   - Крупный результат возвращать как есть: больше 64 КБ activity сама вынесет его в хранилище и отдаст модели ссылку с выжимкой.
+   - Секреты брать через `SecretReader` в момент вызова и вырезать из результата и ошибок (`redactSecrets`).
+
+2. **Очередь класса.** В `packages/contracts/src/tool-classes.ts`, таблица `REGISTRY_QUEUES`, указать очередь: `"text.stats": "docs"`. Очереди: `llm`, `mcp`, `web-fetch`, `docs`, `space`, `system`, `device`, `notify`. Таблица — чистые данные пакета контрактов, её читают и workflow, и воркеры.
+
+3. **Регистрация в воркере очереди.** В процессе воркера этой очереди добавить обработчик в `createToolActivities({ handlers: [..., textStatsTool()] })`.
+
+4. **Реестр cortex.** Инструмент становится доступен агентам только после того, как в реестре инструментов cortex у него есть версия, класс очереди и класс риска (cortex, `tool-registry`). Для заглушки — строка в `toolRisk` файла `packages/cortex-stub/fixtures/stub.json`.
+
+5. **Спека агента** ссылается на инструмент: `{ "ref": "registry:text.stats@1" }`, при необходимости с `approval`.
+
+6. **Тест** обработчика — рядом с ним, по образцу `web-fetch.test.ts`: имена тестов `tool-execution: <сценарий>`.
+
+## Что делает платформа без участия инструмента
+
+| Что | Где |
+|---|---|
+| Проверка, что инструмент разрешён токеном полномочий запуска | `executeTool` (`packages/activities/src/tools/execute.ts`) |
+| Согласование по политике `approval` | Цикл агента |
+| Таймауты, heartbeat, повторы | Параметры очереди (`QUEUE_ACTIVITY_OPTIONS`, `packages/workflows/src/agent/dispatch.ts`) |
+| Вынос крупного результата в хранилище | `executeTool` |
+| Пометка результата как недоверенного текста | Цикл агента |

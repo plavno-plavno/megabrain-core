@@ -36,6 +36,7 @@
 | POST | `/runs/{runId}/upgrade` `{ token, version }` | `{ token, expiresAt }` — новая версия | 403 `forbidden`; 404 `version_not_found`; 409 `version_not_published` |
 | GET | `/runs/{runId}/permissions?hash=…` | `{ hash, tools }` | 409 `permissions_outdated` |
 | GET | `/users/{userId}/contacts` | `{ email, phone, preferredChannel }` | 404 `not_found` |
+| GET | `/connections/{connectionId}` | `{ id, url, transport, auth, status }` — секрета нет, только `auth.secretRef` (`путь#поле` в KV хранилища секретов) | 404 `not_found` |
 
 ## События `mb.cortex.events`
 
@@ -58,6 +59,7 @@
 3. **Имена событий.** Cortex перечисляет события по смыслу (отключение пользователя, изменение ролей, остановка агента, `device.revoked`, `connection.closed`), имена есть только у двух последних. Предложены `user.disabled`, `user.roles_changed`, `agent.stopped`.
 4. **Включение обратно** пользователя или агента событием не сопровождается: runtime реагировать на него не нужно, новые запуски и так получат токен. Если cortex всё же публикует такие события, runtime их пропускает.
 5. **Классы риска** у cortex названы по-русски; в контракте — `read`, `write`, `external`, `irreversible`.
-6. **Повторный запрос набора прав после пересчёта:** cortex требует отдать набор, соответствующий хэшу, либо отказ «набор устарел». В контракте отказ — 409 `permissions_outdated`.
+6. **Запись MCP-подключения для воркера.** Cortex хранит адрес, транспорт, режим авторизации и ссылку на секрет (`connection-registry`), но выдачу записи runtime не описывает. Добавлен `GET /connections/{id}`; значение секрета воркер читает из хранилища секретов сам.
+7. **Повторный запрос набора прав после пересчёта:** cortex требует отдать набор, соответствующий хэшу, либо отказ «набор устарел». В контракте отказ — 409 `permissions_outdated`.
 
 Контрактные тесты (`CORTEX_CONTRACT_CASES`) проходят против заглушки cortex в задаче 4.1 и против настоящего cortex в задаче 14.1.

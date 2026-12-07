@@ -144,6 +144,13 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
         return { email: user.email, phone: user.phone, preferredChannel: user.preferredChannel };
       });
 
+      api.get<{ Params: { connectionId: string } }>("/connections/:connectionId", async (req, reply) => {
+        const c = config.connections[req.params.connectionId];
+        if (!c) return fail(reply, 404, "not_found", "connection not found");
+        const status = config.closedConnections.includes(req.params.connectionId) ? "closed" : "open";
+        return { id: req.params.connectionId, ...c, status };
+      });
+
       api.post("/runs", async (req, reply) => {
         const body = AuthorizeRunRequest.safeParse(req.body);
         if (!body.success) return fail(reply, 400, "invalid_request", body.error.message);

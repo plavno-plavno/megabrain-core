@@ -14,6 +14,7 @@ import {
   CAPABILITY_TOKEN_AUDIENCE,
   CapabilityTokenClaims,
   CORTEX_INTERNAL_PREFIX,
+  ConnectionInfo,
   CortexError,
   JWKS_PATH,
   PermissionsResponse,
@@ -37,6 +38,8 @@ export const CORTEX_CONTRACT_FIXTURES = {
   currentVersion: 8,
   /** Остановленный агент с опубликованной версией 1. */
   stoppedAgent: "stopped-agent",
+  /** Открытое MCP-подключение с авторизацией сервисной учёткой. */
+  connection: "mcp:erp",
 } as const;
 
 export interface CortexContractContext {
@@ -230,6 +233,17 @@ export const CORTEX_CONTRACT_CASES: readonly CortexContractCase[] = [
       const r = await call(ctx, "GET", `/users/${encodeURIComponent(F.activeUser)}/contacts`);
       check(r.status === 200, `HTTP ${r.status}`);
       UserContacts.parse(r.json);
+    },
+  },
+  {
+    name: "запись MCP-подключения без значения секрета",
+    async run(ctx) {
+      const r = await call(ctx, "GET", `/connections/${encodeURIComponent(F.connection)}`);
+      check(r.status === 200, `HTTP ${r.status}`);
+      const c = ConnectionInfo.parse(r.json);
+      check(c.id === F.connection, "connection id mismatch");
+      check(!JSON.stringify(r.json).toLowerCase().includes("secretvalue"), "connection record must not carry a secret value");
+      expectError(await call(ctx, "GET", `/connections/${encodeURIComponent("mcp:missing")}`), 404, "not_found");
     },
   },
 ];

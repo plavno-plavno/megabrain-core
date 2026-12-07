@@ -219,5 +219,15 @@
     "write": "never",
     "external": "always",
     "irreversible": "always"
+  },
+  "connections": {
+    "mcp:erp": {
+      "url": "http://127.0.0.1:18700/mcp",
+      "transport": "streamable-http",
+      "auth": {
+        "mode": "service_account",
+        "secretRef": "mcp/erp#token"
+      }
+    }
   }
 }

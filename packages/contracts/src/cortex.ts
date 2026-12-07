@@ -172,6 +172,23 @@ export const UpgradeRunRequest = z.object({ token: z.string().min(1), version: z
 export const PermissionsResponse = z.object({ hash: z.string(), tools: z.array(GrantedTool) });
 export type PermissionsResponse = z.infer<typeof PermissionsResponse>;
 
+/**
+ * `GET /internal/v1/connections/{connectionId}` — запись реестра MCP-подключения (cortex, `connection-registry`).
+ * Секрета в ответе нет: только ссылка на него в хранилище секретов; значение воркер берёт сам в момент вызова.
+ */
+export const ConnectionInfo = z.object({
+  id: z.string().regex(/^mcp:\S+$/),
+  url: z.url(),
+  transport: z.enum(["streamable-http"]),
+  auth: z.discriminatedUnion("mode", [
+    z.object({ mode: z.literal("none") }),
+    /** Сервисная учётка: ссылка `путь#поле` в KV v2 хранилища секретов. */
+    z.object({ mode: z.literal("service_account"), secretRef: z.string().regex(/^[^#\s]+#[^#\s]+$/) }),
+  ]),
+  status: z.enum(["open", "closed"]),
+});
+export type ConnectionInfo = z.infer<typeof ConnectionInfo>;
+
 /** `GET /internal/v1/users/{userId}/contacts` — контакты для уведомлений (cortex, `identity-access`). */
 export const UserContacts = z.object({
   email: z.email(),
