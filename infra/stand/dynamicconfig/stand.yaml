@@ -1,0 +1,8 @@
+# Динамическая конфигурация сервера Temporal для локального стенда.
+limit.maxIDLength:
+  - value: 255
+    constraints: {}
+# Только для стенда: поисковые атрибуты видны сразу после регистрации.
+system.forceSearchAttributesCacheRefreshOnRead:
+  - value: true
+    constraints: {}

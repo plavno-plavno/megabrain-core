@@ -1,0 +1,23 @@
+{
+  "files": [],
+  "references": [
+    {
+      "path": "packages/contracts"
+    },
+    {
+      "path": "packages/workflows"
+    },
+    {
+      "path": "packages/activities"
+    },
+    {
+      "path": "packages/gateway"
+    },
+    {
+      "path": "packages/space"
+    },
+    {
+      "path": "packages/cortex-stub"
+    }
+  ]
+}

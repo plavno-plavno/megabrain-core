@@ -1,0 +1,9 @@
+{
+  "identities": [
+    {
+      "name": "megabrain",
+      "credentials": [{ "accessKey": "megabrain", "secretKey": "megabrain-dev-secret" }],
+      "actions": ["Admin", "Read", "List", "Tagging", "Write"]
+    }
+  ]
+}

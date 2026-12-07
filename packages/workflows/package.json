@@ -1,0 +1,31 @@
+{
+  "name": "@megabrain/workflows",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Детерминированный код AgentWorkflow (включая профиль harness), WatchWorkflow и workflow подготовки пользователя",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@megabrain/contracts": "workspace:*",
+    "@temporalio/common": "1.27.0",
+    "@temporalio/workflow": "1.27.0"
+  },
+  "devDependencies": {
+    "@temporalio/client": "1.27.0",
+    "@temporalio/testing": "1.27.0",
+    "@temporalio/worker": "1.27.0"
+  },
+  "scripts": {
+    "histories:record": "node --experimental-strip-types scripts/record-histories.ts"
+  }
+}

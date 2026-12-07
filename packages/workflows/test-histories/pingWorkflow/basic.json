@@ -1,0 +1,110 @@
+{
+  "events": [
+    {
+      "eventId": "1",
+      "eventTime": "2026-12-07T09:05:01.555608818Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED",
+      "taskId": "1048587",
+      "workflowExecutionStartedEventAttributes": {
+        "workflowType": {
+          "name": "pingWorkflow"
+        },
+        "taskQueue": {
+          "name": "record-histories",
+          "kind": "TASK_QUEUE_KIND_NORMAL"
+        },
+        "input": {
+          "payloads": [
+            {
+              "metadata": {
+                "encoding": "anNvbi9wbGFpbg=="
+              },
+              "data": "InBpbmci"
+            }
+          ]
+        },
+        "workflowTaskTimeout": "10s",
+        "originalExecutionRunId": "01a24fbf-d473-7947-8fbd-6eb8f61340d5",
+        "identity": "914277@bobrya-Z690-AORUS-ULTRA",
+        "firstExecutionRunId": "01a24fbf-d473-7947-8fbd-6eb8f61340d5",
+        "attempt": 1,
+        "firstWorkflowTaskBackoff": "0s",
+        "header": {},
+        "workflowId": "record-pingWorkflow-basic"
+      }
+    },
+    {
+      "eventId": "2",
+      "eventTime": "2026-12-07T09:05:01.555653146Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED",
+      "taskId": "1048588",
+      "workflowTaskScheduledEventAttributes": {
+        "taskQueue": {
+          "name": "record-histories",
+          "kind": "TASK_QUEUE_KIND_NORMAL"
+        },
+        "startToCloseTimeout": "10s",
+        "attempt": 1
+      }
+    },
+    {
+      "eventId": "3",
+      "eventTime": "2026-12-07T09:05:01.558257761Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
+      "taskId": "1048593",
+      "workflowTaskStartedEventAttributes": {
+        "scheduledEventId": "2",
+        "identity": "914277@bobrya-Z690-AORUS-ULTRA",
+        "requestId": "405104b5-8fb4-443f-ad67-6da731ff167c",
+        "historySizeBytes": "306",
+        "workerVersion": {
+          "buildId": "@temporalio/worker@1.27.0+1561306034a2032a15bad5924e87e8a8359ef6b62dec7eb34f5a51dd450095f0"
+        }
+      }
+    },
+    {
+      "eventId": "4",
+      "eventTime": "2026-12-07T09:05:01.592073270Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
+      "taskId": "1048597",
+      "workflowTaskCompletedEventAttributes": {
+        "scheduledEventId": "2",
+        "startedEventId": "3",
+        "identity": "914277@bobrya-Z690-AORUS-ULTRA",
+        "workerVersion": {
+          "buildId": "@temporalio/worker@1.27.0+1561306034a2032a15bad5924e87e8a8359ef6b62dec7eb34f5a51dd450095f0"
+        },
+        "sdkMetadata": {
+          "coreUsedFlags": [
+            3,
+            1,
+            2,
+            4
+          ],
+          "sdkName": "temporal-typescript",
+          "sdkVersion": "1.27.0"
+        },
+        "meteringMetadata": {}
+      }
+    },
+    {
+      "eventId": "5",
+      "eventTime": "2026-12-07T09:05:01.592223908Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED",
+      "taskId": "1048598",
+      "workflowExecutionCompletedEventAttributes": {
+        "result": {
+          "payloads": [
+            {
+              "metadata": {
+                "encoding": "anNvbi9wbGFpbg=="
+              },
+              "data": "eyJtZXNzYWdlIjoicGluZyIsImJ1aWxkSWQiOiJAdGVtcG9yYWxpby93b3JrZXJAMS4yNy4wKzE1NjEzMDYwMzRhMjAzMmExNWJhZDU5MjRlODdlOGE4MzU5ZWY2YjYyZGVjN2ViMzRmNWE1MWRkNDUwMDk1ZjAifQ=="
+            }
+          ]
+        },
+        "workflowTaskCompletedEventId": "4"
+      }
+    }
+  ]
+}
