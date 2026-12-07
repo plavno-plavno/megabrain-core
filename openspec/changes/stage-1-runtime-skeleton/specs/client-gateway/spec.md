@@ -7,7 +7,11 @@
 ## ADDED Requirements
 
 ### Requirement: Единый конверт протокола
-Шлюз SHALL обмениваться с любым клиентом сообщениями в одном JSON-конверте с полем типа. От клиента принимаются `user.message`, `approval.decision`, `task.cancel`, `task.pause`, `stream.resume`, `client.hello`, `device.result`; клиенту отправляются `device.call`, `assistant.delta`, `assistant.message`, `tool.started`, `tool.finished`, `approval.request`, `approval.resolved`, `task.update`, `notification`, `error` (концепт 4.2; `approval.resolved` и `error` добавлены к таблице концепта).
+Шлюз SHALL обмениваться с любым клиентом сообщениями в одном JSON-конверте с полем типа. От клиента принимаются `user.message`, `approval.decision`, `task.cancel`, `task.pause`, `stream.resume`, `client.hello`, `device.result`; клиенту отправляются `device.call`, `assistant.delta`, `assistant.reset`, `assistant.message`, `tool.started`, `tool.finished`, `approval.request`, `approval.resolved`, `task.update`, `notification`, `error` (концепт 4.2).
+
+#### Scenario: Сообщения сверх таблицы концепта
+- **WHEN** сервер снимает запрос согласования, сбрасывает частичный ответ или сообщает об ошибке
+- **THEN** он использует `approval.resolved`, `assistant.reset` и `error` — типы, добавленные к таблице 4.2 концепта
 
 #### Scenario: Известный тип сообщения
 - **WHEN** клиент отправляет корректный конверт с типом `user.message`
@@ -62,6 +66,11 @@
 #### Scenario: Потоковый ответ
 - **WHEN** модель в harness'е формирует ответ
 - **THEN** клиент получает последовательность `assistant.delta` и затем одно `assistant.message` с полным текстом
+
+#### Scenario: Вызов модели повторён после сбоя
+- **WHEN** вызов модели прерывается посреди ответа и исполняется повторно
+- **THEN** клиент получает `assistant.reset` для этого ответа до первых фрагментов новой попытки
+- **AND** в готовом `assistant.message` нет текста неудачной попытки
 
 #### Scenario: Индикация инструмента
 - **WHEN** harness вызывает инструмент
