@@ -28,6 +28,9 @@ function script(o: LanguageModelV4CallOptions): ScriptedReply {
   if (last?.role === "user") {
     if (text.includes("снова")) return { delayMs: 300, toolCalls: [{ id: `s-${randomUUID().slice(0, 6)}`, name: "fs_search", input: { root: "r1", query: "Ромашка" } }] };
     if (text.includes("договоры")) return { toolCalls: [{ id: `s-${randomUUID().slice(0, 6)}`, name: "fs_search", input: { root: "r1", query: "Ромашка" } }] };
+    if (text.includes("политик") || text.includes("молчит")) return { toolCalls: [{ id: `r-${randomUUID().slice(0, 6)}`, name: "fs_read", input: { root: "r1", path: "secret.txt" } }] };
+    if (text.includes("наблюдай")) return { toolCalls: [{ id: `w-${randomUUID().slice(0, 6)}`, name: "create_watch", input: { url: "http://127.0.0.1:1/promo", condition: "скидка", interval: "1h", until: new Date(Date.now() + 86_400_000).toISOString() } }] };
+    if (text.includes("медленн")) return { delayMs: 2_000, text: ["Готово медленно"] };
     if (text.includes("большой")) return { toolCalls: [{ id: `r-${randomUUID().slice(0, 6)}`, name: "fs_read", input: { root: "r1", path: "big.txt" } }] };
     return { text: ["ок"] };
   }
@@ -151,5 +154,74 @@ describe("device-tools-bridge: сквозной на стенде", () => {
       throw e;
     });
     expect(Date.now() - before).toBeLessThan(10_000);
+  }, 60_000);
+
+  const desktop = async (deviceId: string) => {
+    const c = await openClient(gateways[0]!.url, await session(deviceId));
+    clients.push(c);
+    c.send({ type: "client.hello", protocol: 1, deviceId, capabilities: ["fs.search", "fs.read"], roots: [{ id: "r1", name: "Договоры", path: "/d" }] });
+    c.send({ type: "stream.resume" });
+    await delay(300);
+    return c;
+  };
+  const replies = async () => (await events()).filter((e) => e.type === "assistant.message").length;
+
+  it("device-tools-bridge: Результат с ошибкой устройства — модель получает «отказано устройством» с причиной", async () => {
+    const desk = await desktop("dev-1");
+    desk.send({ type: "user.message", clientMessageId: `m4-${tag}`, text: "прочитай файл, если политика позволит" });
+    const call = (await desk.waitFor((m) => m.type === "device.call" && m.tool === "fs.read", 20_000)) as Extract<ServerMessage, { type: "device.call" }>;
+    desk.send({ type: "device.result", callId: call.callId, ok: false, error: { code: "denied_by_policy", message: "закрыто политикой ИБ" } });
+    await until(async () => model.calls.some((c) => JSON.stringify(c.prompt).includes("denied_by_policy") && JSON.stringify(c.prompt).includes("закрыто политикой ИБ")));
+    await until(async () => (await events()).some((e) => e.type === "assistant.message" && e.text.includes("denied_by_policy")));
+  }, 60_000);
+
+  it("device-tools-bridge: Устройство не ответило и Результат после таймаута — ошибка таймаута, поздний результат игнорируется", async () => {
+    const desk = clients[clients.length - 1]!;
+    desk.send({ type: "user.message", clientMessageId: `m5-${tag}`, text: "прочитай файл, а устройство молчит" });
+    const seen = desk.received.filter((m) => m.type === "device.call").length;
+    await until(() => desk.received.filter((m) => m.type === "device.call").length > seen, 20_000);
+    const call = desk.received.filter((m) => m.type === "device.call")[seen] as Extract<ServerMessage, { type: "device.call" }>;
+    // Устройство молчит: вызов завершается по таймауту очереди `device` (30 с), модель получает код timeout.
+    await until(async () => (await events()).some((e) => e.type === "assistant.message" && e.text.includes("timeout")), 60_000);
+    const before = await replies();
+    const errorsBefore = desk.received.filter((m) => m.type === "error").length;
+    desk.send({ type: "device.result", callId: call.callId, ok: true, result: { text: "поздно", offset: 0, truncated: false } });
+    await delay(1_500);
+    expect(await replies()).toBe(before);
+    expect(desk.received.filter((m) => m.type === "error")).toHaveLength(errorsBefore);
+    expect(model.calls.some((c) => JSON.stringify(c.prompt).includes("поздно"))).toBe(false);
+  }, 90_000);
+
+  it("client-gateway: Решено на другом устройстве и Клиент был офлайн — остальные устройства получают approval.resolved, вернувшийся клиент видит запрос решённым", async () => {
+    const a = clients[clients.length - 1]!;
+    const b = await desktop("dev-2");
+    const start = await replies();
+    a.send({ type: "user.message", clientMessageId: `m6-${tag}`, text: "наблюдай за страницей акций" });
+    const req = (await b.waitFor((m) => m.type === "approval.request", 20_000)) as Extract<ServerMessage, { type: "approval.request" }>;
+    await a.waitFor((m) => m.type === "approval.request" && m.requestId === req.requestId, 10_000);
+    a.send({ type: "approval.decision", requestId: req.requestId, decisionId: `d6-${tag}`, decision: "approve" });
+    const resolved = await b.waitFor((m) => m.type === "approval.resolved" && m.requestId === req.requestId, 10_000);
+    expect(resolved).toMatchObject({ type: "approval.resolved", requestId: req.requestId, outcome: "approved" });
+    await until(async () => (await replies()) > start);
+
+    // Третье устройство было офлайн: при возобновлении потока запрос приходит вместе с решением, ожидающим не остаётся.
+    const late = await desktop("dev-3");
+    await late.waitFor((m) => m.type === "approval.resolved" && m.requestId === req.requestId, 10_000);
+    const reqIdx = late.received.findIndex((m) => m.type === "approval.request" && m.requestId === req.requestId);
+    const resIdx = late.received.findIndex((m) => m.type === "approval.resolved" && m.requestId === req.requestId);
+    expect(resIdx).toBeGreaterThan(reqIdx);
+  }, 60_000);
+
+  it("harness: Клиент закрыт посреди хода — ход завершается на сервере, ответ виден при следующем подключении", async () => {
+    for (const c of clients.splice(0)) await c.close();
+    const c = await desktop("dev-1");
+    c.send({ type: "user.message", clientMessageId: `m7-${tag}`, text: "ответь медленно" });
+    await until(async () => model.calls.some((x) => userText(x.prompt).includes("медленно")), 10_000);
+    await c.close();
+    clients.splice(clients.indexOf(c), 1);
+    // Клиент закрыт, пока модель отвечает; ход доходит до конца без него.
+    await until(async () => (await events()).some((e) => e.type === "assistant.message" && e.text === "Готово медленно"), 20_000);
+    const back = await desktop("dev-1");
+    await back.waitFor((m) => m.type === "assistant.message" && m.text === "Готово медленно", 10_000);
   }, 60_000);
 });

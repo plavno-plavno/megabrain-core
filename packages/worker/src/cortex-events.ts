@@ -15,16 +15,26 @@ export interface CortexEventDeps {
 
 const quote = (v: string) => `'${v.replace(/'/g, "\\'")}'`;
 
+/** Сигналов в полёте одновременно: событие на весь клиент (connection.closed) затрагивает тысячи workflow. */
+const SIGNAL_CONCURRENCY = 50;
+
 async function signalAll(client: Client, query: string, send: (workflowId: string) => Promise<void>): Promise<number> {
   let n = 0;
-  for await (const wf of client.workflow.list({ query: `${query} AND ExecutionStatus = 'Running'` })) {
+  const inFlight = new Set<Promise<void>>();
+  const one = async (id: string) => {
     try {
-      await send(wf.workflowId);
+      await send(id);
       n += 1;
     } catch {
       // workflow завершился между списком и сигналом
     }
+  };
+  for await (const wf of client.workflow.list({ query: `${query} AND ExecutionStatus = 'Running'` })) {
+    const p = one(wf.workflowId).finally(() => inFlight.delete(p));
+    inFlight.add(p);
+    if (inFlight.size >= SIGNAL_CONCURRENCY) await Promise.race(inFlight);
   }
+  await Promise.all(inFlight);
   return n;
 }
 

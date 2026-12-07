@@ -6,3 +6,11 @@ limit.maxIDLength:
 system.forceSearchAttributesCacheRefreshOnRead:
   - value: true
     constraints: {}
+# Только для стенда: обновление атрибутов на каждом чтении множит запросы к Postgres; без запаса
+# большие выборки видимости (уборка после нагрузки, события на весь клиент) упираются в лимит QPS.
+frontend.persistenceMaxQPS:
+  - value: 20000
+    constraints: {}
+system.visibilityPersistenceMaxReadQPS:
+  - value: 20000
+    constraints: {}

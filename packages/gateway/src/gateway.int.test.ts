@@ -28,9 +28,11 @@ describe("client-gateway: Недействительный токен", () => {
     await expect(openClient(t.gateway.url, "garbage")).rejects.toThrow(/HTTP 401/);
   });
 
-  it("подделанный токен (изменён последний символ) отклоняется (HTTP 401)", async () => {
+  it("подделанный токен (изменён символ подписи) отклоняется (HTTP 401)", async () => {
     const token = await t.sessionToken("user:42", "dev-1");
-    const tampered = token.slice(0, -1) + (token.endsWith("A") ? "B" : "A");
+    // Не последний символ: в нём base64url несёт неиспользуемые биты, и замена A↔B подпись не меняет.
+    const i = token.length - 10;
+    const tampered = token.slice(0, i) + (token[i] === "A" ? "B" : "A") + token.slice(i + 1);
     await expect(openClient(t.gateway.url, tampered)).rejects.toThrow(/HTTP 401/);
   });
 
@@ -507,5 +509,43 @@ describe("client-gateway: Два десктопа", () => {
     await d1.waitFor((m) => m.type === "device.call");
     await new Promise((r) => setTimeout(r, 300));
     expect(d2.received.some((m) => m.type === "device.call")).toBe(false);
+  });
+});
+
+describe("client-gateway: Токен истёк во время сессии", () => {
+  let t: TestGateway;
+  beforeAll(async () => {
+    t = await startTestGateway(undefined, (c) => {
+      c.sessionTtlSec = 2;
+    });
+  });
+  afterAll(async () => t?.close());
+
+  it("client-gateway: Токен истёк во время сессии — соединение закрывается с auth_expired (4401), сообщения больше не принимаются", async () => {
+    const c = await t.connect(await t.sessionToken("user:42", "dev-1"));
+    c.send({ type: "user.message", clientMessageId: "before", text: "до истечения" });
+    const closed = new Promise<number>((resolve) => c.ws.once("close", (code) => resolve(code)));
+    expect(await closed).toBe(4401);
+    expect(c.received.find((m) => m.type === "error")).toMatchObject({ type: "error", code: "auth_expired" });
+    expect(t.runtime.messages.map((m) => m.clientMessageId)).toEqual(["before"]);
+  }, 10_000);
+});
+
+describe("client-gateway: Сообщения до client.hello", () => {
+  let t: TestGateway;
+  beforeAll(async () => {
+    t = await startTestGateway();
+  });
+  afterAll(async () => t?.close());
+
+  it("client-gateway: Сообщения до client.hello — реплика обрабатывается, устройство без локальных инструментов", async () => {
+    const c = await t.connect(await t.sessionToken("user:42", "dev-1"));
+    c.send({ type: "user.message", clientMessageId: "m-early", text: "привет" });
+    await new Promise((r) => setTimeout(r, 300));
+    // Реплика дошла до harness'а без устройства: локальные инструменты для неё недоступны.
+    expect(t.runtime.messages).toEqual([{ tenant: "acme", userId: "user:42", clientMessageId: "m-early", text: "привет" }]);
+    expect(await t.presence.list("acme", "user:42")).toEqual([]);
+    expect(c.received.filter((m) => m.type === "error")).toEqual([]);
+    await c.close();
   });
 });

@@ -3,7 +3,7 @@ import { Redis } from "ioredis";
 import WebSocket from "ws";
 import { TokenVerifier } from "@megabrain/auth";
 import type { ServerMessage } from "@megabrain/contracts";
-import { startStub, type RunningStub } from "@megabrain/cortex-stub";
+import { startStub, type RunningStub, type StubConfig } from "@megabrain/cortex-stub";
 import { DeviceBridge, DeviceRevocations, PresenceRegistry, RedisStreamPort, StreamHub } from "@megabrain/stream";
 import type { ApprovalDecisionAck, ApprovalDecisionInput, RunSnapshot } from "@megabrain/workflows";
 import { ApprovalRejectedError, type RuntimePort } from "./runtime-port.js";
@@ -106,11 +106,11 @@ export async function openClient(url: string, token: string): Promise<TestClient
 }
 
 /** Шлюз на Redis стенда (`MB_REDIS_URL`, по умолчанию 127.0.0.1:16379) с заглушкой cortex и `FakeRuntime`. */
-export async function startTestGateway(runtime = new FakeRuntime()): Promise<TestGateway> {
+export async function startTestGateway(runtime = new FakeRuntime(), stubOverrides?: (c: StubConfig) => void): Promise<TestGateway> {
   const url = process.env.MB_REDIS_URL ?? "redis://127.0.0.1:16379";
   const prefix = `test:${randomUUID().slice(0, 8)}:`;
   const redis = new Redis(url);
-  const stub = await startStub();
+  const stub = await startStub(stubOverrides);
   const stream = new RedisStreamPort({ redis, keyPrefix: `${prefix}stream:` });
   const presence = new PresenceRegistry(redis, 60, `${prefix}presence:`);
   const bridge = new DeviceBridge(redis, `${prefix}device:`);

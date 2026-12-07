@@ -155,7 +155,7 @@ while (done < WATCHES && Date.now() - wakeStart < 180_000) {
   done = await checksOf();
   log(`  вторая проверка выполнена ≈ у ${done} из ${WATCHES}`);
 }
-log(`Все наблюдения сделали вторую проверку за ${((Date.now() - firstWake) / 1000).toFixed(0)} с от момента пробуждения; воркер ${rss()}, Postgres Temporal ${pgSize()}`);
+log(`${done >= WATCHES ? "Все наблюдения сделали" : `Вторую проверку сделали ≈ ${done} из ${WATCHES} наблюдений`} за ${((Date.now() - firstWake) / 1000).toFixed(0)} с от момента пробуждения; воркер ${rss()}, Postgres Temporal ${pgSize()}`);
 
 // --- Уборка ---
 t = Date.now();
