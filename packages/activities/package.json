@@ -25,11 +25,15 @@
     "@temporalio/activity": "1.27.0",
     "@temporalio/common": "1.27.0",
     "ai": "7.1.1",
+    "mammoth": "^1.13.1",
     "undici": "^8.14.1",
+    "unpdf": "^2.2.3",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@megabrain/cortex-stub": "workspace:*",
-    "@temporalio/testing": "1.27.0"
+    "@temporalio/testing": "1.27.0",
+    "docx": "^9.16.2",
+    "pdf-lib": "^1.17.1"
   }
 }

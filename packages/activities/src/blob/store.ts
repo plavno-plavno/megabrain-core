@@ -5,6 +5,8 @@ export interface BlobStore {
   /** Текст объекта; `BlobNotFoundError`, если объекта нет. */
   getText(ref: string): Promise<string>;
   putText(ref: string, text: string, contentType?: string): Promise<void>;
+  getBytes(ref: string): Promise<Uint8Array>;
+  putBytes(ref: string, bytes: Uint8Array, contentType?: string): Promise<void>;
 }
 
 export class BlobNotFoundError extends Error {
@@ -23,14 +25,20 @@ export function blobKey(ref: string): string {
 }
 
 export class MemoryBlobStore implements BlobStore {
-  readonly objects = new Map<string, string>();
+  readonly objects = new Map<string, Uint8Array>();
   async getText(ref: string): Promise<string> {
+    return new TextDecoder().decode(await this.getBytes(ref));
+  }
+  async putText(ref: string, text: string): Promise<void> {
+    this.objects.set(blobKey(ref), new TextEncoder().encode(text));
+  }
+  async getBytes(ref: string): Promise<Uint8Array> {
     const v = this.objects.get(blobKey(ref));
     if (v === undefined) throw new BlobNotFoundError(ref);
     return v;
   }
-  async putText(ref: string, text: string): Promise<void> {
-    this.objects.set(blobKey(ref), text);
+  async putBytes(ref: string, bytes: Uint8Array): Promise<void> {
+    this.objects.set(blobKey(ref), bytes);
   }
 }
 
@@ -59,6 +67,20 @@ export class S3BlobStore implements BlobStore {
       if (e instanceof NoSuchKey || (e as { name?: string }).name === "NoSuchKey") throw new BlobNotFoundError(ref);
       throw e;
     }
+  }
+
+  async getBytes(ref: string): Promise<Uint8Array> {
+    try {
+      const res = await this.s3.send(new GetObjectCommand({ Bucket: this.opts.bucket, Key: this.prefix + blobKey(ref) }));
+      return (await res.Body?.transformToByteArray()) ?? new Uint8Array();
+    } catch (e) {
+      if (e instanceof NoSuchKey || (e as { name?: string }).name === "NoSuchKey") throw new BlobNotFoundError(ref);
+      throw e;
+    }
+  }
+
+  async putBytes(ref: string, bytes: Uint8Array, contentType = "application/octet-stream"): Promise<void> {
+    await this.s3.send(new PutObjectCommand({ Bucket: this.opts.bucket, Key: this.prefix + blobKey(ref), Body: bytes, ContentType: contentType }));
   }
 
   async putText(ref: string, text: string, contentType = "text/plain; charset=utf-8"): Promise<void> {
