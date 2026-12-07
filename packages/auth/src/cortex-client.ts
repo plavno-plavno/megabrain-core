@@ -1,0 +1,106 @@
+import {
+  AgentInfo,
+  AgentVersionResponse,
+  AvailableAgents,
+  CORTEX_INTERNAL_PREFIX,
+  CortexError,
+  PermissionsResponse,
+  TokenResponse,
+  UserContacts,
+  type AuthorizeRunRequest,
+  type CortexErrorCode,
+} from "@megabrain/contracts/cortex";
+import type { z } from "zod";
+
+/** Cortex ответил отказом: решение о правах, повторять бессмысленно. */
+export class CortexRefusedError extends Error {
+  constructor(
+    readonly code: CortexErrorCode,
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "CortexRefusedError";
+  }
+}
+
+/** Cortex недоступен (сеть, таймаут, 5xx): временная ситуация. */
+export class CortexUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CortexUnavailableError";
+  }
+}
+
+export interface CortexClientOptions {
+  readonly baseUrl: string;
+  readonly technicalToken: string;
+  readonly timeoutMs?: number;
+  readonly fetch?: typeof fetch;
+}
+
+/** Клиент внутреннего API cortex для runtime (`docs/contracts/cortex.md`). */
+export class CortexClient {
+  private readonly f: typeof fetch;
+  private readonly timeoutMs: number;
+
+  constructor(private readonly opts: CortexClientOptions) {
+    this.f = opts.fetch ?? fetch;
+    this.timeoutMs = opts.timeoutMs ?? 5_000;
+  }
+
+  getAgent(agentId: string): Promise<AgentInfo> {
+    return this.call("GET", `/agents/${encodeURIComponent(agentId)}`, AgentInfo);
+  }
+
+  getAgentVersion(agentId: string, version: number): Promise<AgentVersionResponse> {
+    return this.call("GET", `/agents/${encodeURIComponent(agentId)}/versions/${version}`, AgentVersionResponse);
+  }
+
+  listAvailableAgents(userId: string): Promise<AvailableAgents> {
+    return this.call("GET", `/users/${encodeURIComponent(userId)}/agents`, AvailableAgents);
+  }
+
+  getContacts(userId: string): Promise<UserContacts> {
+    return this.call("GET", `/users/${encodeURIComponent(userId)}/contacts`, UserContacts);
+  }
+
+  authorizeRun(req: AuthorizeRunRequest): Promise<TokenResponse> {
+    return this.call("POST", "/runs", TokenResponse, req);
+  }
+
+  renewRun(runId: string, token: string): Promise<TokenResponse> {
+    return this.call("POST", `/runs/${encodeURIComponent(runId)}/renew`, TokenResponse, { token });
+  }
+
+  upgradeRun(runId: string, token: string, version: number): Promise<TokenResponse> {
+    return this.call("POST", `/runs/${encodeURIComponent(runId)}/upgrade`, TokenResponse, { token, version });
+  }
+
+  getPermissions(runId: string, hash: string): Promise<PermissionsResponse> {
+    return this.call("GET", `/runs/${encodeURIComponent(runId)}/permissions?hash=${encodeURIComponent(hash)}`, PermissionsResponse);
+  }
+
+  private async call<S extends z.ZodType>(method: "GET" | "POST", path: string, schema: S, body?: unknown): Promise<z.infer<S>> {
+    let res: Response;
+    try {
+      res = await this.f(`${this.opts.baseUrl}${CORTEX_INTERNAL_PREFIX}${path}`, {
+        method,
+        headers: { authorization: `Bearer ${this.opts.technicalToken}`, "content-type": "application/json" },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (e) {
+      throw new CortexUnavailableError(`cortex ${method} ${path}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    if (res.status >= 500) throw new CortexUnavailableError(`cortex ${method} ${path}: HTTP ${res.status}`);
+    const text = await res.text();
+    const json: unknown = text ? JSON.parse(text) : null;
+    if (!res.ok) {
+      const err = CortexError.safeParse(json);
+      if (!err.success) throw new CortexUnavailableError(`cortex ${method} ${path}: HTTP ${res.status} without error body`);
+      throw new CortexRefusedError(err.data.code, res.status, err.data.message);
+    }
+    return schema.parse(json) as z.infer<S>;
+  }
+}
