@@ -12,6 +12,10 @@
       "default": "./dist/index.js"
     }
   },
-  "files": ["dist"],
-  "dependencies": {}
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "zod": "^4.6.7"
+  }
 }

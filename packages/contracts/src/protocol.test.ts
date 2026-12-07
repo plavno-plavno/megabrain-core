@@ -1,0 +1,461 @@
+import { describe, expect, it } from "vitest";
+import {
+  ApprovalRequest,
+  ApprovalResolved,
+  PROTOCOL_VERSION,
+  ServerMessage,
+  StreamEvent,
+  parseClientMessage,
+} from "./protocol.js";
+import { FsReadArgs, FsSearchArgs, FsUploadArgs, FsUploadResult, LOCAL_TOOL_SCHEMAS } from "./device-tools.js";
+
+describe("client-gateway: Известный тип сообщения", () => {
+  it("user.message: валидное сообщение пользователя", () => {
+    const raw = JSON.stringify({ type: "user.message", clientMessageId: "m1", text: "привет" });
+    const res = parseClientMessage(raw);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.message.type).toBe("user.message");
+      expect(res.message.clientMessageId).toBe("m1");
+      expect(res.message.text).toBe("привет");
+    }
+  });
+
+  it("client.hello: валидное приветствие с capabilities и roots", () => {
+    const raw = JSON.stringify({
+      type: "client.hello",
+      protocol: PROTOCOL_VERSION,
+      deviceId: "dev-1",
+      capabilities: ["fs.read"],
+      roots: [{ id: "r1", name: "Docs", path: "/home/user/docs" }],
+    });
+    const res = parseClientMessage(raw);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.message.type).toBe("client.hello");
+      expect(res.message.protocol).toBe(1);
+      expect(res.message.deviceId).toBe("dev-1");
+      expect(res.message.capabilities).toEqual(["fs.read"]);
+      expect(res.message.roots).toEqual([{ id: "r1", name: "Docs", path: "/home/user/docs" }]);
+    }
+  });
+
+  it("approval.decision: approve", () => {
+    const raw = JSON.stringify({
+      type: "approval.decision",
+      requestId: "req-1",
+      decisionId: "dec-1",
+      decision: "approve",
+    });
+    const res = parseClientMessage(raw);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.message.type).toBe("approval.decision");
+      expect(res.message.decision).toBe("approve");
+    }
+  });
+
+  it("approval.decision: reject", () => {
+    const raw = JSON.stringify({
+      type: "approval.decision",
+      requestId: "req-2",
+      decisionId: "dec-2",
+      decision: "reject",
+    });
+    const res = parseClientMessage(raw);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.message.type).toBe("approval.decision");
+      expect(res.message.decision).toBe("reject");
+    }
+  });
+
+  it("task.cancel: отмена задачи", () => {
+    const raw = JSON.stringify({ type: "task.cancel", taskId: "t1" });
+    const res = parseClientMessage(raw);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.message.type).toBe("task.cancel");
+      expect(res.message.taskId).toBe("t1");
+    }
+  });
+
+  it("task.pause: пауза задачи", () => {
+    const raw = JSON.stringify({ type: "task.pause", taskId: "t2" });
+    const res = parseClientMessage(raw);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.message.type).toBe("task.pause");
+      expect(res.message.taskId).toBe("t2");
+    }
+  });
+
+  it("stream.resume: с курсором", () => {
+    const raw = JSON.stringify({ type: "stream.resume", cursor: "cur-1" });
+    const res = parseClientMessage(raw);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.message.type).toBe("stream.resume");
+      expect(res.message.cursor).toBe("cur-1");
+    }
+  });
+
+  it("stream.resume: без курсора", () => {
+    const raw = JSON.stringify({ type: "stream.resume" });
+    const res = parseClientMessage(raw);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.message.type).toBe("stream.resume");
+      expect(res.message.cursor).toBeUndefined();
+    }
+  });
+
+  it("device.result: ok:true с result", () => {
+    const raw = JSON.stringify({
+      type: "device.result",
+      callId: "call-1",
+      ok: true,
+      result: { entries: [] },
+    });
+    const res = parseClientMessage(raw);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.message.type).toBe("device.result");
+      expect(res.message.ok).toBe(true);
+      expect(res.message.result).toEqual({ entries: [] });
+    }
+  });
+
+  it("device.result: ok:false с error code denied_by_user", () => {
+    const raw = JSON.stringify({
+      type: "device.result",
+      callId: "call-2",
+      ok: false,
+      error: { code: "denied_by_user", message: "user denied" },
+    });
+    const res = parseClientMessage(raw);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.message.type).toBe("device.result");
+      expect(res.message.ok).toBe(false);
+      expect(res.message.error.code).toBe("denied_by_user");
+    }
+  });
+});
+
+describe("client-gateway: Неизвестный тип сообщения", () => {
+  it("foo.bar: неизвестный тип", () => {
+    const raw = JSON.stringify({ type: "foo.bar", data: {} });
+    const res = parseClientMessage(raw);
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.type).toBe("error");
+      expect(res.error.code).toBe("unknown_type");
+      expect(res.error.ref).toBe("foo.bar");
+    }
+  });
+});
+
+describe("client-gateway: Некорректный конверт", () => {
+  it("не-JSON строка", () => {
+    const res = parseClientMessage("not json at all");
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe("invalid_message");
+    }
+  });
+
+  it("JSON массив", () => {
+    const res = parseClientMessage(JSON.stringify([1, 2, 3]));
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe("invalid_message");
+    }
+  });
+
+  it("объект без поля type", () => {
+    const res = parseClientMessage(JSON.stringify({ foo: "bar" }));
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe("invalid_message");
+    }
+  });
+
+  it("user.message с пустым text", () => {
+    const raw = JSON.stringify({ type: "user.message", clientMessageId: "m1", text: "" });
+    const res = parseClientMessage(raw);
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe("invalid_message");
+      expect(res.error.message).toContain("text");
+    }
+  });
+
+  it("client.hello с capability fs.write (недопустимо на этапе 1)", () => {
+    const raw = JSON.stringify({
+      type: "client.hello",
+      protocol: PROTOCOL_VERSION,
+      deviceId: "dev-1",
+      capabilities: ["fs.write"],
+      roots: [],
+    });
+    const res = parseClientMessage(raw);
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe("invalid_message");
+      expect(res.error.message).toContain("capabilities.0");
+    }
+  });
+
+  it("client.hello с protocol 2", () => {
+    const raw = JSON.stringify({
+      type: "client.hello",
+      protocol: 2,
+      deviceId: "dev-1",
+      capabilities: [],
+      roots: [],
+    });
+    const res = parseClientMessage(raw);
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe("invalid_message");
+    }
+  });
+
+  it("approval.decision с decision 'maybe'", () => {
+    const raw = JSON.stringify({
+      type: "approval.decision",
+      requestId: "req-1",
+      decisionId: "dec-1",
+      decision: "maybe",
+    });
+    const res = parseClientMessage(raw);
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe("invalid_message");
+    }
+  });
+
+  it("device.result ok:false без error", () => {
+    const raw = JSON.stringify({ type: "device.result", callId: "c1", ok: false });
+    const res = parseClientMessage(raw);
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe("invalid_message");
+    }
+  });
+});
+
+describe("client-gateway: ServerMessage схема", () => {
+  it("assistant.delta: валидное событие потока", () => {
+    const msg = { type: "assistant.delta", cursor: "c1", responseId: "r1", text: "hello" };
+    const parsed = ServerMessage.safeParse(msg);
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.type).toBe("assistant.delta");
+    }
+  });
+
+  it("assistant.reset: валидное событие потока", () => {
+    const msg = { type: "assistant.reset", cursor: "c1", responseId: "r1" };
+    const parsed = ServerMessage.safeParse(msg);
+    expect(parsed.success).toBe(true);
+  });
+
+  it("assistant.message: валидное событие потока", () => {
+    const msg = { type: "assistant.message", cursor: "c1", responseId: "r1", text: "done" };
+    const parsed = ServerMessage.safeParse(msg);
+    expect(parsed.success).toBe(true);
+  });
+
+  it("tool.started: валидное событие потока", () => {
+    const msg = { type: "tool.started", cursor: "c1", toolCallId: "tc1", tool: "fs.list", summary: "listing" };
+    const parsed = ServerMessage.safeParse(msg);
+    expect(parsed.success).toBe(true);
+  });
+
+  it("tool.finished: валидное событие потока", () => {
+    const msg = { type: "tool.finished", cursor: "c1", toolCallId: "tc1", tool: "fs.list", outcome: "ok" };
+    const parsed = ServerMessage.safeParse(msg);
+    expect(parsed.success).toBe(true);
+  });
+
+  it("approval.request: scope session", () => {
+    const msg = {
+      type: "approval.request",
+      cursor: "c1",
+      requestId: "req1",
+      tool: "fs.read",
+      args: { root: "r1", path: "file.txt" },
+      runId: "run1",
+      scope: "session",
+    };
+    const parsed = ServerMessage.safeParse(msg);
+    expect(parsed.success).toBe(true);
+  });
+
+  it("approval.resolved: outcome withdrawn", () => {
+    const msg = { type: "approval.resolved", cursor: "c1", requestId: "req1", outcome: "withdrawn" };
+    const parsed = ServerMessage.safeParse(msg);
+    expect(parsed.success).toBe(true);
+  });
+
+  it("task.update: валидное событие потока", () => {
+    const msg = {
+      type: "task.update",
+      cursor: "c1",
+      taskId: "t1",
+      kind: "agent_run",
+      title: "Task",
+      status: "running",
+    };
+    const parsed = ServerMessage.safeParse(msg);
+    expect(parsed.success).toBe(true);
+  });
+
+  it("notification: валидное событие потока", () => {
+    const msg = { type: "notification", cursor: "c1", notificationId: "n1", title: "Title", body: "Body" };
+    const parsed = ServerMessage.safeParse(msg);
+    expect(parsed.success).toBe(true);
+  });
+
+  it("stream.snapshot: валидное событие", () => {
+    const msg = {
+      type: "stream.snapshot",
+      cursor: "c1",
+      messages: [{ role: "user", id: "m1", text: "hi" }],
+      pendingApprovals: [],
+      tasks: [],
+    };
+    const parsed = ServerMessage.safeParse(msg);
+    expect(parsed.success).toBe(true);
+  });
+
+  it("device.call: с ISO deadline", () => {
+    const msg = {
+      type: "device.call",
+      callId: "call1",
+      tool: "fs.read",
+      args: { root: "r1", path: "f.txt" },
+      deadline: "2025-01-01T00:00:00Z",
+    };
+    const parsed = ServerMessage.safeParse(msg);
+    expect(parsed.success).toBe(true);
+  });
+
+  it("error: code auth_expired", () => {
+    const msg = { type: "error", code: "auth_expired", message: "token expired" };
+    const parsed = ServerMessage.safeParse(msg);
+    expect(parsed.success).toBe(true);
+  });
+
+  it("assistant.delta без cursor не проходит ServerMessage.safeParse", () => {
+    const msg = { type: "assistant.delta", responseId: "r1", text: "hello" };
+    const parsed = ServerMessage.safeParse(msg);
+    expect(parsed.success).toBe(false);
+  });
+
+  it("device.call с лишним cursor всё равно парсится как ServerMessage", () => {
+    const msg = {
+      type: "device.call",
+      callId: "call1",
+      tool: "fs.read",
+      args: {},
+      deadline: "2025-01-01T00:00:00Z",
+      cursor: "should-not-be-here",
+    };
+    const parsed = ServerMessage.safeParse(msg);
+    expect(parsed.success).toBe(true);
+  });
+
+  it("device.call не проходит StreamEvent.safeParse", () => {
+    const msg = {
+      type: "device.call",
+      callId: "call1",
+      tool: "fs.read",
+      args: {},
+      deadline: "2025-01-01T00:00:00Z",
+    };
+    const parsed = StreamEvent.safeParse(msg);
+    expect(parsed.success).toBe(false);
+  });
+});
+
+describe("client-gateway: Ограничения approval", () => {
+  it("approval.request с scope forever не проходит", () => {
+    const msg = {
+      type: "approval.request",
+      cursor: "c1",
+      requestId: "req1",
+      tool: "fs.read",
+      args: {},
+      runId: "run1",
+      scope: "forever",
+    };
+    const parsed = ApprovalRequest.safeParse(msg);
+    expect(parsed.success).toBe(false);
+  });
+
+  it("approval.resolved с outcome maybe не проходит", () => {
+    const msg = { type: "approval.resolved", cursor: "c1", requestId: "req1", outcome: "maybe" };
+    const parsed = ApprovalResolved.safeParse(msg);
+    expect(parsed.success).toBe(false);
+  });
+});
+
+describe("client-gateway: LOCAL_TOOL_SCHEMAS", () => {
+  it("ключи схем точно соответствуют ожидаемым инструментам", () => {
+    expect(Object.keys(LOCAL_TOOL_SCHEMAS)).toEqual(["fs.list", "fs.stat", "fs.search", "fs.read", "fs.upload"]);
+  });
+
+  it("FsReadArgs: offset по умолчанию 0", () => {
+    const parsed = FsReadArgs.parse({ root: "r1", path: "file.txt" });
+    expect(parsed.offset).toBe(0);
+  });
+
+  it("FsReadArgs: length 300000 отклоняется", () => {
+    const parsed = FsReadArgs.safeParse({ root: "r1", path: "file.txt", length: 300_000 });
+    expect(parsed.success).toBe(false);
+  });
+
+  it("FsSearchArgs: limit по умолчанию 50, content по умолчанию false", () => {
+    const parsed = FsSearchArgs.parse({ root: "r1", query: "test" });
+    expect(parsed.limit).toBe(50);
+    expect(parsed.content).toBe(false);
+  });
+
+  it("FsUploadArgs: targetPath не начинающийся с inbox/ отклоняется", () => {
+    const parsed = FsUploadArgs.safeParse({
+      root: "r1",
+      path: "file.bin",
+      uploadUrl: "https://example.com/upload",
+      targetPath: "docs/file.bin",
+      expiresAt: "2025-01-01T00:00:00Z",
+      maxBytes: 1024,
+    });
+    expect(parsed.success).toBe(false);
+  });
+
+  it("FsUploadArgs: uploadUrl не являющийся URL отклоняется", () => {
+    const parsed = FsUploadArgs.safeParse({
+      root: "r1",
+      path: "file.bin",
+      uploadUrl: "not-a-url",
+      targetPath: "inbox/file.bin",
+      expiresAt: "2025-01-01T00:00:00Z",
+      maxBytes: 1024,
+    });
+    expect(parsed.success).toBe(false);
+  });
+
+  it("FsUploadResult: sha256 не из 64 строчных hex символов отклоняется", () => {
+    const parsed = FsUploadResult.safeParse({ size: 100, sha256: "ABCDEF" });
+    expect(parsed.success).toBe(false);
+  });
+
+  it("FsUploadResult: валидный sha256 принимается", () => {
+    const validSha = "a".repeat(64);
+    const parsed = FsUploadResult.safeParse({ size: 100, sha256: validSha });
+    expect(parsed.success).toBe(true);
+  });
+});

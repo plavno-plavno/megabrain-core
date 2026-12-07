@@ -7,11 +7,11 @@
 ## ADDED Requirements
 
 ### Requirement: Единый конверт протокола
-Шлюз SHALL обмениваться с любым клиентом сообщениями в одном JSON-конверте с полем типа. От клиента принимаются `user.message`, `approval.decision`, `task.cancel`, `task.pause`, `stream.resume`, `client.hello`, `device.result`; клиенту отправляются `device.call`, `assistant.delta`, `assistant.reset`, `assistant.message`, `tool.started`, `tool.finished`, `approval.request`, `approval.resolved`, `task.update`, `notification`, `error` (концепт 4.2).
+Шлюз SHALL обмениваться с любым клиентом сообщениями в одном JSON-конверте с полем типа. От клиента принимаются `user.message`, `approval.decision`, `task.cancel`, `task.pause`, `stream.resume`, `client.hello`, `device.result`; клиенту отправляются `device.call`, `assistant.delta`, `assistant.reset`, `assistant.message`, `tool.started`, `tool.finished`, `approval.request`, `approval.resolved`, `task.update`, `notification`, `stream.snapshot`, `error` (концепт 4.2).
 
 #### Scenario: Сообщения сверх таблицы концепта
 - **WHEN** сервер снимает запрос согласования, сбрасывает частичный ответ или сообщает об ошибке
-- **THEN** он использует `approval.resolved`, `assistant.reset` и `error` — типы, добавленные к таблице 4.2 концепта
+- **THEN** он использует `approval.resolved`, `assistant.reset`, `stream.snapshot` и `error` — типы, добавленные к таблице 4.2 концепта
 
 #### Scenario: Известный тип сообщения
 - **WHEN** клиент отправляет корректный конверт с типом `user.message`
@@ -86,7 +86,7 @@
 
 #### Scenario: Курсор за пределами хранимого потока
 - **WHEN** клиент отправляет курсор, для которого поток уже недоступен
-- **THEN** шлюз сообщает об этом клиенту и отдаёт актуальное состояние диалога вместо молчаливого пропуска
+- **THEN** шлюз отдаёт `stream.snapshot` с актуальным состоянием диалога и курсором, с которого продолжается поток, вместо молчаливого пропуска
 
 ### Requirement: Несколько устройств на одном диалоге
 Шлюз SHALL поддерживать одновременные соединения нескольких устройств одного пользователя. Все они подписаны на один harness и получают один и тот же поток диалога (концепт 4.2).
