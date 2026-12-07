@@ -10,17 +10,19 @@
     "build": "tsc -b",
     "clean": "tsc -b --clean",
     "typecheck": "tsc -b",
-    "lint": "eslint .",
+    "lint": "eslint . && redocly lint docs/api/space.openapi.json",
     "test": "vitest run --project unit",
     "check": "pnpm build && pnpm lint && pnpm test",
     "stand:up": "infra/stand/scripts/up.sh",
     "stand:check": "infra/stand/scripts/check.sh",
     "stand:down": "docker compose --env-file infra/stand/.env -f infra/stand/compose.yaml down",
     "stand:reset": "docker compose --env-file infra/stand/.env -f infra/stand/compose.yaml down -v",
-    "test:int": "vitest run --project integration"
+    "test:int": "vitest run --project integration",
+    "lint:api": "redocly lint docs/api/space.openapi.json"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.0",
+    "@redocly/cli": "2.87.0",
     "@types/node": "^24.0.0",
     "eslint": "^10.0.0",
     "typescript": "~5.9.3",

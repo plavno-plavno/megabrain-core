@@ -24,6 +24,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Build
         run: pnpm build
+      - name: Generated API description is up to date
+        run: pnpm --filter @megabrain/contracts space:openapi && git diff --exit-code docs/api
       - name: Lint
         run: pnpm lint
       - name: Test (unit, workflow, replay of stored histories)

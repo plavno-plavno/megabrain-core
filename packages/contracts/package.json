@@ -26,5 +26,8 @@
   "dependencies": {
     "jose": "^6.3.0",
     "zod": "^4.6.7"
+  },
+  "scripts": {
+    "space:openapi": "node --experimental-strip-types scripts/space-openapi.ts"
   }
 }
