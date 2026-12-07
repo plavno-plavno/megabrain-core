@@ -90,7 +90,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   const info = workflowInfo();
   const workflowId = info.workflowId;
   const isHarness = input.kind === "harness";
-  const streamKey = input.streamKey ?? (isHarness ? workflowId : undefined);
+  // События фермы (запросы согласования, статус) идут в поток harness'а владельца (design, решение 7).
+  const streamKey = input.streamKey ?? (isHarness ? workflowId : harnessWorkflowId(input.tenant, input.userId));
   const c: CarriedState | undefined = input.carried;
 
   // --- Состояние (переносится через Continue-As-New) ---
@@ -482,6 +483,11 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     );
     return next({ ...input, agentVersion: nextVersion, carried });
   }
+}
+
+/** Идентификатор harness'а пользователя (спека `harness`, «Один harness на пользователя»). */
+export function harnessWorkflowId(tenant: string, userId: string): string {
+  return `harness/${tenant}/${userId}`;
 }
 
 class CancelledDuringWait extends Error {}
