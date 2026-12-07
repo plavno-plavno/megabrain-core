@@ -49,6 +49,29 @@ export const SessionTokenClaims = z.object({
 });
 export type SessionTokenClaims = z.infer<typeof SessionTokenClaims>;
 
+/**
+ * `POST /internal/v1/tools` — регистрация встроенных инструментов релизом воркеров (cortex, `tool-registry`).
+ * Повтор той же пары «имя и версия» с теми же данными безопасен; другой класс очереди — конфликт `409 tool_conflict`.
+ */
+export const ToolRegistration = z.object({
+  /** Релиз воркеров (Build ID), который регистрирует инструменты. */
+  release: z.string().min(1).max(200),
+  tools: z
+    .array(
+      z.object({
+        name: z.string().regex(/^[a-z0-9][a-z0-9._-]*$/).max(100),
+        version: z.number().int().positive(),
+        queue: z.enum(["llm", "mcp", "web-fetch", "docs", "space", "system", "device", "notify"]),
+        description: z.string().max(1000).optional(),
+      }),
+    )
+    .min(1)
+    .max(500),
+});
+export type ToolRegistration = z.infer<typeof ToolRegistration>;
+export const ToolRegistrationResult = z.object({ registered: z.number().int(), unchanged: z.number().int() });
+export type ToolRegistrationResult = z.infer<typeof ToolRegistrationResult>;
+
 /** Разрешённый запуску инструмент: ключ как в `specTools`, политика согласования токена и класс риска. */
 export const GrantedTool = z.object({
   key: z.string().min(1).max(300),
@@ -114,6 +137,9 @@ export const CortexErrorCode = z.enum([
   "version_not_published",
   "permissions_outdated",
   "invalid_request",
+  "tool_conflict",
+  "connection_closed",
+  "conflict",
 ]);
 export type CortexErrorCode = z.infer<typeof CortexErrorCode>;
 export const CortexError = z.object({ code: CortexErrorCode, message: z.string() });
