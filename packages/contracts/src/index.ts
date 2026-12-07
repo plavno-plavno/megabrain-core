@@ -3,3 +3,6 @@ export const PACKAGE_NAME = "@megabrain/contracts";
 
 export * from "./protocol.js";
 export * from "./device-tools.js";
+export * from "./approval.js";
+export * from "./agent-spec.js";
+export * from "./agent-events.js";
