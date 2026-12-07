@@ -1,0 +1,22 @@
+{
+  "name": "@megabrain/stream",
+  "version": "0.1.0",
+  "private": true,
+  "description": "StreamPort: поток диалога в клиент на Redis Streams с монотонным курсором",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@megabrain/contracts": "workspace:*",
+    "ioredis": "^6.1.1"
+  }
+}
