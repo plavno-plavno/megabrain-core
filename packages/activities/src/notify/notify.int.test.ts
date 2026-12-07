@@ -50,6 +50,8 @@ describe("notifications: доставка", () => {
   beforeAll(async () => {
     stub = await startStub((c) => {
       (c.users["user:7"] as { phone: string | null }).phone = null;
+      // Пользователь без e-mail (SSO не передал) и без номера.
+      c.users["user:8"] = { ...(c.users["user:7"] as object), email: null, phone: null } as (typeof c.users)[string];
     });
     wa = createServer((req, res) => {
       let body = "";
@@ -106,6 +108,15 @@ describe("notifications: доставка", () => {
   it("notifications: В профиле нет номера телефона — уходит на e-mail, замена фиксируется", async () => {
     const input = n({ userId: "user:7", channel: "whatsapp" });
     expect(await run(input)).toEqual({ delivered: "email", fallback: "no_phone" });
+  });
+
+  it("notifications: Нет ни e-mail, ни WhatsApp — уведомление остаётся только в клиенте, внешней отправки нет", async () => {
+    const input = n({ userId: "user:8" });
+    expect(await run(input)).toEqual({ delivered: "client", fallback: "no_external_contact" });
+    expect(await run(n({ userId: "user:8", channel: "whatsapp" }))).toEqual({ delivered: "client", fallback: "no_external_contact" });
+    expect(await mails(input.title)).toHaveLength(0);
+    const { records } = await stream.readAfter("harness/acme/user:8", undefined);
+    expect(JSON.stringify(records)).toContain(input.notificationId);
   });
 
   it("notifications: Провайдер отклонил сообщение — один раз на e-mail", async () => {

@@ -44,7 +44,7 @@ export function availableChannels(deps: Pick<NotifyDeps, "whatsapp">): ("email" 
 
 /**
  * Activity очереди `notify` (design, решение 12): в подключённые клиенты — сообщением `notification` в потоке
- * диалога; если клиентов нет — по внешнему каналу: указанный → настройка пользователя → e-mail. Контакты — из
+ * диалога; если клиентов нет — по внешнему каналу: указанный → настройка пользователя → e-mail; без e-mail и WhatsApp — только в клиенте. Контакты — из
  * cortex, не из аргументов модели. Повтор того же уведомления сообщение не дублирует.
  */
 export function createNotifyActivities(deps: NotifyDeps) {
@@ -79,11 +79,13 @@ export function createNotifyActivities(deps: NotifyDeps) {
         fallback = !deps.whatsapp ? "whatsapp_not_configured" : "no_phone";
         channel = "email";
       }
+      // Нет ни e-mail, ни WhatsApp — уведомление остаётся в клиенте: оно уже в потоке диалога и придёт при подключении.
+      if (channel === "email" && !contacts.email) return { delivered: "client", fallback: "no_external_contact" };
       // Во внешний канал — только название, статус и краткое подтверждение (спека «Без содержимого документов и секретов»).
       const safe: NotifyInput = { ...n, body: n.body.length > max ? `${n.body.slice(0, max - 1)}…` : n.body };
       const send = async (ch: "email" | "whatsapp") => {
         const adapter = ch === "whatsapp" ? (deps.whatsapp as ExternalChannel) : deps.email;
-        const to = ch === "whatsapp" ? (contacts.phone as string) : contacts.email;
+        const to = ch === "whatsapp" ? (contacts.phone as string) : (contacts.email as string);
         const sent = await once(`mb:notify:${n.notificationId}:${ch}`, () => adapter.send(to, safe));
         return sent ? ch : ("duplicate" as const);
       };
@@ -91,6 +93,7 @@ export function createNotifyActivities(deps: NotifyDeps) {
         return { delivered: await send(channel), ...(fallback ? { fallback } : {}) };
       } catch (e) {
         if (e instanceof ChannelRejectedError && channel === "whatsapp") {
+          if (!contacts.email) return { delivered: "client", fallback: "whatsapp_rejected_no_email" };
           // WhatsApp не доставит на этот номер — один раз уходим на e-mail, отказ фиксируется.
           return { delivered: await send("email"), fallback: "whatsapp_rejected" };
         }

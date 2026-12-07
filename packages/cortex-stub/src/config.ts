@@ -20,7 +20,7 @@ export const StubConfig = z.object({
     z.object({
       status: z.enum(["active", "disabled"]).default("active"),
       roles: z.array(z.string()).default(["employee"]),
-      email: z.email(),
+      email: z.email().nullable(),
       phone: z.string().nullable().default(null),
       preferredChannel: z.enum(["email", "whatsapp"]).nullable().default(null),
       /** Агенты, которые пользователь вправе запускать (`agent:run`). */

@@ -191,7 +191,8 @@ export type ConnectionInfo = z.infer<typeof ConnectionInfo>;
 
 /** `GET /internal/v1/users/{userId}/contacts` — контакты для уведомлений (cortex, `identity-access`). */
 export const UserContacts = z.object({
-  email: z.email(),
+  /** null — адреса нет (SSO его не передал): уведомления без WhatsApp остаются в клиенте. */
+  email: z.email().nullable(),
   phone: z.string().regex(/^\+[1-9]\d{6,14}$/).nullable(),
   preferredChannel: z.enum(["email", "whatsapp"]).nullable(),
 });
