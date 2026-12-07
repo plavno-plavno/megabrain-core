@@ -15,6 +15,8 @@ export const StubConfig = z.object({
   toolsHashThreshold: z.number().int().positive().default(50),
   /** Токены технических учёток, которым открыт внутренний API. */
   technicalTokens: z.array(z.string().min(8)).min(1),
+  /** Проверки номера: `userId → verificationId → {phone, code}`. */
+  phoneVerifications: z.record(z.string(), z.record(z.string(), z.object({ phone: z.string(), code: z.string() }))).default({}),
   users: z.record(
     z.string(),
     z.object({
@@ -23,6 +25,11 @@ export const StubConfig = z.object({
       email: z.email().nullable(),
       phone: z.string().nullable().default(null),
       preferredChannel: z.enum(["email", "whatsapp"]).nullable().default(null),
+      /** Подключённый ящик; токен доступа заглушка выдаёт фиктивный. */
+      mailbox: z
+        .object({ provider: z.enum(["google", "microsoft"]), address: z.email(), state: z.enum(["connected", "reauth_required"]).default("connected") })
+        .nullable()
+        .default(null),
       /** Агенты, которые пользователь вправе запускать (`agent:run`). */
       canRun: z.array(z.string()).default([]),
       /** Инструменты, на которые у пользователя нет права. */

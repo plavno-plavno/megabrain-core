@@ -14,6 +14,8 @@ export interface NotifyInput {
   /** Канал, указанный при создании наблюдения или задачи. */
   readonly channel?: "email" | "whatsapp";
   readonly link?: string;
+  /** Пробное уведомление из мастера: во внешний канал даже при открытом клиенте. */
+  readonly forceExternal?: boolean;
 }
 
 /** Внешний канал доставки. */
@@ -33,6 +35,10 @@ export interface NotifyDeps {
   readonly email: ExternalChannel;
   /** WhatsApp есть, только если он настроен в установке (спека «Канал WhatsApp»). */
   readonly whatsapp?: ExternalChannel;
+  /** Письма через подключённый ящик Gmail или Outlook; без него — только SMTP. */
+  readonly mailbox?: import("./channels.js").MailboxSender;
+  /** Код подтверждения номера в WhatsApp; без него код не отправляется. */
+  readonly phoneCode?: import("./channels.js").PhoneCodeSender;
   /** Сколько символов текста допускается во внешнем канале (без полного содержимого документов). */
   readonly maxExternalChars?: number;
 }
@@ -48,19 +54,44 @@ export function availableChannels(deps: Pick<NotifyDeps, "whatsapp">): ("email" 
  * cortex, не из аргументов модели. Повтор того же уведомления сообщение не дублирует.
  */
 export function createNotifyActivities(deps: NotifyDeps) {
-  const max = deps.maxExternalChars ?? 500;
-  const once = async (key: string, fn: () => Promise<void>): Promise<boolean> => {
-    // Отметка ставится после успешной отправки: сбой до неё приводит к повтору, а не к потере.
-    if ((await deps.redis.exists(key)) === 1) return false;
-    await fn();
-    await deps.redis.set(key, "1", "EX", 30 * 86_400);
-    return true;
-  };
-
+  const notifyOwner = createNotifyOwner(deps);
   return {
-    async notifyOwner(n: NotifyInput): Promise<{ delivered: "client" | "email" | "whatsapp" | "duplicate"; fallback?: string }> {
+    notifyOwner,
+    /** Код подтверждения номера (событие cortex `user.phone_verification_requested`). */
+    async sendPhoneCode(tenant: string, userId: string, verificationId: string): Promise<{ sent: boolean }> {
+      void tenant;
+      if (!deps.phoneCode) return { sent: false };
+      const v = await deps.cortex.getPhoneVerification(userId, verificationId);
+      const sent = await once(deps, `mb:phone-code:${verificationId}`, () => (deps.phoneCode as import("./channels.js").PhoneCodeSender).send(v.phone, v.code, verificationId));
+      return { sent };
+    },
+    /** Пробное уведомление из мастера настройки (событие cortex `user.test_notification_requested`). */
+    sendTest(tenant: string, userId: string, eventId: string) {
+      return notifyOwner({
+        tenant,
+        userId,
+        notificationId: `test:${eventId}`,
+        title: "Пробное уведомление megabrain",
+        body: "Всё настроено: так будут приходить сообщения о готовых задачах и сработавших наблюдениях.",
+        forceExternal: true,
+      });
+    },
+  };
+}
+
+// Отметка ставится после успешной отправки: сбой до неё приводит к повтору, а не к потере.
+async function once(deps: Pick<NotifyDeps, "redis">, key: string, fn: () => Promise<void>): Promise<boolean> {
+  if ((await deps.redis.exists(key)) === 1) return false;
+  await fn();
+  await deps.redis.set(key, "1", "EX", 30 * 86_400);
+  return true;
+}
+
+function createNotifyOwner(deps: NotifyDeps) {
+  const max = deps.maxExternalChars ?? 500;
+  return async function notifyOwner(n: NotifyInput): Promise<{ delivered: "client" | "email" | "whatsapp" | "duplicate"; via?: "google" | "microsoft"; fallback?: string }> {
       const harness = `harness/${n.tenant}/${n.userId}`;
-      await once(`mb:notify:${n.notificationId}:client`, async () => {
+      await once(deps, `mb:notify:${n.notificationId}:client`, async () => {
         await deps.stream.publish(harness, {
           type: "notification",
           notificationId: n.notificationId,
@@ -70,7 +101,7 @@ export function createNotifyActivities(deps: NotifyDeps) {
         });
       });
       const connected = (await deps.presence.list(n.tenant, n.userId)).length > 0;
-      if (connected) return { delivered: "client" };
+      if (connected && !n.forceExternal) return { delivered: "client" };
 
       const contacts = await deps.cortex.getContacts(n.userId);
       let channel: "email" | "whatsapp" = n.channel ?? contacts.preferredChannel ?? "email";
@@ -79,27 +110,49 @@ export function createNotifyActivities(deps: NotifyDeps) {
         fallback = !deps.whatsapp ? "whatsapp_not_configured" : "no_phone";
         channel = "email";
       }
+      const box = deps.mailbox ? (contacts.mailbox ?? null) : null;
+      const emailTo = contacts.email ?? (box?.state === "connected" ? box.address : null);
       // Нет ни e-mail, ни WhatsApp — уведомление остаётся в клиенте: оно уже в потоке диалога и придёт при подключении.
-      if (channel === "email" && !contacts.email) return { delivered: "client", fallback: "no_external_contact" };
+      if (channel === "email" && !emailTo) return { delivered: "client", fallback: "no_external_contact" };
       // Во внешний канал — только название, статус и краткое подтверждение (спека «Без содержимого документов и секретов»).
       const safe: NotifyInput = { ...n, body: n.body.length > max ? `${n.body.slice(0, max - 1)}…` : n.body };
+      let via: "google" | "microsoft" | undefined;
+      /** Письмо: через подключённый ящик, а если он недоступен — по SMTP на адрес из профиля. */
+      const sendEmail = async () => {
+        if (box) {
+          const tok = box.state === "connected" ? await deps.cortex.getMailboxToken(n.userId) : ({ state: "reauth_required" } as const);
+          if (tok.state === "connected") {
+            try {
+              await deps.mailbox?.send(tok, safe);
+              via = tok.provider;
+              return;
+            } catch (e) {
+              if (!(e instanceof ChannelRejectedError) || !contacts.email) throw e;
+              fallback = "mailbox_rejected";
+            }
+          } else fallback = "mailbox_reauth_required";
+          if (!contacts.email) throw new ChannelRejectedError("mailbox unavailable and no profile e-mail");
+        }
+        await deps.email.send(contacts.email as string, safe);
+      };
       const send = async (ch: "email" | "whatsapp") => {
-        const adapter = ch === "whatsapp" ? (deps.whatsapp as ExternalChannel) : deps.email;
-        const to = ch === "whatsapp" ? (contacts.phone as string) : (contacts.email as string);
-        const sent = await once(`mb:notify:${n.notificationId}:${ch}`, () => adapter.send(to, safe));
+        const sent = await once(deps, `mb:notify:${n.notificationId}:${ch}`, () =>
+          ch === "whatsapp" ? (deps.whatsapp as ExternalChannel).send(contacts.phone as string, safe) : sendEmail(),
+        );
         return sent ? ch : ("duplicate" as const);
       };
+      const result = (delivered: Awaited<ReturnType<typeof send>>) => ({ delivered, ...(via ? { via } : {}), ...(fallback ? { fallback } : {}) });
       try {
-        return { delivered: await send(channel), ...(fallback ? { fallback } : {}) };
+        return result(await send(channel));
       } catch (e) {
         if (e instanceof ChannelRejectedError && channel === "whatsapp") {
-          if (!contacts.email) return { delivered: "client", fallback: "whatsapp_rejected_no_email" };
+          if (!emailTo) return { delivered: "client", fallback: "whatsapp_rejected_no_email" };
           // WhatsApp не доставит на этот номер — один раз уходим на e-mail, отказ фиксируется.
-          return { delivered: await send("email"), fallback: "whatsapp_rejected" };
+          const d = await send("email");
+          return { ...result(d), fallback: "whatsapp_rejected" };
         }
         if (e instanceof ChannelRejectedError) throw ApplicationFailure.create({ type: "NotificationRejected", message: e.message, nonRetryable: true });
         throw e; // временный сбой — повтор по политике очереди notify
       }
-    },
   };
 }

@@ -7,6 +7,8 @@ import {
   PermissionsResponse,
   TokenResponse,
   UserContacts,
+  MailboxToken,
+  PhoneVerification,
   type AuthorizeRunRequest,
   type CortexErrorCode,
 } from "@megabrain/contracts/cortex";
@@ -63,6 +65,16 @@ export class CortexClient {
 
   getContacts(userId: string): Promise<UserContacts> {
     return this.call("GET", `/users/${encodeURIComponent(userId)}/contacts`, UserContacts);
+  }
+
+  /** Токен доступа к подключённому ящику пользователя (Gmail или Outlook). */
+  getMailboxToken(userId: string): Promise<MailboxToken> {
+    return this.call("GET", `/users/${encodeURIComponent(userId)}/mailbox-token`, MailboxToken);
+  }
+
+  /** Номер и код подтверждения для отправки в WhatsApp. */
+  getPhoneVerification(userId: string, verificationId: string): Promise<PhoneVerification> {
+    return this.call("GET", `/users/${encodeURIComponent(userId)}/phone-verifications/${encodeURIComponent(verificationId)}`, PhoneVerification);
   }
 
   authorizeRun(req: AuthorizeRunRequest): Promise<TokenResponse> {

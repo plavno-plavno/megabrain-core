@@ -16,6 +16,7 @@ describe("run-authorization: Реакция на события отзыва (с
   let stub: RunningStub;
   let rt: Runtime;
   let consumer: { close(): Promise<void> };
+  const calls: string[] = [];
   const model = new ScriptedLanguageModel((o: LanguageModelV4CallOptions): ScriptedReply => {
     const last = o.prompt[o.prompt.length - 1];
     if (last?.role === "user") {
@@ -59,7 +60,7 @@ describe("run-authorization: Реакция на события отзыва (с
     );
     for (const u of ["user:42", "user:7"]) await rt.client.workflow.getHandle(`harness/acme/${u}`).terminate("setup").catch(() => undefined);
     void rt.run();
-    consumer = await startCortexEventsConsumer(["127.0.0.1:19092"], { client: rt.client, redis: rt.redis, revocations: new DeviceRevocations(rt.redis) }, `test-${tag}`);
+    consumer = await startCortexEventsConsumer(["127.0.0.1:19092"], { client: rt.client, redis: rt.redis, revocations: new DeviceRevocations(rt.redis), notifications: { sendPhoneCode: async (_t, u, v) => void calls.push(`code ${u} ${v}`), sendTest: async (_t, u) => void calls.push(`test ${u}`) } }, `test-${tag}`);
     await delay(2_000);
   }, 120_000);
 
@@ -162,6 +163,15 @@ describe("run-authorization: Реакция на события отзыва (с
     await until(async () => got.some((m) => m.includes(`dev-${tag}`)));
     expect(await new DeviceRevocations(rt.redis).isRevoked(`dev-${tag}`, Math.floor(Date.parse(revokedAt) / 1000) - 1)).toBe(true);
     sub.disconnect();
+    await pub.close();
+  }, 60_000);
+
+  it("notification-channels: код подтверждения и пробное уведомление — по событиям cortex, без номера и кода в событии", async () => {
+    const pub = publisher();
+    const vid = randomUUID();
+    await pub.publish(event({ type: "user.phone_verification_requested", userId: "user:42", verificationId: vid }) as never);
+    await pub.publish(event({ type: "user.test_notification_requested", userId: "user:42" }) as never);
+    await until(async () => calls.includes(`code user:42 ${vid}`) && calls.includes("test user:42"));
     await pub.close();
   }, 60_000);
 });

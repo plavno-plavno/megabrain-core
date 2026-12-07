@@ -141,7 +141,22 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
       api.get<{ Params: { userId: string } }>("/users/:userId/contacts", async (req, reply) => {
         const user = config.users[req.params.userId];
         if (!user) return fail(reply, 404, "not_found", "user not found");
-        return { email: user.email, phone: user.phone, preferredChannel: user.preferredChannel };
+        return { email: user.email, phone: user.phone, preferredChannel: user.preferredChannel, mailbox: user.mailbox };
+      });
+
+      api.get<{ Params: { userId: string } }>("/users/:userId/mailbox-token", async (req, reply) => {
+        const user = config.users[req.params.userId];
+        if (!user) return fail(reply, 404, "not_found", "user not found");
+        const m = user.mailbox;
+        if (!m) return { state: "none" };
+        if (m.state !== "connected") return { state: "reauth_required", provider: m.provider, address: m.address };
+        return { state: "connected", provider: m.provider, address: m.address, accessToken: `stub-${m.provider}-token`, expiresAt: new Date(Date.now() + 3_600_000).toISOString() };
+      });
+
+      api.get<{ Params: { userId: string; vid: string } }>("/users/:userId/phone-verifications/:vid", async (req, reply) => {
+        const v = config.phoneVerifications[req.params.userId]?.[req.params.vid];
+        if (!v) return fail(reply, 404, "not_found", "verification not found or expired");
+        return v;
       });
 
       api.get<{ Params: { connectionId: string } }>("/connections/:connectionId", async (req, reply) => {

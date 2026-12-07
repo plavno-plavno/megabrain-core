@@ -11,6 +11,11 @@ export interface CortexEventDeps {
   readonly client: Client;
   readonly redis: Redis;
   readonly revocations: DeviceRevocations;
+  /** Отправка кода подтверждения номера и пробного уведомления; без неё такие события не обрабатываются. */
+  readonly notifications?: {
+    sendPhoneCode(tenant: string, userId: string, verificationId: string): Promise<void>;
+    sendTest(tenant: string, userId: string, eventId: string): Promise<void>;
+  };
 }
 
 const quote = (v: string) => `'${v.replace(/'/g, "\\'")}'`;
@@ -67,6 +72,13 @@ export async function handleCortexEvent(raw: unknown, deps: CortexEventDeps): Pr
       await deps.redis.publish(DEVICE_REVOKED_CHANNEL, JSON.stringify({ deviceId: e.deviceId, revokedAt: at }));
       return { handled: true, affected: 0 };
     }
+    case "user.phone_verification_requested":
+      // Код подтверждения номера уходит в WhatsApp (спека cortex `notification-channels`).
+      await deps.notifications?.sendPhoneCode(e.tenant, e.userId, e.verificationId);
+      return { handled: deps.notifications !== undefined, affected: 0 };
+    case "user.test_notification_requested":
+      await deps.notifications?.sendTest(e.tenant, e.userId, e.id);
+      return { handled: deps.notifications !== undefined, affected: 0 };
   }
 }
 

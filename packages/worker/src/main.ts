@@ -11,7 +11,7 @@ const rt = await createRuntime(config);
 // Потребитель событий cortex — в процессах с очередями инструментов: он сигналит workflow и пишет отзывы устройств.
 const events =
   config.kafkaBrokers && config.roles.includes("tools")
-    ? await startCortexEventsConsumer([...config.kafkaBrokers], { client: rt.client, redis: rt.redis, revocations: new DeviceRevocations(rt.redis) })
+    ? await startCortexEventsConsumer([...config.kafkaBrokers], { client: rt.client, redis: rt.redis, revocations: new DeviceRevocations(rt.redis), notifications: rt.notifications })
     : undefined;
 let stopping = false;
 const stop = async () => {

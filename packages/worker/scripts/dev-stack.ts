@@ -65,7 +65,7 @@ for (const u of users) {
 }
 
 const revocations = new DeviceRevocations(rt.redis);
-const events = await startCortexEventsConsumer(brokers, { client: rt.client, redis: rt.redis, revocations }, "megabrain-core-dev-stack").catch((e: Error) => {
+const events = await startCortexEventsConsumer(brokers, { client: rt.client, redis: rt.redis, revocations, notifications: rt.notifications }, "megabrain-core-dev-stack").catch((e: Error) => {
   console.warn(`events consumer not started: ${e.message}`);
   return undefined;
 });

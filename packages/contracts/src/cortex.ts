@@ -195,8 +195,32 @@ export const UserContacts = z.object({
   email: z.email().nullable(),
   phone: z.string().regex(/^\+[1-9]\d{6,14}$/).nullable(),
   preferredChannel: z.enum(["email", "whatsapp"]).nullable(),
+  /** Подключённый ящик Gmail или Outlook: письма-уведомления уходят через него самому пользователю. */
+  mailbox: z
+    .object({ provider: z.enum(["google", "microsoft"]), address: z.email(), state: z.enum(["connected", "reauth_required"]) })
+    .nullable()
+    .optional(),
 });
 export type UserContacts = z.infer<typeof UserContacts>;
+
+/** `GET /internal/v1/users/{userId}/mailbox-token` — токен доступа к подключённому ящику (cortex, `notification-channels`). */
+export const MailboxToken = z.discriminatedUnion("state", [
+  z.object({
+    state: z.literal("connected"),
+    provider: z.enum(["google", "microsoft"]),
+    address: z.email(),
+    accessToken: z.string().min(1),
+    expiresAt: z.iso.datetime(),
+  }),
+  /** Провайдер отверг обновление токена: нужен повторный вход, письмо — по резервному каналу. */
+  z.object({ state: z.literal("reauth_required"), provider: z.enum(["google", "microsoft"]), address: z.email() }),
+  z.object({ state: z.literal("none") }),
+]);
+export type MailboxToken = z.infer<typeof MailboxToken>;
+
+/** `GET /internal/v1/users/{userId}/phone-verifications/{id}` — номер и код для отправки в WhatsApp. */
+export const PhoneVerification = z.object({ phone: z.string().regex(/^\+[1-9]\d{6,14}$/), code: z.string().regex(/^\d{6}$/) });
+export type PhoneVerification = z.infer<typeof PhoneVerification>;
 
 // ---------------------------------------------------------------------------------------------
 // События mb.cortex.events
@@ -225,6 +249,10 @@ export const CortexEvent = z.discriminatedUnion("type", [
     revokedAt: z.iso.datetime(),
   }),
   z.object({ type: z.literal("connection.closed"), ...eventBase, connectionId: z.string().regex(/^mcp:\S+$/) }),
+  /** Пользователь запросил код подтверждения номера; номер и код core берёт по внутреннему API, в событии их нет. */
+  z.object({ type: z.literal("user.phone_verification_requested"), ...eventBase, userId: z.string().min(1), verificationId: z.uuid() }),
+  /** Пользователь попросил пробное уведомление из мастера настройки. */
+  z.object({ type: z.literal("user.test_notification_requested"), ...eventBase, userId: z.string().min(1) }),
 ]);
 export type CortexEvent = z.infer<typeof CortexEvent>;
 

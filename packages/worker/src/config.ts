@@ -42,7 +42,7 @@ export interface ProcessConfig {
   readonly technicalToken?: string;
   readonly kafkaBrokers?: readonly string[];
   readonly smtp?: { readonly host: string; readonly port: number; readonly from: string; readonly secure?: boolean; readonly user?: string; readonly pass?: string };
-  readonly whatsapp?: { readonly phoneNumberId: string; readonly tokenSecretPath: string; readonly template: { readonly name: string; readonly language: string } };
+  readonly whatsapp?: { readonly phoneNumberId: string; readonly tokenSecretPath: string; readonly template: { readonly name: string; readonly language: string }; readonly codeTemplate?: { readonly name: string; readonly language: string } };
 }
 
 /** Настройки процесса исполняющего контура из окружения (см. docs/runbook/deploy.md, «Переменные окружения»). */
@@ -96,6 +96,8 @@ export function loadProcessConfig(env: NodeJS.ProcessEnv = process.env): Process
             phoneNumberId: env.MB_WHATSAPP_PHONE_ID,
             tokenSecretPath: need("MB_WHATSAPP_TOKEN_REF"),
             template: { name: env.MB_WHATSAPP_TEMPLATE ?? "megabrain_notification", language: env.MB_WHATSAPP_LANG ?? "ru" },
+            // Шаблон категории «аутентификация» для кода подтверждения номера.
+            codeTemplate: { name: env.MB_WHATSAPP_CODE_TEMPLATE ?? "megabrain_verification_code", language: env.MB_WHATSAPP_LANG ?? "ru" },
           },
         }
       : {}),

@@ -30,6 +30,8 @@ import {
   emailChannel,
   watchTools,
   whatsappChannel,
+  whatsappCodeSender,
+  mailboxSender,
   type CreateSpace,
   type LanguageModelResolver,
   type ToolHandler,
@@ -64,7 +66,9 @@ export interface RuntimeConfig {
   /** SMTP клиента для уведомлений по e-mail. */
   readonly smtp?: { readonly host: string; readonly port: number; readonly from: string; readonly secure?: boolean; readonly user?: string; readonly pass?: string };
   /** WhatsApp Business Platform: общий аккаунт установки, токен — в хранилище секретов. */
-  readonly whatsapp?: { readonly phoneNumberId: string; readonly tokenSecretPath: string; readonly template: { readonly name: string; readonly language: string }; readonly baseUrl?: string };
+  readonly whatsapp?: { readonly phoneNumberId: string; readonly tokenSecretPath: string; readonly template: { readonly name: string; readonly language: string }; readonly codeTemplate?: { readonly name: string; readonly language: string }; readonly baseUrl?: string };
+  /** Адреса Gmail API и Microsoft Graph — для стенда и тестов. */
+  readonly mailboxApi?: { readonly gmailBaseUrl?: string; readonly graphBaseUrl?: string };
   /** Брокеры Redpanda: без них события mb.agent.events копятся в исходящей очереди Redis. */
   readonly kafkaBrokers?: readonly string[];
   /** Ключ исходящей очереди событий; в тестах — свой. */
@@ -118,6 +122,11 @@ export interface Runtime {
   readonly presence: PresenceRegistry;
   readonly bridge: DeviceBridge;
   readonly redis: Redis;
+  /** Код подтверждения номера и пробное уведомление — по событиям cortex. */
+  readonly notifications: {
+    sendPhoneCode(tenant: string, userId: string, verificationId: string): Promise<void>;
+    sendTest(tenant: string, userId: string, eventId: string): Promise<void>;
+  };
   run(): Promise<void>;
   shutdown(): Promise<void>;
 }
@@ -225,8 +234,15 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
             ...(cfg.whatsapp.baseUrl ? { baseUrl: cfg.whatsapp.baseUrl } : {}),
             token: () => secrets.read(cfg.whatsapp?.tokenSecretPath as string),
           }),
+          phoneCode: whatsappCodeSender({
+            phoneNumberId: cfg.whatsapp.phoneNumberId,
+            template: cfg.whatsapp.codeTemplate ?? { name: "megabrain_verification_code", language: cfg.whatsapp.template.language },
+            ...(cfg.whatsapp.baseUrl ? { baseUrl: cfg.whatsapp.baseUrl } : {}),
+            token: () => secrets.read(cfg.whatsapp?.tokenSecretPath as string),
+          }),
         }
       : {}),
+    mailbox: mailboxSender({ ...cfg.mailboxApi }),
   });
 
   const cache = { maxCachedWorkflows: cfg.maxCachedWorkflows ?? DEFAULT_MAX_CACHED_WORKFLOWS };
@@ -266,6 +282,11 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     presence,
     bridge,
     redis,
+    /** Обработчики событий cortex о настройке уведомлений: код подтверждения номера и пробное уведомление. */
+    notifications: {
+      sendPhoneCode: async (tenant: string, userId: string, verificationId: string) => void (await notifyActivities.sendPhoneCode(tenant, userId, verificationId)),
+      sendTest: async (tenant: string, userId: string, eventId: string) => void (await notifyActivities.sendTest(tenant, userId, eventId)),
+    },
     run() {
       if (sender && roles.has("tools")) relay = startAgentEventsRelay({ redis, send: sender.send, ...(cfg.agentEventsOutbox ? { key: cfg.agentEventsOutbox } : {}) });
       running = Promise.allSettled(workers.map((w) => w.run()));
