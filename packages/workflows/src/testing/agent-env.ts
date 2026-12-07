@@ -18,6 +18,10 @@ export interface AgentTestOptions {
   /** Исполнение инструмента; по умолчанию `{ ok: true, output: { ok: true } }`. */
   readonly executeTool?: (input: { tool: string; input: unknown; toolCallId: string }) => Promise<ToolOutcomeData> | ToolOutcomeData;
   readonly currentAgentVersion?: () => number | null;
+  /** Подмена `prepareRun` (например, отказ cortex для новой версии). */
+  readonly onPrepare?: (input: Parameters<RunActivities["prepareRun"]>[0], setup: RunSetup) => RunSetup | Promise<RunSetup>;
+  /** Динамическая конфигурация тестового сервера, например `limit.historyCount.suggestContinueAsNew=40`. */
+  readonly dynamicConfig?: readonly string[];
 }
 
 export interface AgentTestEnv {
@@ -26,6 +30,7 @@ export interface AgentTestEnv {
   readonly modelCalls: Parameters<ModelActivities["callModel"]>[0][];
   readonly toolCalls: { tool: string; input: unknown; toolCallId: string }[];
   readonly prepareCalls: Parameters<RunActivities["prepareRun"]>[0][];
+  readonly transcripts: Map<string, ChatMessageData[]>;
   readonly taskQueue: string;
   /** Выполняет код; воркеры workflow и всех очередей инструментов уже работают в фоне. */
   run<T>(fn: () => Promise<T>): Promise<T>;
@@ -66,7 +71,11 @@ const workflowsPath = fileURLToPath(new URL("../workflows/index.ts", import.meta
 
 /** Окружение для тестов цикла агента: локальный сервер Temporal, подменённые модель и инструменты. */
 export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentTestEnv> {
-  const env = await TestWorkflowEnvironment.createLocal();
+  const env = await TestWorkflowEnvironment.createLocal(
+    opts.dynamicConfig?.length
+      ? { server: { extraArgs: opts.dynamicConfig.flatMap((v) => ["--dynamic-config-value", v]) } }
+      : undefined,
+  );
   const published: StreamEventDraft[] = [];
   const modelCalls: AgentTestEnv["modelCalls"] = [];
   const toolCalls: AgentTestEnv["toolCalls"] = [];
@@ -78,7 +87,8 @@ export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentT
   const runActivities: RunActivities = {
     async prepareRun(input) {
       prepareCalls.push(input);
-      return { ...setup, agent: { id: input.agentId, version: input.version } };
+      const base = { ...setup, agent: { id: input.agentId, version: input.version } };
+      return opts.onPrepare ? opts.onPrepare(input, base) : base;
     },
     async turnTools() {
       return [...(opts.turnTools ?? [])];
@@ -131,6 +141,7 @@ export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentT
     modelCalls,
     toolCalls,
     prepareCalls,
+    transcripts,
     taskQueue,
     run: <T>(fn: () => Promise<T>): Promise<T> => fn(),
     async teardown() {

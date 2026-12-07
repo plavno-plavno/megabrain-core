@@ -96,7 +96,6 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
 
   // --- Состояние (переносится через Continue-As-New) ---
   let messages: ChatMessageData[] = c?.messages ? [...c.messages] : [];
-  if (c?.transcriptRef) messages = await run.loadTranscript({ ref: c.transcriptRef });
   const queue: QueuedMessage[] = [...(c?.queue ?? [])];
   const seenMessageIds = new Set(c?.seenMessageIds ?? []);
   const decidedRequests = new Set(c?.decidedRequests ?? []);
@@ -116,6 +115,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   let permissionsDirty = false;
   let finalStatus: RunStatus | undefined;
   let status: RunSnapshot["status"] = "running";
+  let ready = false;
 
   // --- Обработчики сообщений ---
   setHandler(userMessageSignal, (m) => {
@@ -153,6 +153,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     },
   );
   setHandler(snapshotQuery, (): RunSnapshot => ({
+    ready,
     status,
     agent: { id: input.agentId, version: agentVersion },
     messages,
@@ -160,9 +161,13 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     usage,
   }));
 
+  // Обработчики уже зарегистрированы: загрузку диалога из хранилища можно ждать.
+  if (c?.transcriptRef) messages = [...(await run.loadTranscript({ ref: c.transcriptRef })), ...messages];
+
   // --- Подготовка: спека, контекст, права (токен уже получен до старта workflow) ---
   let setup = await run.prepareRun({ runId: input.runId, kind: input.kind, tenant: input.tenant, userId: input.userId, agentId: input.agentId, version: agentVersion });
   const limits = (): RunSetup["limits"] => setup.limits;
+  ready = true;
 
   const publish = async (events: StreamEventDraft[]): Promise<void> => {
     if (!streamKey || events.length === 0) return;

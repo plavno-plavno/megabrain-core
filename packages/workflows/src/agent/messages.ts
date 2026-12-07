@@ -27,6 +27,8 @@ export const permissionsChangedSignal = defineSignal<[{ eventId: string }]>("per
 export const wakeSignal = defineSignal("wake");
 
 export interface RunSnapshot {
+  /** `false`, пока новый отрезок загружает диалог и готовится: снимок ещё неполный, его нужно запросить позже. */
+  readonly ready: boolean;
   readonly status: "running" | "waiting_approval" | "idle" | RunStatus;
   readonly agent: { readonly id: string; readonly version: number };
   readonly messages: readonly ChatMessageData[];
