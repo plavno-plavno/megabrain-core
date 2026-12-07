@@ -1,4 +1,4 @@
-schema: spec-driven
+schema: megabrain
 
 context: |
   megabrain-core — исполняющий контур (runtime) платформы megabrain2: шлюз, Temporal-workflow
