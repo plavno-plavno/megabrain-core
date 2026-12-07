@@ -12,8 +12,13 @@
       "default": "./dist/index.js"
     }
   },
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "dependencies": {
-    "@megabrain/contracts": "workspace:*"
+    "@ai-sdk/deepseek": "3.0.94",
+    "@megabrain/contracts": "workspace:*",
+    "ai": "7.1.1",
+    "zod": "^4.6.7"
   }
 }
