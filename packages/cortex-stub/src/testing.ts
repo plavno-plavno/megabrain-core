@@ -7,6 +7,8 @@ import { buildStubServer, type StubState } from "./server.js";
 export interface RunningStub {
   readonly baseUrl: string;
   readonly technicalToken: string;
+  /** Параметры `CortexClient` для этой заглушки: адрес и токен технической учётки. */
+  readonly clientOptions: { readonly baseUrl: string; readonly technicalToken: string };
   readonly config: StubConfig;
   readonly state: StubState;
   readonly events: MemoryEventPublisher;
@@ -20,9 +22,11 @@ export async function startStub(overrides?: (config: StubConfig) => void, now?: 
   const events = new MemoryEventPublisher();
   const { app, state } = buildStubServer({ config, key: await createSigningKey(), events, ...(now ? { now } : {}) });
   const address = await app.listen({ host: "127.0.0.1", port: 0 });
+  const technicalToken = config.technicalTokens[0] as string;
   return {
     baseUrl: address,
-    technicalToken: config.technicalTokens[0] as string,
+    technicalToken,
+    clientOptions: { baseUrl: address, technicalToken },
     config,
     state,
     events,

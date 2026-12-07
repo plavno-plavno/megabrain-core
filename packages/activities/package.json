@@ -18,13 +18,17 @@
   "dependencies": {
     "@ai-sdk/deepseek": "3.0.94",
     "@ai-sdk/provider": "^4.0.40",
+    "@aws-sdk/client-s3": "^3.1185.0",
+    "@megabrain/auth": "workspace:*",
     "@megabrain/contracts": "workspace:*",
+    "@megabrain/stream": "workspace:*",
     "@temporalio/activity": "1.27.0",
     "@temporalio/common": "1.27.0",
     "ai": "7.1.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@megabrain/cortex-stub": "workspace:*",
     "@temporalio/testing": "1.27.0"
   }
 }
