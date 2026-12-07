@@ -27,7 +27,7 @@ try {
       await env.client.workflow.execute(r.type, { taskQueue, workflowId, args: r.args });
       const history = await env.client.workflow.getHandle(workflowId).fetchHistory();
       await mkdir(`${outDir}${r.type}`, { recursive: true });
-      await writeFile(`${outDir}${r.type}/${r.name}.json`, historyToJSON(history) + "\n");
+      await writeFile(`${outDir}${r.type}/${encodeURIComponent(workflowId)}.json`, historyToJSON(history) + "\n");
       console.log(`recorded ${r.type}/${r.name}`);
     }
   });

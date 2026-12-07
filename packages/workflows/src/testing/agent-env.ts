@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { StreamEventDraft } from "@megabrain/contracts";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
@@ -34,6 +35,8 @@ export interface AgentTestEnv {
   readonly taskQueue: string;
   /** Выполняет код; воркеры workflow и всех очередей инструментов уже работают в фоне. */
   run<T>(fn: () => Promise<T>): Promise<T>;
+  /** Останавливает все воркеры и запускает новые — как перезапуск процессов воркеров. */
+  restartWorkers(pauseMs?: number): Promise<void>;
   teardown(): Promise<void>;
 }
 
@@ -67,7 +70,10 @@ export function lastUserText(messages: readonly ChatMessageData[]): string {
   return m && m.role === "user" ? m.content : "";
 }
 
-const workflowsPath = fileURLToPath(new URL("../workflows/index.ts", import.meta.url));
+// Из исходников (тесты) — `index.ts`, из сборки (скрипты записи историй) — `index.js`.
+const workflowsPath = fileURLToPath(
+  new URL(existsSync(fileURLToPath(new URL("../workflows/index.ts", import.meta.url))) ? "../workflows/index.ts" : "../workflows/index.js", import.meta.url),
+);
 
 /** Окружение для тестов цикла агента: локальный сервер Temporal, подменённые модель и инструменты. */
 export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentTestEnv> {
@@ -124,16 +130,22 @@ export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentT
   };
 
   const conn = env.nativeConnection;
-  const workers = await Promise.all([
-    Worker.create({ connection: conn, taskQueue, workflowsPath }),
-    Worker.create({ connection: conn, taskQueue: toolTaskQueue("system"), activities: runActivities }),
-    Worker.create({ connection: conn, taskQueue: toolTaskQueue("llm"), activities: modelActivities }),
-    ...(["mcp", "web-fetch", "docs", "space", "device"] as const).map((q) =>
-      Worker.create({ connection: conn, taskQueue: toolTaskQueue(q), activities: toolActs }),
-    ),
-  ]);
-  // Воркеры работают в фоне всё время жизни окружения; останавливает их `teardown`.
-  const running = Promise.allSettled(workers.map((w) => w.run()));
+  const createWorkers = () =>
+    Promise.all([
+      Worker.create({ connection: conn, taskQueue, workflowsPath }),
+      Worker.create({ connection: conn, taskQueue: toolTaskQueue("system"), activities: runActivities }),
+      Worker.create({ connection: conn, taskQueue: toolTaskQueue("llm"), activities: modelActivities }),
+      ...(["mcp", "web-fetch", "docs", "space", "device"] as const).map((q) =>
+        Worker.create({ connection: conn, taskQueue: toolTaskQueue(q), activities: toolActs }),
+      ),
+    ]);
+  // Воркеры работают в фоне всё время жизни окружения; `restartWorkers` имитирует перезапуск процессов.
+  let workers = await createWorkers();
+  let running = Promise.allSettled(workers.map((w) => w.run()));
+  const stopWorkers = async () => {
+    for (const w of workers) if (w.getState() === "RUNNING") w.shutdown();
+    await running;
+  };
 
   return {
     env,
@@ -144,9 +156,14 @@ export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentT
     transcripts,
     taskQueue,
     run: <T>(fn: () => Promise<T>): Promise<T> => fn(),
+    async restartWorkers(pauseMs = 0) {
+      await stopWorkers();
+      if (pauseMs) await new Promise((r) => setTimeout(r, pauseMs));
+      workers = await createWorkers();
+      running = Promise.allSettled(workers.map((w) => w.run()));
+    },
     async teardown() {
-      for (const w of workers) if (w.getState() === "RUNNING") w.shutdown();
-      await running;
+      await stopWorkers();
       await env.teardown();
     },
   };

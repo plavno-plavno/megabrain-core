@@ -27,6 +27,7 @@
     "@temporalio/worker": "1.27.0"
   },
   "scripts": {
-    "histories:record": "node --experimental-strip-types scripts/record-histories.ts"
+    "histories:record": "node --experimental-strip-types scripts/record-histories.ts",
+    "histories:record-agent": "node --experimental-strip-types scripts/record-agent-histories.ts"
   }
 }
