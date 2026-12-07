@@ -36,6 +36,19 @@ importers:
         specifier: workspace:*
         version: link:../contracts
 
+  packages/auth:
+    dependencies:
+      '@megabrain/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      jose:
+        specifier: ^6.3.0
+        version: 6.3.0
+    devDependencies:
+      '@megabrain/cortex-stub':
+        specifier: workspace:*
+        version: link:../cortex-stub
+
   packages/contracts:
     dependencies:
       jose:

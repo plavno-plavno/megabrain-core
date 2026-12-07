@@ -25,7 +25,7 @@ const eventBase = {
   pv: 5,
 };
 
-describe("run-[redacted] прав перечнем или хэшем", () => {
+describe("run-authorization: Набор прав перечнем или хэшем", () => {
   it("EXAMPLE_CAPABILITY_CLAIMS_LIST парсится CapabilityTokenClaims", () => {
     const res = CapabilityTokenClaims.safeParse(EXAMPLE_CAPABILITY_CLAIMS_LIST);
     expect(res.success).toBe(true);
@@ -79,7 +79,7 @@ describe("run-[redacted] прав перечнем или хэшем", () => {
   });
 });
 
-describe("run-[redacted] токена полномочий", () => {
+describe("run-authorization: Содержимое токена полномочий", () => {
   it.each(EXAMPLE_GRANTED_TOOLS)(
     "инструмент '%s' имеет валидный approval и risk",
     (tool) => {
@@ -136,7 +136,7 @@ describe("client-gateway: Аутентификация соединения", ()
   });
 });
 
-describe("run-[redacted] на события отзыва", () => {
+describe("run-authorization: Реакция на события отзыва", () => {
   it("CortexEvent парсит user.disabled", () => {
     const res = CortexEvent.safeParse({ type: "user.disabled", ...eventBase, userId: "user:42" });
     expect(res.success).toBe(true);
