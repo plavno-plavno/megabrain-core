@@ -49,6 +49,11 @@ export class StreamHub {
     return { stale: false, unsubscribe: () => void this.subs.delete(id) };
   }
 
+  /** Курсор последнего события потока. */
+  lastCursor(streamKey: string): Promise<string | undefined> {
+    return this.port.lastCursor(streamKey);
+  }
+
   get size(): number {
     return this.subs.size;
   }

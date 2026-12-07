@@ -7,3 +7,4 @@ export * from "./tools/index.js";
 export * from "./secrets/index.js";
 export { FakeLanguageModel, type FakeStep } from "./testing/fake-model.js";
 export { startTestMcpServer, type TestMcpServer } from "./testing/mcp-server.js";
+export * from "./run/index.js";

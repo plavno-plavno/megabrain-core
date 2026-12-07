@@ -1,2 +1,7 @@
-/** WebSocket-шлюз клиент↔платформа. */
+/** WebSocket-шлюз клиент↔платформа (спека `client-gateway`). */
 export const PACKAGE_NAME = "@megabrain/gateway";
+export { ClientConnection, CLOSE_AUTH_EXPIRED, CLOSE_REVOKED, type ClientSocket, type ConnectionDeps } from "./connection.js";
+export { startGateway, type Gateway, type GatewayOptions } from "./server.js";
+export { ApprovalRejectedError, type RuntimePort } from "./runtime-port.js";
+export { TemporalRuntime } from "./temporal-runtime.js";
+export { FakeRuntime, openClient, startTestGateway, type TestClient, type TestGateway } from "./testing.js";

@@ -1,0 +1,511 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import WebSocket from "ws";
+import { openClient, startTestGateway, type TestGateway } from "./testing.js";
+
+describe("client-gateway: Действительный токен", () => {
+  let t: TestGateway;
+  beforeAll(async () => {
+    t = await startTestGateway();
+  });
+  afterAll(async () => t?.close());
+
+  it("соединение открывается с действительным токеном", async () => {
+    const token = await t.sessionToken("user:42", "dev-1");
+    const c = await t.connect(token);
+    expect(c.ws.readyState).toBe(WebSocket.OPEN);
+    await c.close();
+  });
+});
+
+describe("client-gateway: Недействительный токен", () => {
+  let t: TestGateway;
+  beforeAll(async () => {
+    t = await startTestGateway();
+  });
+  afterAll(async () => t?.close());
+
+  it("открывание с мусорным токеном отклоняется (HTTP 401)", async () => {
+    await expect(openClient(t.gateway.url, "garbage")).rejects.toThrow(/HTTP 401/);
+  });
+
+  it("подделанный токен (изменён последний символ) отклоняется (HTTP 401)", async () => {
+    const token = await t.sessionToken("user:42", "dev-1");
+    const tampered = token.slice(0, -1) + (token.endsWith("A") ? "B" : "A");
+    await expect(openClient(t.gateway.url, tampered)).rejects.toThrow(/HTTP 401/);
+  });
+
+  it("без токена соединение отклоняется", async () => {
+    const ws = new WebSocket(t.gateway.url, ["megabrain.v1"]);
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        ws.once("open", () => resolve());
+        ws.once("error", reject);
+        ws.once("unexpected-response", (_req, res) => {
+          reject(new Error(`HTTP ${res.statusCode}`));
+        });
+      }),
+    ).rejects.toThrow();
+  });
+});
+
+describe("client-gateway: Неизвестный тип сообщения", () => {
+  let t: TestGateway;
+  beforeAll(async () => {
+    t = await startTestGateway();
+  });
+  afterAll(async () => t?.close());
+
+  it("неизвестный тип возвращает ошибку unknown_type и соединение остаётся открытым", async () => {
+    const c = await t.connect(await t.sessionToken("user:42", "dev-1"));
+    c.send({ type: "foo.bar" });
+    const err = await c.waitFor((m) => m.type === "error");
+    expect(err).toMatchObject({ type: "error", code: "unknown_type", ref: "foo.bar" });
+    c.send({ type: "user.message", clientMessageId: "m1", text: "hello" });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(t.runtime.messages).toEqual([{ tenant: "acme", userId: "user:42", clientMessageId: "m1", text: "hello" }]);
+    await c.close();
+  });
+});
+
+describe("client-gateway: Некорректный конверт", () => {
+  let t: TestGateway;
+  beforeAll(async () => {
+    t = await startTestGateway();
+  });
+  afterAll(async () => t?.close());
+
+  it("сырой не-json текст даёт invalid_message", async () => {
+    const c = await t.connect(await t.sessionToken("user:42", "dev-1"));
+    c.send("not json");
+    const err = await c.waitFor((m) => m.type === "error");
+    expect(err).toMatchObject({ type: "error", code: "invalid_message" });
+    await c.close();
+  });
+
+  it("user.message без текста даёт invalid_message и не попадает в runtime", async () => {
+    const c = await t.connect(await t.sessionToken("user:42", "dev-1"));
+    c.send({ type: "user.message" });
+    const err = await c.waitFor((m) => m.type === "error");
+    expect(err).toMatchObject({ type: "error", code: "invalid_message" });
+    expect(t.runtime.messages).toHaveLength(0);
+    await c.close();
+  });
+});
+
+describe("client-gateway: Попытка адресовать чужой harness", () => {
+  let t: TestGateway;
+  beforeAll(async () => {
+    t = await startTestGateway();
+  });
+  afterAll(async () => t?.close());
+
+  it("лишние поля в user.message игнорируются — адресат из токена", async () => {
+    const c = await t.connect(await t.sessionToken("user:42", "dev-1"));
+    c.send({ type: "client.hello", protocol: 1, deviceId: "dev-1", capabilities: [], roots: [] });
+    c.send({ type: "user.message", clientMessageId: "m1", text: "hi", userId: "user:7", tenant: "globex" });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(t.runtime.messages).toEqual([{ tenant: "acme", userId: "user:42", clientMessageId: "m1", text: "hi", deviceId: "dev-1" }]);
+    await c.close();
+  });
+});
+
+describe("client-gateway: Переподключение с курсором", () => {
+  let t: TestGateway;
+  beforeAll(async () => {
+    t = await startTestGateway();
+  });
+  afterAll(async () => t?.close());
+
+  it("клиент получает события по курсору без дубликатов после переподключения", async () => {
+    const key = "harness/acme/user:42";
+    for (let i = 1; i <= 3; i += 1) {
+      await t.stream.publish(key, { type: "assistant.message", responseId: `r${i}`, text: `msg ${i}` });
+    }
+    const c1 = await t.connect(await t.sessionToken("user:42", "dev-1"));
+    c1.send({ type: "stream.resume" });
+    await c1.waitFor((m) => m.type === "assistant.message" && m.text === "msg 1");
+    await c1.waitFor((m) => m.type === "assistant.message" && m.text === "msg 2");
+    const third = await c1.waitFor((m) => m.type === "assistant.message" && m.text === "msg 3");
+    const lastCursor = third.cursor as string;
+    await c1.close();
+
+    for (let i = 4; i <= 5; i += 1) {
+      await t.stream.publish(key, { type: "assistant.message", responseId: `r${i}`, text: `msg ${i}` });
+    }
+
+    const c2 = await t.connect(await t.sessionToken("user:42", "dev-1"));
+    c2.send({ type: "stream.resume", cursor: lastCursor });
+    const n1 = await c2.waitFor((m) => m.type === "assistant.message" && m.text === "msg 4");
+    const n2 = await c2.waitFor((m) => m.type === "assistant.message" && m.text === "msg 5");
+    expect(n1.cursor).toBeDefined();
+    expect(n2.cursor).toBeDefined();
+    const texts = c2.received.filter((m) => m.type === "assistant.message").map((m) => (m as { text?: string }).text);
+    expect(texts).toEqual(["msg 4", "msg 5"]);
+    await c2.close();
+  });
+});
+
+describe("client-gateway: Курсор за пределами хранимого потока", () => {
+  let t: TestGateway;
+  beforeAll(async () => {
+    t = await startTestGateway();
+  });
+  afterAll(async () => t?.close());
+
+  it("устаревший курсор возвращает снимок, затем новые события", async () => {
+    const key = "harness/acme/user:42";
+    const cursors: string[] = [];
+    for (let i = 1; i <= 10; i += 1) {
+      const r = await t.stream.publish(key, { type: "assistant.message", responseId: `r${i}`, text: `old ${i}` });
+      cursors.push(r.cursor);
+    }
+    const oldCursor = cursors[0];
+    await t.redis.xtrim(t.stream.key(key), "MAXLEN", 2);
+    t.runtime.snapshotValue = {
+      ready: true,
+      status: "idle",
+      agent: { id: "harness", version: 1 },
+      messages: [
+        { role: "user", content: "q" },
+        { role: "assistant", content: "a" },
+      ],
+      pendingApprovals: [],
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+    };
+
+    const c = await t.connect(await t.sessionToken("user:42", "dev-1"));
+    c.send({ type: "stream.resume", cursor: oldCursor });
+    const snap = await c.waitFor((m) => m.type === "stream.snapshot");
+    expect(snap).toMatchObject({
+      type: "stream.snapshot",
+      messages: [
+        { role: "user", text: "q" },
+        { role: "assistant", text: "a" },
+      ],
+    });
+
+    await t.stream.publish(key, { type: "assistant.message", responseId: "new1", text: "fresh" });
+    const fresh = await c.waitFor((m) => m.type === "assistant.message" && m.text === "fresh");
+    expect(fresh.text).toBe("fresh");
+    await c.close();
+  });
+});
+
+describe("client-gateway: Устройство объявило локальные инструменты", () => {
+  let t: TestGateway;
+  beforeAll(async () => {
+    t = await startTestGateway();
+  });
+  afterAll(async () => t?.close());
+
+  it("client.hello регистрирует устройство с возможностями и корнями", async () => {
+    const c = await t.connect(await t.sessionToken("user:42", "dev-1"));
+    c.send({
+      type: "client.hello",
+      protocol: 1,
+      deviceId: "dev-1",
+      capabilities: ["fs.read"],
+      roots: [{ id: "r1", name: "Docs", path: "/home/u/Docs" }],
+    });
+    await new Promise((r) => setTimeout(r, 200));
+    const list = await t.presence.list("acme", "user:42");
+    const dev = list.find((d) => d.deviceId === "dev-1");
+    expect(dev).toBeDefined();
+    expect(dev?.capabilities).toEqual(["fs.read"]);
+    await c.close();
+  });
+});
+
+describe("client-gateway: Повторный client.hello", () => {
+  let t: TestGateway;
+  beforeAll(async () => {
+    t = await startTestGateway();
+  });
+  afterAll(async () => t?.close());
+
+  it("повторное hello заменяет возможности и корни", async () => {
+    const c = await t.connect(await t.sessionToken("user:42", "dev-1"));
+    c.send({ type: "client.hello", protocol: 1, deviceId: "dev-1", capabilities: ["fs.read"], roots: [{ id: "r1", name: "Docs", path: "/home/u/Docs" }] });
+    await new Promise((r) => setTimeout(r, 200));
+    c.send({ type: "client.hello", protocol: 1, deviceId: "dev-1", capabilities: ["fs.search"], roots: [] });
+    await new Promise((r) => setTimeout(r, 200));
+    const list = await t.presence.list("acme", "user:42");
+    const dev = list.find((d) => d.deviceId === "dev-1");
+    expect(dev?.capabilities).toEqual(["fs.search"]);
+    expect(dev?.roots).toEqual([]);
+    await c.close();
+  });
+});
+
+describe("client-gateway: Устройство отключилось", () => {
+  let t: TestGateway;
+  beforeAll(async () => {
+    t = await startTestGateway();
+  });
+  afterAll(async () => t?.close());
+
+  it("после close() устройство исчезает из присутствия", async () => {
+    const c = await t.connect(await t.sessionToken("user:42", "dev-1"));
+    c.send({ type: "client.hello", protocol: 1, deviceId: "dev-1", capabilities: ["fs.read"], roots: [] });
+    await new Promise((r) => setTimeout(r, 200));
+    await c.close();
+    const deadline = Date.now() + 2000;
+    let present = true;
+    while (Date.now() < deadline) {
+      const list = await t.presence.list("acme", "user:42");
+      present = list.some((d) => d.deviceId === "dev-1");
+      if (!present) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    expect(present).toBe(false);
+  });
+});
+
+describe("client-gateway: deviceId не совпадает с токеном", () => {
+  let t: TestGateway;
+  beforeAll(async () => {
+    t = await startTestGateway();
+  });
+  afterAll(async () => t?.close());
+
+  it("hello с чужим deviceId даёт device_mismatch и присутствие пусто", async () => {
+    const c = await t.connect(await t.sessionToken("user:42", "dev-1"));
+    c.send({ type: "client.hello", protocol: 1, deviceId: "dev-2", capabilities: ["fs.read"], roots: [] });
+    const err = await c.waitFor((m) => m.type === "error");
+    expect(err).toMatchObject({ type: "error", code: "device_mismatch" });
+    const list = await t.presence.list("acme", "user:42");
+    expect(list).toHaveLength(0);
+    await c.close();
+  });
+});
+
+describe("client-gateway: Токен без устройства", () => {
+  let t: TestGateway;
+  beforeAll(async () => {
+    t = await startTestGateway();
+  });
+  afterAll(async () => t?.close());
+
+  it("hello с возможностями даёт device_mismatch, но user.message работает", async () => {
+    const c = await t.connect(await t.sessionToken("user:42"));
+    c.send({ type: "client.hello", protocol: 1, deviceId: "dev-x", capabilities: ["fs.read"], roots: [] });
+    const err = await c.waitFor((m) => m.type === "error");
+    expect(err).toMatchObject({ type: "error", code: "device_mismatch" });
+    c.send({ type: "user.message", clientMessageId: "m1", text: "hi" });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(t.runtime.messages).toEqual([{ tenant: "acme", userId: "user:42", clientMessageId: "m1", text: "hi" }]);
+    await c.close();
+  });
+});
+
+describe("client-gateway: Устройство отозвано", () => {
+  let t: TestGateway;
+  beforeAll(async () => {
+    t = await startTestGateway();
+  });
+  afterAll(async () => t?.close());
+
+  it("отзыв закрывает соединение (4403) и старый токен больше не принимается (403)", async () => {
+    const token = await t.sessionToken("user:42", "dev-1");
+    const c = await t.connect(token);
+    c.send({ type: "client.hello", protocol: 1, deviceId: "dev-1", capabilities: [], roots: [] });
+    await new Promise((r) => setTimeout(r, 200));
+    const closed = new Promise<number>((resolve) => c.ws.once("close", (code) => resolve(code)));
+    await t.gateway.revokeDevice("dev-1", Date.now());
+    expect(await closed).toBe(4403);
+    expect(c.received.find((m) => m.type === "error")).toMatchObject({ type: "error", code: "forbidden" });
+    await expect(openClient(t.gateway.url, token)).rejects.toThrow(/HTTP 403/);
+  });
+});
+
+describe("client-gateway: Устройство отозвано и сразу восстановлено", () => {
+  let t: TestGateway;
+  beforeAll(async () => {
+    t = await startTestGateway();
+  });
+  afterAll(async () => t?.close());
+
+  it("новый токен после отзыва подключается, старый всё ещё отклоняется", async () => {
+    const oldToken = await t.sessionToken("user:42", "dev-9");
+    const T = Date.now();
+    await t.gateway.revokeDevice("dev-9", T);
+    await new Promise((r) => setTimeout(r, 1100));
+    const newToken = await t.sessionToken("user:42", "dev-9");
+    const c = await t.connect(newToken);
+    expect(c.ws.readyState).toBe(WebSocket.OPEN);
+    await c.close();
+    await expect(openClient(t.gateway.url, oldToken)).rejects.toThrow(/HTTP 403/);
+  });
+});
+
+describe("client-gateway: Решение по согласованию", () => {
+  let t: TestGateway;
+  beforeAll(async () => {
+    t = await startTestGateway();
+  });
+  afterAll(async () => t?.close());
+
+  it("адресат принимает решение, запись попадает в runtime", async () => {
+    t.runtime.approvals.set("harness/acme/user:42|c1", "user:42");
+    const c = await t.connect(await t.sessionToken("user:42", "dev-1"));
+    c.send({ type: "approval.decision", requestId: "harness/acme/user:42|c1", decisionId: "d1", decision: "approve" });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(t.runtime.decisions).toHaveLength(1);
+    expect(t.runtime.decisions[0].workflowId).toBe("harness/acme/user:42");
+    expect(t.runtime.decisions[0].input.userId).toBe("user:42");
+    const errors = c.received.filter((m) => m.type === "error");
+    expect(errors).toHaveLength(0);
+    await c.close();
+  });
+});
+
+describe("client-gateway: Решение от постороннего", () => {
+  let t: TestGateway;
+  beforeAll(async () => {
+    t = await startTestGateway();
+  });
+  afterAll(async () => t?.close());
+
+  it("чужой пользователь получает conflict", async () => {
+    t.runtime.approvals.set("harness/acme/user:42|c1", "user:42");
+    const c = await t.connect(await t.sessionToken("user:7", "dev-1"));
+    c.send({ type: "approval.decision", requestId: "harness/acme/user:42|c1", decisionId: "d1", decision: "approve" });
+    const err = await c.waitFor((m) => m.type === "error");
+    expect(err).toMatchObject({ type: "error", code: "conflict" });
+    await c.close();
+  });
+});
+
+describe("client-gateway: Отмена чужой задачи", () => {
+  let t: TestGateway;
+  beforeAll(async () => {
+    t = await startTestGateway();
+  });
+  afterAll(async () => t?.close());
+
+  it("чужая задача — forbidden, своя — cancel", async () => {
+    t.runtime.tasks.set("run/acme/t1", "user:7");
+    t.runtime.tasks.set("run/acme/t2", "user:42");
+    const c = await t.connect(await t.sessionToken("user:42", "dev-1"));
+    c.send({ type: "task.cancel", taskId: "run/acme/t1" });
+    const err = await c.waitFor((m) => m.type === "error");
+    expect(err).toMatchObject({ type: "error", code: "forbidden" });
+    expect(t.runtime.controls).toHaveLength(0);
+    c.send({ type: "task.cancel", taskId: "run/acme/t2" });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(t.runtime.controls).toEqual([{ taskId: "run/acme/t2", command: "cancel", userId: "user:42" }]);
+    await c.close();
+  });
+});
+
+describe("device-tools-bridge: Результат принимается только от адресата", () => {
+  let t: TestGateway;
+  beforeAll(async () => {
+    t = await startTestGateway();
+  });
+  afterAll(async () => t?.close());
+
+  it("результат от другого устройства не завершает вызов, повторный результат не дублируется", async () => {
+    const a = await t.connect(await t.sessionToken("user:42", "dev-1"));
+    a.send({ type: "client.hello", protocol: 1, deviceId: "dev-1", capabilities: [], roots: [] });
+    await new Promise((r) => setTimeout(r, 200));
+
+    await t.bridge.dispatch({
+      callId: "k1",
+      workflowId: "harness/acme/user:42",
+      activityId: "a1",
+      tenant: "acme",
+      userId: "user:42",
+      deviceId: "dev-1",
+      call: {
+        type: "device.call",
+        callId: "k1",
+        tool: "fs.read",
+        args: { root: "r1", path: "a.txt" },
+        deadline: new Date(Date.now() + 30000).toISOString(),
+      },
+    });
+    const callMsg = await a.waitFor((m) => m.type === "device.call");
+    expect(callMsg).toMatchObject({ type: "device.call", callId: "k1", tool: "fs.read" });
+
+    const b = await t.connect(await t.sessionToken("user:42", "dev-2"));
+    b.send({ type: "client.hello", protocol: 1, deviceId: "dev-2", capabilities: [], roots: [] });
+    await new Promise((r) => setTimeout(r, 200));
+    b.send({ type: "device.result", callId: "k1", ok: true, result: {} });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(t.runtime.completed).toHaveLength(0);
+
+    a.send({ type: "device.result", callId: "k1", ok: true, result: { data: "x" } });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(t.runtime.completed).toHaveLength(1);
+    expect(t.runtime.completed[0].workflowId).toBe("harness/acme/user:42");
+    expect(t.runtime.completed[0].activityId).toBe("a1");
+
+    a.send({ type: "device.result", callId: "k1", ok: true, result: { data: "y" } });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(t.runtime.completed).toHaveLength(1);
+    await a.close();
+    await b.close();
+  });
+});
+
+describe("client-gateway: Адресат переподключился", () => {
+  let t: TestGateway;
+  beforeAll(async () => {
+    t = await startTestGateway();
+  });
+  afterAll(async () => t?.close());
+
+  it("неотвеченный вызов доставляется при переподключении адресата", async () => {
+    await t.bridge.dispatch({
+      callId: "k2",
+      workflowId: "harness/acme/user:42",
+      activityId: "a2",
+      tenant: "acme",
+      userId: "user:42",
+      deviceId: "dev-3",
+      call: {
+        type: "device.call",
+        callId: "k2",
+        tool: "fs.read",
+        args: { root: "r1", path: "b.txt" },
+        deadline: new Date(Date.now() + 30000).toISOString(),
+      },
+    });
+    const c = await t.connect(await t.sessionToken("user:42", "dev-3"));
+    c.send({ type: "client.hello", protocol: 1, deviceId: "dev-3", capabilities: [], roots: [] });
+    const callMsg = await c.waitFor((m) => m.type === "device.call");
+    expect(callMsg).toMatchObject({ type: "device.call", callId: "k2" });
+    await c.close();
+  });
+});
+
+describe("client-gateway: Два десктопа", () => {
+  let t: TestGateway;
+  beforeAll(async () => {
+    t = await startTestGateway();
+  });
+  afterAll(async () => t?.close());
+
+  it("вызов доставляется только адресату", async () => {
+    const d1 = await t.connect(await t.sessionToken("user:42", "dev-1"));
+    const d2 = await t.connect(await t.sessionToken("user:42", "dev-2"));
+    d1.send({ type: "client.hello", protocol: 1, deviceId: "dev-1", capabilities: [], roots: [] });
+    d2.send({ type: "client.hello", protocol: 1, deviceId: "dev-2", capabilities: [], roots: [] });
+    d1.send({ type: "stream.resume" });
+    d2.send({ type: "stream.resume" });
+    await new Promise((r) => setTimeout(r, 200));
+    await t.bridge.dispatch({
+      callId: "k3",
+      workflowId: "harness/acme/user:42",
+      activityId: "a3",
+      tenant: "acme",
+      userId: "user:42",
+      deviceId: "dev-1",
+      call: { type: "device.call", callId: "k3", tool: "fs.read", args: { root: "r1", path: "c.txt" }, deadline: new Date(Date.now() + 30000).toISOString() },
+    });
+    await d1.waitFor((m) => m.type === "device.call");
+    await new Promise((r) => setTimeout(r, 300));
+    expect(d2.received.some((m) => m.type === "device.call")).toBe(false);
+  });
+});

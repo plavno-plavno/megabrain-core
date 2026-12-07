@@ -1,0 +1,231 @@
+import { randomUUID } from "node:crypto";
+import {
+  parseClientMessage,
+  type ClientMessage,
+  type DeviceCall,
+  type ErrorCode,
+  type ServerMessage,
+  type StreamEvent,
+} from "@megabrain/contracts";
+import type { SessionTokenClaims } from "@megabrain/contracts/cortex";
+import type { DeviceBridge, PresenceRegistry, StreamHub } from "@megabrain/stream";
+import { harnessWorkflowId } from "@megabrain/workflows";
+import { ApprovalRejectedError, type RuntimePort } from "./runtime-port.js";
+
+/** Транспорт одного соединения: отправить сообщение и закрыть. Под ним — WebSocket. */
+export interface ClientSocket {
+  send(message: ServerMessage): void;
+  close(code: number, reason: string): void;
+}
+
+export interface ConnectionDeps {
+  readonly runtime: RuntimePort;
+  readonly hub: StreamHub;
+  readonly presence: PresenceRegistry;
+  readonly bridge: DeviceBridge;
+  readonly gatewayId: string;
+  /** Подписка на адресные `device.call` устройства; возвращает отписку. */
+  readonly subscribeDeviceCalls: (deviceId: string, onCall: (call: DeviceCall) => void) => Promise<() => void>;
+  /** Как часто продлевать запись присутствия, мс. */
+  readonly presenceRefreshMs?: number;
+  readonly now?: () => number;
+}
+
+export const CLOSE_AUTH_EXPIRED = 4401;
+export const CLOSE_REVOKED = 4403;
+
+/**
+ * Одно соединение клиента (спека `client-gateway`). Состояния диалога здесь нет: всё в Temporal и Redis,
+ * поэтому соединение может обслуживать любой экземпляр шлюза («Шлюз без состояния диалога»).
+ */
+export class ClientConnection {
+  readonly id = randomUUID();
+  private deviceId: string | undefined;
+  private unsubscribeStream: (() => void) | undefined;
+  private unsubscribeDevice: (() => void) | undefined;
+  private presenceTimer: NodeJS.Timeout | undefined;
+  private expiryTimer: NodeJS.Timeout | undefined;
+  private closed = false;
+
+  constructor(
+    private readonly socket: ClientSocket,
+    readonly claims: SessionTokenClaims,
+    private readonly deps: ConnectionDeps,
+  ) {
+    const now = deps.now ?? Date.now;
+    // Токен истёк при открытом соединении — сообщения больше не принимаются (спека «Токен истёк во время сессии»).
+    const ms = claims.exp * 1000 - now();
+    this.expiryTimer = setTimeout(() => this.terminate(CLOSE_AUTH_EXPIRED, "auth_expired", "session token expired, sign in again"), Math.max(0, ms));
+    this.expiryTimer.unref?.();
+  }
+
+  get tenant(): string {
+    return this.claims.tenant;
+  }
+  get userId(): string {
+    return this.claims.sub;
+  }
+  get harnessId(): string {
+    return harnessWorkflowId(this.tenant, this.userId);
+  }
+  get device(): string | undefined {
+    return this.deviceId;
+  }
+
+  private error(code: ErrorCode, message: string, ref?: string): void {
+    this.socket.send({ type: "error", code, message, ...(ref ? { ref } : {}) });
+  }
+
+  /** Сырое сообщение клиента. */
+  async onMessage(raw: string): Promise<void> {
+    if (this.closed) return;
+    const parsed = parseClientMessage(raw);
+    if (!parsed.ok) {
+      this.socket.send(parsed.error); // соединение остаётся открытым
+      return;
+    }
+    try {
+      await this.handle(parsed.message);
+    } catch (e) {
+      this.error("internal", e instanceof Error ? e.message : "internal error", parsed.message.type);
+    }
+  }
+
+  private async handle(m: ClientMessage): Promise<void> {
+    switch (m.type) {
+      case "client.hello":
+        return this.onHello(m);
+      case "user.message": {
+        // Адресат — только harness из проверенного токена; значения из тела сообщения не используются.
+        const ok = await this.deps.runtime.sendUserMessage(this.tenant, this.userId, {
+          clientMessageId: m.clientMessageId,
+          text: m.text,
+          ...(this.deviceId ? { deviceId: this.deviceId } : {}),
+        });
+        if (!ok) this.error("unavailable", "personal agent is not provisioned yet", m.type);
+        return;
+      }
+      case "approval.decision":
+        return this.onDecision(m.requestId, m.decisionId, m.decision);
+      case "task.cancel":
+      case "task.pause": {
+        const r = await this.deps.runtime.controlTask(this.tenant, this.userId, m.taskId, m.type === "task.cancel" ? "cancel" : "pause");
+        if (r === "forbidden" || r === "not_found") this.error(r === "forbidden" ? "forbidden" : "not_found", `task ${m.taskId} is not yours or does not exist`, m.type);
+        return;
+      }
+      case "stream.resume":
+        return this.onResume(m.cursor);
+      case "device.result":
+        return this.onDeviceResult(m.callId, m.ok ? m.result : { error: m.error }, m.ok);
+    }
+  }
+
+  private async onHello(m: Extract<ClientMessage, { type: "client.hello" }>): Promise<void> {
+    // Устройство — только то, для которого выпущен токен (спека «Соединение привязано к зарегистрированному устройству»).
+    if (!this.claims.device_id) {
+      if (m.capabilities.length > 0 || m.roots.length > 0) {
+        this.error("device_mismatch", "session token has no registered device, local tools are not available", m.type);
+      }
+      return;
+    }
+    if (m.deviceId !== this.claims.device_id) {
+      this.error("device_mismatch", "deviceId does not match the session token", m.type);
+      return;
+    }
+    const first = this.deviceId === undefined;
+    this.deviceId = m.deviceId;
+    await this.deps.presence.announce(this.tenant, this.userId, {
+      deviceId: m.deviceId,
+      capabilities: m.capabilities,
+      roots: m.roots,
+      gatewayId: this.deps.gatewayId,
+      connectionId: this.id,
+      updatedAt: (this.deps.now ?? Date.now)(),
+    });
+    if (first) {
+      this.unsubscribeDevice = await this.deps.subscribeDeviceCalls(m.deviceId, (call) => this.socket.send(call));
+      this.presenceTimer = setInterval(() => {
+        if (this.deviceId) void this.deps.presence.touch(this.tenant, this.userId, this.deviceId, this.id).catch(() => undefined);
+      }, this.deps.presenceRefreshMs ?? 20_000);
+      this.presenceTimer.unref?.();
+      // Адресат переподключился, пока вызов ждёт ответа: отправить ему неотвеченные вызовы ещё раз.
+      for (const call of await this.deps.bridge.pendingFor(m.deviceId)) this.socket.send(call);
+    }
+  }
+
+  private async onDecision(requestId: string, decisionId: string, decision: "approve" | "reject"): Promise<void> {
+    const workflowId = requestId.split("|")[0];
+    if (!workflowId) {
+      this.error("not_found", "unknown approval request", "approval.decision");
+      return;
+    }
+    try {
+      await this.deps.runtime.decideApproval(workflowId, { requestId, decisionId, decision, userId: this.userId });
+    } catch (e) {
+      if (e instanceof ApprovalRejectedError) {
+        this.error("conflict", "approval request is already decided, withdrawn or not addressed to you", "approval.decision");
+        return;
+      }
+      this.error("timeout", "approval decision was not confirmed in time, retry", "approval.decision");
+    }
+  }
+
+  private async onResume(cursor: string | undefined): Promise<void> {
+    this.unsubscribeStream?.();
+    this.unsubscribeStream = undefined;
+    const send = (e: StreamEvent): void => this.socket.send(e);
+    let sub = await this.deps.hub.subscribe(this.harnessId, cursor, send);
+    if (sub.stale) {
+      // Курсор старше хранимого: снимок из workflow вместо молчаливого пропуска (спека «Курсор за пределами хранимого потока»).
+      const last = await this.deps.hub.lastCursor(this.harnessId);
+      const snap = await this.snapshotWhenReady();
+      this.socket.send({
+        type: "stream.snapshot",
+        cursor: last ?? "0-0",
+        messages: (snap?.messages ?? []).flatMap((m, i) =>
+          m.role === "user" || (m.role === "assistant" && m.content) ? [{ role: m.role, id: `${i}`, text: m.content }] : [],
+        ),
+        pendingApprovals: (snap?.pendingApprovals ?? []).map((p) => ({ requestId: p.requestId, tool: p.tool, args: p.args, runId: this.harnessId, scope: p.scope })),
+        tasks: [],
+      });
+      sub = await this.deps.hub.subscribe(this.harnessId, last, send);
+      if (sub.stale) return;
+    }
+    this.unsubscribeStream = sub.unsubscribe;
+  }
+
+  private async snapshotWhenReady() {
+    for (let i = 0; i < 20; i += 1) {
+      const s = await this.deps.runtime.snapshot(this.harnessId);
+      if (!s || s.ready) return s;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    return this.deps.runtime.snapshot(this.harnessId);
+  }
+
+  private async onDeviceResult(callId: string, payload: unknown, ok: boolean): Promise<void> {
+    if (!this.deviceId) return;
+    // Принимается только от адресата и только один раз (спека `device-tools-bridge`).
+    const pending = await this.deps.bridge.take(callId, { tenant: this.tenant, userId: this.userId, deviceId: this.deviceId });
+    if (!pending) return;
+    await this.deps.runtime.completeDeviceCall(pending.workflowId, pending.activityId, ok ? { ok: true, result: payload } : { ok: false, ...(payload as object) });
+  }
+
+  /** Закрыть соединение с ошибкой (истёк токен, отозвано устройство). */
+  terminate(code: number, errorCode: ErrorCode, message: string): void {
+    if (this.closed) return;
+    this.error(errorCode, message);
+    this.socket.close(code, errorCode);
+    void this.dispose();
+  }
+
+  async dispose(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    clearTimeout(this.expiryTimer);
+    clearInterval(this.presenceTimer);
+    this.unsubscribeStream?.();
+    this.unsubscribeDevice?.();
+    if (this.deviceId) await this.deps.presence.leave(this.tenant, this.userId, this.deviceId, this.id).catch(() => undefined);
+  }
+}

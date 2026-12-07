@@ -12,8 +12,20 @@
       "default": "./dist/index.js"
     }
   },
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "dependencies": {
-    "@megabrain/contracts": "workspace:*"
+    "@megabrain/auth": "workspace:*",
+    "@megabrain/contracts": "workspace:*",
+    "@megabrain/stream": "workspace:*",
+    "@megabrain/workflows": "workspace:*",
+    "@temporalio/client": "1.27.0",
+    "ioredis": "^6.1.1",
+    "ws": "^8.23.1"
+  },
+  "devDependencies": {
+    "@megabrain/cortex-stub": "workspace:*",
+    "@types/ws": "^8.18.2"
   }
 }
