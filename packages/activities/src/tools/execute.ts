@@ -1,4 +1,4 @@
-import { ApplicationFailure, Context } from "@temporalio/activity";
+import { ApplicationFailure, CompleteAsyncError, Context } from "@temporalio/activity";
 import { idempotencyKey, routeTool } from "@megabrain/contracts";
 import { CortexUnavailableError, RunRevokedError, type PermissionCache } from "@megabrain/auth";
 import type { BlobStore } from "../blob/store.js";
@@ -69,6 +69,7 @@ export function createToolActivities(deps: ToolActivityDeps) {
           tenant: input.tenant,
           userId: input.userId,
           agentId: input.agentId,
+          ...(input.deviceId ? { deviceId: input.deviceId } : {}),
           signal: ctx.cancellationSignal,
           heartbeat: (d) => ctx.heartbeat(d),
         });
@@ -81,7 +82,7 @@ export function createToolActivities(deps: ToolActivityDeps) {
         if (e instanceof ToolError) {
           return { ok: false, error: { code: e.code, message: redactSecrets(e.message, secrets) } };
         }
-        if (e instanceof ApplicationFailure) throw e;
+        if (e instanceof ApplicationFailure || e instanceof CompleteAsyncError) throw e;
         // Временный сбой: activity повторится по своей политике. Текст ошибки — без секретов.
         throw ApplicationFailure.create({
           type: "ToolFailure",

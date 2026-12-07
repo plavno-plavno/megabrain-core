@@ -219,6 +219,9 @@ importers:
       '@megabrain/cortex-stub':
         specifier: workspace:*
         version: link:../cortex-stub
+      '@megabrain/gateway':
+        specifier: workspace:*
+        version: link:../gateway
 
   packages/workflows:
     dependencies:

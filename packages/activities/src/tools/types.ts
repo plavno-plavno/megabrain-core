@@ -9,6 +9,8 @@ export interface ToolCallContext {
   readonly tenant: string;
   readonly userId: string;
   readonly agentId: string;
+  /** Устройство текущей реплики — для локальных инструментов (спека `device-tools-bridge`). */
+  readonly deviceId?: string;
   readonly signal: AbortSignal;
   /** Признак жизни долгого вызова. */
   heartbeat(details?: unknown): void;
@@ -41,6 +43,7 @@ export interface ExecuteToolInput {
   readonly tenant: string;
   readonly userId: string;
   readonly agentId: string;
+  readonly deviceId?: string;
 }
 
 /** Результат вызова для модели. Крупный результат вынесен в хранилище: в истории — ссылка и выжимка. */

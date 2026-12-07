@@ -15,6 +15,8 @@ const usage = { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite:
 export interface ScriptedReply {
   readonly text?: readonly string[];
   readonly toolCalls?: readonly { id: string; name: string; input: unknown }[];
+  /** Задержка перед каждой частью потока, мс. */
+  readonly delayMs?: number;
 }
 
 /**

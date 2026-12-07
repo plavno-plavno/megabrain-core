@@ -413,7 +413,18 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     const started = Date.now();
     let out: ToolOutcomeData;
     try {
-      out = await acts.executeTool({ runId: input.runId, workflowId, toolCallId: call.id, tool: call.tool, input: call.input, tenant: input.tenant, userId: input.userId, agentId: input.agentId });
+      out = await acts.executeTool({
+        runId: input.runId,
+        workflowId,
+        toolCallId: call.id,
+        tool: call.tool,
+        input: call.input,
+        tenant: input.tenant,
+        userId: input.userId,
+        agentId: input.agentId,
+        // Локальный инструмент исполняет устройство текущей реплики (спека `device-tools-bridge`).
+        ...(tool.source === "local" && currentDevice ? { deviceId: currentDevice } : {}),
+      });
     } catch (e) {
       if (isCancellation(e)) throw e;
       out = { ok: false, error: { code: "failed", message: e instanceof Error ? e.message : "tool failed" } };

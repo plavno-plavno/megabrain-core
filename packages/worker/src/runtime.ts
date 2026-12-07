@@ -9,6 +9,7 @@ import {
   createRunActivities,
   createStreamActivities,
   createToolActivities,
+  deviceTools,
   docParseTool,
   blobDocumentSource,
   listAgentsTool,
@@ -25,7 +26,7 @@ import {
   type ToolHandler,
 } from "@megabrain/activities";
 import { CortexClient, PermissionCache, TokenVerifier, type TokenStore } from "@megabrain/auth";
-import { PresenceRegistry, RedisStreamPort } from "@megabrain/stream";
+import { DeviceBridge, PresenceRegistry, RedisStreamPort } from "@megabrain/stream";
 import { toolTaskQueue, workflowsPath } from "@megabrain/workflows";
 import { createWorkflowWorker } from "./create-worker.js";
 import { DEPLOYMENTS } from "./deployments.js";
@@ -75,6 +76,8 @@ export interface Runtime {
   readonly workers: readonly Worker[];
   readonly stream: RedisStreamPort;
   readonly presence: PresenceRegistry;
+  readonly bridge: DeviceBridge;
+  readonly redis: Redis;
   run(): Promise<void>;
   shutdown(): Promise<void>;
 }
@@ -86,6 +89,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
   const redis = new Redis(cfg.redisUrl);
   const stream = new RedisStreamPort({ redis });
   const presence = new PresenceRegistry(redis);
+  const bridge = new DeviceBridge(redis);
   const cortex = new CortexClient({ baseUrl: cfg.cortexUrl, technicalToken: cfg.cortexToken });
   const permissions = new PermissionCache({ cortex, verifier: new TokenVerifier({ cortexUrl: cfg.cortexUrl }), store: new RedisTokenStore(redis) });
   const specs = new SpecRepository(cortex);
@@ -115,6 +119,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     listAgentsTool(cortex),
     runAgentTool({ client, cortex, permissions, farmTaskQueue }),
     ...mcp,
+    ...deviceTools({ bridge, presence }),
     ...(o.extraHandlers ?? []),
   ];
   const tools = createToolActivities({ handlers, permissions, blobs });
@@ -148,6 +153,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     act("mcp", tools),
     act("web-fetch", tools),
     act("docs", tools),
+    act("device", tools),
   ]);
 
   let running: Promise<unknown> | undefined;
@@ -156,6 +162,8 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     workers,
     stream,
     presence,
+    bridge,
+    redis,
     run() {
       running = Promise.allSettled(workers.map((w) => w.run()));
       return running.then(() => undefined);

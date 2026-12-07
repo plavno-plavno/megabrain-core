@@ -37,6 +37,7 @@
   },
   "devDependencies": {
     "@ai-sdk/provider": "^4.0.40",
-    "@megabrain/cortex-stub": "workspace:*"
+    "@megabrain/cortex-stub": "workspace:*",
+    "@megabrain/gateway": "workspace:*"
   }
 }

@@ -48,6 +48,7 @@ export interface ToolActivities {
     tenant: string;
     userId: string;
     agentId: string;
+    deviceId?: string;
   }): Promise<ToolOutcomeLike>;
 }
 

@@ -26,6 +26,8 @@ export interface ConnectionDeps {
   readonly gatewayId: string;
   /** Подписка на адресные `device.call` устройства; возвращает отписку. */
   readonly subscribeDeviceCalls: (deviceId: string, onCall: (call: DeviceCall) => void) => Promise<() => void>;
+  /** Предел размера результата локального инструмента, байт (спека `device-tools-bridge`). */
+  readonly maxDeviceResultBytes?: number;
   /** Как часто продлевать запись присутствия, мс. */
   readonly presenceRefreshMs?: number;
   readonly now?: () => number;
@@ -116,7 +118,7 @@ export class ClientConnection {
       case "stream.resume":
         return this.onResume(m.cursor);
       case "device.result":
-        return this.onDeviceResult(m.callId, m.ok ? m.result : { error: m.error }, m.ok);
+        return this.onDeviceResult(m);
     }
   }
 
@@ -203,12 +205,21 @@ export class ClientConnection {
     return this.deps.runtime.snapshot(this.harnessId);
   }
 
-  private async onDeviceResult(callId: string, payload: unknown, ok: boolean): Promise<void> {
+  private async onDeviceResult(m: Extract<ClientMessage, { type: "device.result" }>): Promise<void> {
     if (!this.deviceId) return;
     // Принимается только от адресата и только один раз (спека `device-tools-bridge`).
-    const pending = await this.deps.bridge.take(callId, { tenant: this.tenant, userId: this.userId, deviceId: this.deviceId });
+    const pending = await this.deps.bridge.take(m.callId, { tenant: this.tenant, userId: this.userId, deviceId: this.deviceId });
     if (!pending) return;
-    await this.deps.runtime.completeDeviceCall(pending.workflowId, pending.activityId, ok ? { ok: true, result: payload } : { ok: false, ...(payload as object) });
+    let outcome: unknown;
+    if (!m.ok) {
+      outcome = { ok: false, error: { code: m.error.code, message: m.error.message } };
+    } else if (Buffer.byteLength(JSON.stringify(m.result ?? null), "utf8") > (this.deps.maxDeviceResultBytes ?? 512 * 1024)) {
+      // Крупный результат через диалог не идёт: целый документ — через fs.upload (спека «Крупные файлы не идут через диалог»).
+      outcome = { ok: false, error: { code: "too_large", message: "device result is too large; use fs.upload for whole documents" } };
+    } else {
+      outcome = { ok: true, output: m.result };
+    }
+    await this.deps.runtime.completeDeviceCall(pending.workflowId, pending.activityId, outcome);
   }
 
   /** Закрыть соединение с ошибкой (истёк токен, отозвано устройство). */
