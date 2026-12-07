@@ -30,7 +30,7 @@ describe("device-tools-bridge: Только инструменты этапа 1"
 });
 
 describe("device-tools-bridge: Локальные инструменты только для harness'а владельца", () => {
-  it("device-tools-bridge: Вызов из агента фермы отклоняется", async () => {
+  it("device-tools-bridge: Вызов из агента фермы отклоняется — Агент фермы пытается читать диск", async () => {
     const err = await read?.execute("fs.read", { root: "r1", path: "a.txt" }, ctx({ workflowId: "run/acme/abc", agentId: "supplier-monitor" })).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ToolError);
     expect((err as ToolError).code).toBe("denied");

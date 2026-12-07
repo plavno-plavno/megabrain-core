@@ -13,6 +13,8 @@ export interface WatchSnapshot {
   /** Текст страницы — ссылкой, в истории workflow его нет. */
   readonly ref?: string;
   readonly error?: string;
+  /** Лимит запросов к домену исчерпан: проверку отложить на столько мс, она не считается ни проверкой, ни ошибкой. */
+  readonly retryAfterMs?: number;
 }
 
 export interface WatchVerdict {
@@ -33,7 +35,11 @@ export function createWatchActivities(deps: { webFetch: ToolHandler; blobs: Blob
     /** Загрузка страницы и хэш нормализованного текста (спека «Дешёвая проверка по хэшу»). */
     async checkWatchTarget(input: { watchId: string; url: string; check: number }): Promise<WatchSnapshot> {
       const ctx = Context.current();
-      if (deps.limiter) await deps.limiter.acquire(new URL(input.url).host, ctx.cancellationSignal);
+      if (deps.limiter) {
+        // Activity не держим долго: ждём слот до 20 с с heartbeat, дальше — откладываем проверку.
+        const wait = await deps.limiter.tryAcquire(new URL(input.url).host, 20_000, () => ctx.heartbeat(), ctx.cancellationSignal);
+        if (wait > 0) return { ok: false, error: "rate_limited", retryAfterMs: wait };
+      }
       try {
         const page = (await deps.webFetch.execute("web.fetch@1", { url: input.url }, {
           runId: input.watchId,

@@ -11,7 +11,7 @@ describe("watches: дымовой", () => {
   }, 180_000);
   afterAll(async () => t?.teardown());
 
-  it("наблюдение спит между проверками и срабатывает при изменении", async () => {
+  it("watches: Ожидание между проверками — наблюдение спит на durable-таймере между проверками и срабатывает при изменении", async () => {
     const now = (await t.env.currentTimeMs?.()) ?? Date.now();
     const spec = watchSpec({}, Number(now));
     const result = await t.env.client.workflow.execute("watchWorkflow", { taskQueue: t.taskQueue, workflowId: spec.id, args: [{ spec }] });

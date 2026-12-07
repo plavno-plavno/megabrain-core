@@ -107,7 +107,7 @@ describe("agent-workflow: Второе решение и посторонний 
   }, 120_000);
   afterAll(async () => t?.teardown());
 
-  it("второе решение по тому же запросу отклоняется, а решение постороннего не меняет состояние", async () => {
+  it("agent-workflow: Решение приходит дважды — второе решение по тому же запросу отклоняется, а решение постороннего не меняет состояние", async () => {
     const handle = await t.run(() =>
       t.env.client.workflow.start("agentWorkflow", {
         taskQueue: t.taskQueue,
@@ -220,7 +220,7 @@ describe("agent-workflow: Политика once", () => {
   }, 120_000);
   afterAll(async () => t?.teardown());
 
-  it("harness: повторный вызов в той же сессии исполняется без нового запроса на согласование", async () => {
+  it("harness: Согласование в harness'е и повторный вызов в той же сессии исполняется без нового запроса на согласование", async () => {
     const handle = await t.run(() =>
       t.env.client.workflow.start("agentWorkflow", {
         taskQueue: t.taskQueue,
@@ -460,7 +460,7 @@ describe("device-tools-bridge: Чтение файла и отправка в MC
   }, 120_000);
   afterAll(async () => t?.teardown());
 
-  it("harness: локальное чтение в ходе требует согласования внешней отправки даже при never", async () => {
+  it("device-tools-bridge: Чтение файла и отправка в MCP — локальное чтение в ходе требует согласования внешней отправки даже при never", async () => {
     const handle = await t.run(() =>
       t.env.client.workflow.start("agentWorkflow", {
         taskQueue: t.taskQueue,
@@ -515,21 +515,21 @@ describe("agent-workflow: Политики согласования (planApprova
   it("never — без запроса", () => {
     expect(planApproval(tool("x@1", { approval: "never" }), ctx)).toEqual({ kind: "run" });
   });
-  it("always — запрос на один вызов", () => {
+  it("client-gateway: Запрос по политике always — запрос на один вызов (scope call)", () => {
     expect(planApproval(tool("x@1", { approval: "always" }), ctx)).toEqual({ kind: "ask", scope: "call", reason: "policy" });
   });
-  it("once — запрос на сессию, после одобрения без запроса", () => {
+  it("client-gateway: Запрос по политике once — запрос на сессию (scope session), после одобрения без запроса", () => {
     expect(planApproval(tool("x@1", { approval: "once" }), ctx)).toEqual({ kind: "ask", scope: "session", reason: "policy" });
     expect(planApproval(tool("x@1", { approval: "once" }), { ...ctx, onceApproved: new Set(["x@1"]) })).toEqual({ kind: "run" });
   });
   it("auto — решает классификатор", () => {
     expect(planApproval(tool("x@1", { approval: "auto" }), ctx)).toEqual({ kind: "classify" });
   });
-  it("steered — запрос, только если в ход вошли другие люди", () => {
+  it("agent-workflow: Политика steered без других участников — запрос, только если в ход вошли другие люди", () => {
     expect(planApproval(tool("x@1", { approval: "steered" }), ctx)).toEqual({ kind: "run" });
     expect(planApproval(tool("x@1", { approval: "steered" }), { ...ctx, othersJoinedTurn: true })).toEqual({ kind: "ask", scope: "call", reason: "policy" });
   });
-  it("локальное чтение в ходе — запрос для инструмента записи при любой политике", () => {
+  it("device-tools-bridge: Одобрение once не снимает запрос — локальное чтение в ходе требует запроса для инструмента записи при любой политике", () => {
     const local = { ...ctx, localReadInTurn: true };
     expect(planApproval(tool("mcp:erp/po.create", { approval: "never", risk: "write" }), local)).toEqual({ kind: "ask", scope: "call", reason: "local_read" });
     expect(planApproval(tool("mcp:erp/po.create", { approval: "once", risk: "write" }), { ...local, onceApproved: new Set(["mcp:erp/po.create"]) })).toEqual({

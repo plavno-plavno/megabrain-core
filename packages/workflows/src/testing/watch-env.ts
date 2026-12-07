@@ -9,7 +9,7 @@ import type { NotifyActivities, WatchActivities } from "../watch/watch-workflow.
 
 export interface WatchTestOptions {
   /** Ответ проверки по номеру проверки (с 1): текст страницы или ошибка. */
-  readonly page: (check: number) => { text: string } | { error: string };
+  readonly page: (check: number) => { text: string } | { error: string } | { retryAfterMs: number } | { throw: string };
   /** Вердикт модели по тексту страницы. */
   readonly verdict?: (text: string) => { matched: boolean; evidence: string };
   /**
@@ -49,6 +49,8 @@ export async function createWatchTestEnv(opts: WatchTestOptions): Promise<WatchT
       checks.push(check);
       const p = opts.page(check);
       if ("error" in p) return { ok: false, error: p.error };
+      if ("retryAfterMs" in p) return { ok: false, error: "rate_limited", retryAfterMs: p.retryAfterMs };
+      if ("throw" in p) throw new Error(p.throw);
       const ref = `ref-${check}`;
       texts.set(ref, p.text);
       return { ok: true, hash: p.text.replace(/\s+/g, " ").trim(), ref };

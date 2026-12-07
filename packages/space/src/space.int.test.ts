@@ -67,7 +67,7 @@ describe("user-space: Space-сервис на стенде", () => {
     expect(again).toEqual({ status: 200, json: { created: false } });
   });
 
-  it("user-space: Вызов без действительного токена отклоняется", async () => {
+  it("user-space: Вызов без полномочий — вызов без действительного токена отклоняется", async () => {
     expect((await call("garbage", "GET", "/v1/files?prefix=docs/")).status).toBe(401);
   });
 
@@ -90,7 +90,7 @@ describe("user-space: Space-сервис на стенде", () => {
     expect(r.rows[0].n).toBe(0);
   });
 
-  it("user-space: Полный доступ harness'а владельца и Версии файлов", async () => {
+  it("user-space: Полный доступ harness'а владельца и Версии файлов: Чтение своего файла, Агент перезаписал файл, Список содержимого", async () => {
     const a = await runToken(A, "harness", 1);
     const path = `docs/${tag}/report.md`;
     await call(a.token, "POST", "/v1/files/write", { path, content: "версия 1" });
@@ -107,14 +107,14 @@ describe("user-space: Space-сервис на стенде", () => {
     expect(entry[0]?.author.user).toBe(A);
   });
 
-  it("user-space: По умолчанию агент ничего не видит", async () => {
+  it("user-space: По умолчанию агент ничего не видит — Чтение без гранта", async () => {
     const h = await runToken(A, "harness", 1);
     await call(h.token, "POST", "/v1/files/write", { path: `inbox/${tag}/offer.pdf`, content: "оферта" });
     const agent = await runToken(A, "supplier-monitor", 7);
     expect((await call(agent.token, "POST", "/v1/files/read", { path: `inbox/${tag}/offer.pdf` })).status).toBe(404);
   });
 
-  it("user-space: Грант на один запуск — открывает ресурс только этому запуску и гаснет с ним", async () => {
+  it("user-space: Грант на один запуск — Чтение по гранту, Файл вне вложения, Тот же агент у другого сотрудника, После завершения запуска", async () => {
     const h = await runToken(A, "harness", 1);
     await call(h.token, "POST", "/v1/files/write", { path: `inbox/${tag}/g-offer.pdf`, content: "оферта" });
     await call(h.token, "POST", "/v1/files/write", { path: `inbox/${tag}/g-other.pdf`, content: "другое" });
@@ -132,7 +132,7 @@ describe("user-space: Space-сервис на стенде", () => {
     expect((await call(agent.token, "POST", "/v1/files/read", { path: `inbox/${tag}/g-offer.pdf` })).status).toBe(404);
   });
 
-  it("user-space: Отзыв действует сразу — следующий вызов агента отклоняется", async () => {
+  it("user-space: Отзыв действует сразу и Грант отозван во время запуска — следующий вызов агента отклоняется", async () => {
     const h = await runToken(A, "harness", 1);
     await call(h.token, "POST", "/v1/files/write", { path: `docs/${tag}/r.txt`, content: "x" });
     const agent = await runToken(A, "supplier-monitor", 7);
@@ -142,7 +142,7 @@ describe("user-space: Space-сервис на стенде", () => {
     expect((await call(agent.token, "POST", "/v1/files/read", { path: `docs/${tag}/r.txt` })).status).toBe(404);
   });
 
-  it("user-space: Сохранение артефакта агента — в папку запуска, вне её запись отклоняется, артефакт остаётся после запуска", async () => {
+  it("user-space: Сохранение артефакта агента (Агент сохраняет отчёт, Запись вне своей папки) — в папку запуска, вне её запись отклоняется, артефакт остаётся после запуска", async () => {
     const agent = await runToken(A, "supplier-monitor", 7);
     const saved = await call(agent.token, "POST", "/v1/artifacts", { name: "report.md", title: "Отчёт", content: "# Итог", sources: ["https://example.com"] });
     expect(saved.status).toBe(200);
@@ -202,7 +202,7 @@ describe("user-space: Space-сервис на стенде", () => {
     expect(r.json.code).toBe("quota_exceeded");
   });
 
-  it("user-space: Срок хранения inbox — старый файл удаляется и каталог это отражает", async () => {
+  it("user-space: Срок хранения inbox и Истёк срок хранения в inbox — старый файл удаляется и каталог это отражает", async () => {
     const h = await runToken(A, "harness", 1);
     await call(h.token, "POST", "/v1/files/write", { path: `inbox/${tag}/old.txt`, content: "старое" });
     const removed = await purgeExpiredInbox(db, objects, "acme", A, new Date(Date.now() + 31 * 86_400_000));

@@ -13,6 +13,7 @@ import {
   makeContinueAsNewFunc,
   proxyActivities,
   setHandler,
+  TimeoutFailure,
   workflowInfo,
   type ActivityOptions,
 } from "@temporalio/workflow";
@@ -477,7 +478,9 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       });
     } catch (e) {
       if (isCancellation(e)) throw e;
-      out = { ok: false, error: { code: "failed", message: e instanceof Error ? e.message : "tool failed" } };
+      // Таймаут (например, устройство не ответило) — отдельный код, чтобы модель отличала его от сбоя.
+      const timedOut = e instanceof Error && e.cause instanceof TimeoutFailure;
+      out = { ok: false, error: { code: timedOut ? "timeout" : "failed", message: timedOut ? "the tool did not respond in time" : e instanceof Error ? e.message : "tool failed" } };
     }
     t.activeMs += Date.now() - started;
     if (out.ok && call.tool === "fs.upload" && "output" in out) {

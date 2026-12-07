@@ -29,7 +29,7 @@ describe("agent-workflow: Долговечность цикла", () => {
   }, 120_000);
   afterAll(async () => t?.teardown());
 
-  it("agent-workflow: Перезапуск воркера между шагами — завершённый инструмент не вызывается повторно", async () => {
+  it("agent-workflow: Сбой воркера посреди хода и Временная ошибка инференса — завершённый инструмент не вызывается повторно, повторённый вызов модели продолжает ход", async () => {
     const handle = await t.env.client.workflow.start("agentWorkflow", { taskQueue: t.taskQueue, workflowId: `durable-${Date.now()}`, args: [runInput({ kind: "farm" })] });
     await until(() => t.toolCalls.length === 1 && t.modelCalls.length >= 2);
     await t.restartWorkers(500);

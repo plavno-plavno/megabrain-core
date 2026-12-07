@@ -12,7 +12,7 @@ describe("agent-workflow: Ход диалога (дымовой)", () => {
   }, 120_000);
   afterAll(async () => t?.teardown());
 
-  it("агент фермы вызывает инструмент и завершает запуск ответом", async () => {
+  it("agent-workflow: Ход с инструментами — агент фермы вызывает инструмент и завершает запуск ответом", async () => {
     const result = await t.run(() => t.env.client.workflow.execute("agentWorkflow", { taskQueue: t.taskQueue, workflowId: `run-${Date.now()}`, args: [runInput()] }));
     expect(result.status).toBe("completed");
     expect(result.text).toBe("Остаток 5");

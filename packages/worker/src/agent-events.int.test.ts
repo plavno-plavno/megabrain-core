@@ -136,7 +136,7 @@ describe("agent-events: события агентов", () => {
     expect(await rt.redis.xlen(outbox)).toBe(0);
   }, 120_000);
 
-  it("agent-events: Вызов инструмента с согласованием — запрос, решение, вызов и завершение хода с расходом", () => {
+  it("agent-events: Вызов инструмента с согласованием (watches: Подтверждено — наблюдение стартует после одобрения) — запрос, решение, вызов и завершение хода с расходом", () => {
     const types = received.map((e) => e.type);
     expect(types).toEqual(expect.arrayContaining(["run.started", "approval.requested", "approval.decided", "tool.called", "turn.completed", "watch.created"]));
     const tool = received.find((e) => e.type === "tool.called");

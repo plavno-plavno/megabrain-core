@@ -69,6 +69,8 @@ export interface RuntimeConfig {
   readonly kafkaBrokers?: readonly string[];
   /** Ключ исходящей очереди событий; в тестах — свой. */
   readonly agentEventsOutbox?: string;
+  /** Общий лимит запросов к одному домену со всех наблюдений; по умолчанию 10 в минуту. */
+  readonly domainRateLimit?: { readonly max: number; readonly windowMs: number };
   /** Квоты наблюдений роли; по умолчанию — DEFAULT_WATCH_QUOTAS. */
   readonly watchQuotas?: WatchQuotas;
   /** Модель оценки условий наблюдений. */
@@ -77,7 +79,15 @@ export interface RuntimeConfig {
   readonly roles?: readonly ("harness" | "farm" | "tools")[];
   /** Без версионирования воркеров (тесты на одном развёртывании). */
   readonly unversioned?: boolean;
+  /**
+   * Сколько workflow держать в кэше воркера (риск 9). Спящие сверх кэша вытесняются и при пробуждении
+   * восстанавливаются повтором истории; без предела тысячи спящих harness'ов исчерпывают память потока workflow.
+   */
+  readonly maxCachedWorkflows?: number;
 }
+
+/** Предел кэша по умолчанию: ~1 МБ на workflow, укладывается в стандартную кучу Node. */
+export const DEFAULT_MAX_CACHED_WORKFLOWS = 1000;
 
 export interface RuntimeOverrides {
   readonly modelResolver?: LanguageModelResolver;
@@ -153,7 +163,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
   const watchModel = cfg.watchModel ?? { provider: "deepseek", id: "deepseek-chat" };
   const handlers: ToolHandler[] = [
     webFetch,
-    ...watchTools({ client, webFetch, taskQueue: harnessTaskQueue, model: watchModel, ...(cfg.watchQuotas ? { quotas: cfg.watchQuotas } : {}) }),
+    ...watchTools({ client, webFetch, taskQueue: harnessTaskQueue, model: watchModel, channels: cfg.whatsapp ? ["email", "whatsapp"] : ["email"], ...(cfg.watchQuotas ? { quotas: cfg.watchQuotas } : {}) }),
     docParseTool(blobDocumentSource(blobs)),
     skillLoadTool({ specs, blobs, permissions }),
     listAgentsTool(cortex),
@@ -199,7 +209,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
   };
 
   const modelPort = new AiSdkModelPort(modelResolver);
-  const watchActivities = createWatchActivities({ webFetch, blobs, model: modelPort, limiter: new DomainRateLimiter(redis) });
+  const watchActivities = createWatchActivities({ webFetch, blobs, model: modelPort, limiter: new DomainRateLimiter(redis, cfg.domainRateLimit?.max ?? 10, cfg.domainRateLimit?.windowMs ?? 60_000) });
   const smtp = cfg.smtp ?? { host: "127.0.0.1", port: 25, from: "megabrain@localhost" };
   const notifyActivities = createNotifyActivities({
     stream,
@@ -219,10 +229,11 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
       : {}),
   });
 
+  const cache = { maxCachedWorkflows: cfg.maxCachedWorkflows ?? DEFAULT_MAX_CACHED_WORKFLOWS };
   const wf = async (role: "harness" | "farm", taskQueue: string) =>
     cfg.unversioned
-      ? Worker.create({ connection: native, namespace: cfg.namespace, taskQueue, workflowsPath })
-      : createWorkflowWorker({ connection: native, namespace: cfg.namespace, role, buildId: cfg.buildId, taskQueue });
+      ? Worker.create({ connection: native, namespace: cfg.namespace, taskQueue, workflowsPath, ...cache })
+      : createWorkflowWorker({ connection: native, namespace: cfg.namespace, role, buildId: cfg.buildId, taskQueue, extra: cache });
   const act = (queue: Parameters<typeof toolTaskQueue>[0], activities: object) =>
     Worker.create({ connection: native, namespace: cfg.namespace, taskQueue: toolTaskQueue(queue), activities });
 

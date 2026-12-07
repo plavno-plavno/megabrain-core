@@ -9,7 +9,7 @@ describe("client-gateway: Шлюз без состояния диалога", ()
   });
   afterAll(async () => t?.close());
 
-  it("client-gateway: Перезапуск шлюза — клиент переподключается к другому экземпляру и продолжает диалог", async () => {
+  it("client-gateway: Перезапуск шлюза и harness: Диалог с разных устройств — клиент переподключается к другому экземпляру и продолжает диалог", async () => {
     const second = await t.startAnother();
     const key = "harness/acme/user:42";
     const desk = await openClient(t.gateway.url, await t.sessionToken("user:42", "dev-1"));

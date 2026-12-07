@@ -52,6 +52,11 @@ export function loadProcessConfig(env: NodeJS.ProcessEnv = process.env): Process
     if (!v) throw new ConfigError(`${name} is required`);
     return v;
   };
+  const positiveInt = (name: string, v: string): number => {
+    const n = Number(v);
+    if (!Number.isInteger(n) || n <= 0) throw new ConfigError(`${name} must be a positive integer`);
+    return n;
+  };
   const list = (v: string | undefined) => (v ?? "").split(",").map((x) => x.trim()).filter(Boolean);
   const roles = list(env.MB_ROLES ?? "harness,farm,tools");
   for (const r of roles) if (r !== "harness" && r !== "farm" && r !== "tools") throw new ConfigError(`MB_ROLES: unknown role "${r}"`);
@@ -73,6 +78,7 @@ export function loadProcessConfig(env: NodeJS.ProcessEnv = process.env): Process
     ...(env.MB_SPACE_URL ? { spaceUrl: env.MB_SPACE_URL } : {}),
     ...(env.MB_TECHNICAL_TOKEN ? { technicalToken: env.MB_TECHNICAL_TOKEN } : {}),
     ...(brokers.length ? { kafkaBrokers: brokers } : {}),
+    ...(env.MB_MAX_CACHED_WORKFLOWS ? { maxCachedWorkflows: positiveInt("MB_MAX_CACHED_WORKFLOWS", env.MB_MAX_CACHED_WORKFLOWS) } : {}),
     ...(env.MB_SMTP_HOST
       ? {
           smtp: {

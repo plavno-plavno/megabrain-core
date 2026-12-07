@@ -31,7 +31,7 @@ export class SpaceClient {
   }
 }
 
-/** `space.read` и `space.save_artifact` — встроенные инструменты пространства (концепт 11.7). */
+/** `space.read`, `space.save_artifact` и `space.delete` — встроенные инструменты пространства (концепт 11.7). */
 export function spaceTools(space: SpaceClient): ToolHandler[] {
   return [
     {
@@ -40,6 +40,15 @@ export function spaceTools(space: SpaceClient): ToolHandler[] {
         const b = z.object({ path: z.string(), offset: z.number().int().optional(), length: z.number().int().optional() }).safeParse(input);
         if (!b.success) throw new ToolError("invalid_input", "expected { path }");
         return space.call(ctx.runId, "POST", "/v1/files/read", b.data);
+      },
+    },
+    {
+      // Удаляет только harness владельца (проверяет Space-сервис); согласование — политикой риска `irreversible`.
+      name: "space.delete",
+      async execute(_key, input, ctx) {
+        const b = z.object({ path: z.string() }).safeParse(input);
+        if (!b.success) throw new ToolError("invalid_input", "expected { path }");
+        return space.call(ctx.runId, "DELETE", `/v1/files?path=${encodeURIComponent(b.data.path)}`);
       },
     },
     {

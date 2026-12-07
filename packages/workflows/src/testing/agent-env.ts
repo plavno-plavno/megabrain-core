@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import type { StreamEventDraft } from "@megabrain/contracts";
+import type { AgentEvent, StreamEventDraft } from "@megabrain/contracts";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { Worker } from "@temporalio/worker";
 import { toolTaskQueue } from "../agent/dispatch.js";
@@ -32,6 +32,10 @@ export interface AgentTestEnv {
   readonly toolCalls: { tool: string; input: unknown; toolCallId: string }[];
   readonly prepareCalls: Parameters<RunActivities["prepareRun"]>[0][];
   readonly transcripts: Map<string, ChatMessageData[]>;
+  /** События `mb.agent.events`, отданные вместе с публикациями в поток. */
+  readonly agentEvents: AgentEvent[];
+  /** Уведомления владельцу, отправленные через очередь `notify`. */
+  readonly notifications: { notificationId: string; title: string; body: string }[];
   readonly taskQueue: string;
   /** Выполняет код; воркеры workflow и всех очередей инструментов уже работают в фоне. */
   run<T>(fn: () => Promise<T>): Promise<T>;
@@ -89,6 +93,8 @@ export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentT
   const taskQueue = `agent-test-${randomUUID().slice(0, 8)}`;
   const setup: RunSetup = { ...DEFAULT_SETUP, ...opts.setup, tools: opts.tools ?? opts.setup?.tools ?? [] };
   const transcripts = new Map<string, ChatMessageData[]>();
+  const notifications: AgentTestEnv["notifications"] = [];
+  const agentEvents: AgentEvent[] = [];
 
   const runActivities: RunActivities = {
     async prepareRun(input) {
@@ -101,6 +107,7 @@ export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentT
     },
     async publishStream(p) {
       published.push(...p.events);
+      agentEvents.push(...(p.agentEvents ?? []));
     },
     async storeTranscript({ runId, messages }) {
       const ref = `blob://transcripts/${runId}/${transcripts.size}`;
@@ -141,6 +148,16 @@ export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentT
       ...(["mcp", "web-fetch", "docs", "space", "device"] as const).map((q) =>
         Worker.create({ connection: conn, taskQueue: toolTaskQueue(q), activities: toolActs }),
       ),
+      Worker.create({
+        connection: conn,
+        taskQueue: toolTaskQueue("notify"),
+        activities: {
+          async notifyOwner(n: { notificationId: string; title: string; body: string }) {
+            notifications.push(n);
+            return { delivered: "client" };
+          },
+        },
+      }),
     ]);
   // Воркеры работают в фоне всё время жизни окружения; `restartWorkers` имитирует перезапуск процессов.
   let workers = await createWorkers();
@@ -157,6 +174,8 @@ export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentT
     toolCalls,
     prepareCalls,
     transcripts,
+    notifications,
+    agentEvents,
     taskQueue,
     run: <T>(fn: () => Promise<T>): Promise<T> => fn(),
     async restartWorkers(pauseMs = 0) {

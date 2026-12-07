@@ -65,4 +65,12 @@ describe("worker: настройки процесса", () => {
     const { MB_REDIS_URL: _r, ...noRedis } = base;
     expect(() => loadProcessConfig(noRedis)).toThrow(/MB_REDIS_URL/);
   });
+
+  it("предел кэша workflow читается из окружения; не число — ошибка конфигурации", async () => {
+    const { loadProcessConfig } = await import("./config.js");
+    expect(loadProcessConfig(base).maxCachedWorkflows).toBeUndefined();
+    expect(loadProcessConfig({ ...base, MB_MAX_CACHED_WORKFLOWS: "500" }).maxCachedWorkflows).toBe(500);
+    expect(() => loadProcessConfig({ ...base, MB_MAX_CACHED_WORKFLOWS: "0" })).toThrow(/MB_MAX_CACHED_WORKFLOWS/);
+    expect(() => loadProcessConfig({ ...base, MB_MAX_CACHED_WORKFLOWS: "много" })).toThrow(ConfigError);
+  });
 });

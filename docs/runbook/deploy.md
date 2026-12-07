@@ -59,6 +59,7 @@
 | `MB_EGRESS_PROXY` | нет | Egress-прокси для `web.fetch` и проверок наблюдений |
 | `MB_MCP_CONNECTIONS` | нет | MCP-подключения, которые обслуживает процесс |
 | `MB_SPACE_URL`, `MB_TECHNICAL_TOKEN` | нет | Space-сервис; без него инструменты пространства недоступны |
+| `MB_MAX_CACHED_WORKFLOWS` | нет | Предел кэша workflow воркера (по умолчанию 1000, ~1 МБ на workflow); спящие сверх предела вытесняются и восстанавливаются повтором истории |
 | `MB_KAFKA_BROKERS` | нет | Redpanda; без неё события `mb.agent.events` копятся в Redis, события cortex не принимаются |
 | `MB_SMTP_HOST`, `MB_SMTP_PORT`, `MB_SMTP_FROM`, `MB_SMTP_SECURE`, `MB_SMTP_USER`, `MB_SMTP_PASS` | нет | SMTP клиента для уведомлений по e-mail |
 | `MB_WHATSAPP_PHONE_ID`, `MB_WHATSAPP_TOKEN_REF`, `MB_WHATSAPP_TEMPLATE`, `MB_WHATSAPP_LANG` | нет | WhatsApp Business Platform: номер, ссылка на токен в хранилище секретов, утверждённый шаблон |

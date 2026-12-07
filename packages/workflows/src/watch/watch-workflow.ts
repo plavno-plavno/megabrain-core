@@ -23,7 +23,7 @@ export const resumeWatchSignal = defineSignal("resume");
 export const watchStateQuery = defineQuery<WatchState>("watchState");
 
 export interface WatchActivities {
-  checkWatchTarget(input: { watchId: string; url: string; check: number }): Promise<{ ok: boolean; hash?: string; ref?: string; error?: string }>;
+  checkWatchTarget(input: { watchId: string; url: string; check: number }): Promise<{ ok: boolean; hash?: string; ref?: string; error?: string; retryAfterMs?: number }>;
   evaluateWatchCondition(input: { condition: string; ref: string; model: { provider: string; id: string } }): Promise<{ matched: boolean; evidence: string }>;
 }
 export interface NotifyActivities {
@@ -154,7 +154,18 @@ export async function watchWorkflow(input: WatchInput): Promise<WatchState> {
     await condition(() => !paused || cancelled);
     if (cancelled) continue;
 
-    const snap = await web.checkWatchTarget({ watchId: spec.id, url: spec.target.url, check: checks + 1 });
+    let snap: Awaited<ReturnType<WatchActivities["checkWatchTarget"]>>;
+    try {
+      snap = await web.checkWatchTarget({ watchId: spec.id, url: spec.target.url, check: checks + 1 });
+    } catch (e) {
+      // Сбой самой activity (таймаут, воркер недоступен) — ошибка проверки, а не конец наблюдения.
+      snap = { ok: false, error: e instanceof Error ? e.message : "check failed" };
+    }
+    if (snap.retryAfterMs !== undefined) {
+      // Общий лимит запросов к домену: проверка отложена, не считается ни проверкой, ни ошибкой.
+      await condition(() => cancelled, Math.max(1_000, snap.retryAfterMs + Math.floor(Math.random() * 5_000)));
+      continue;
+    }
     checks += 1;
     lastCheckAt = new Date(Date.now()).toISOString();
     if (!snap.ok) {

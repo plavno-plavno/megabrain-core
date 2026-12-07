@@ -27,6 +27,7 @@ const REGISTRY_QUEUES: Readonly<Record<string, ToolQueue>> = {
   "doc.parse": "docs",
   "space.read": "space",
   "space.save_artifact": "space",
+  "space.delete": "space",
 };
 
 /** Очередь и источник инструмента по его ключу; `undefined` — неизвестный инструмент. */

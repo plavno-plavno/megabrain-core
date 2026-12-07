@@ -43,4 +43,9 @@ describe("watches: Описание наблюдения", () => {
   it("аргументы create_watch: интервал и срок необязательны, подставляются по умолчанию", () => {
     expect(CreateWatchInput.parse({ url: "https://x.example", condition: "y" })).toEqual({ url: "https://x.example", condition: "y" });
   });
+
+  it("notifications: Модель подставляет чужой адрес — адрес и номер из аргументов create_watch отбрасываются, получатель берётся из профиля владельца", () => {
+    const parsed = CreateWatchInput.parse({ url: "https://x.example", condition: "y", email: "evil@example.com", to: "+70000000000", recipient: "user:7" });
+    expect(parsed).toEqual({ url: "https://x.example", condition: "y" });
+  });
 });

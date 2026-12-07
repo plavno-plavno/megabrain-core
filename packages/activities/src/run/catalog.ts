@@ -28,6 +28,10 @@ export const BUILTIN_DESCRIPTORS: Readonly<Record<string, ToolDescriptor>> = {
     description: "Прочитать текст файла из пространства пользователя по пути (inbox/, docs/, artifacts/).",
     inputSchema: schema(z.object({ path: z.string(), offset: z.number().int().optional(), length: z.number().int().optional() })),
   },
+  "space.delete": {
+    description: "Удалить файл из пространства пользователя по пути. Только с согласия пользователя; прежние версии остаются в хранилище.",
+    inputSchema: schema(z.object({ path: z.string() })),
+  },
   "space.save_artifact": {
     description: "Сохранить результат работы (отчёт, таблицу) как артефакт в папку текущего запуска.",
     inputSchema: schema(

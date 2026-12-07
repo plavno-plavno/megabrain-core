@@ -10,6 +10,8 @@ export interface WatchToolDeps {
   readonly taskQueue: string;
   readonly quotas?: WatchQuotas;
   readonly model: { provider: string; id: string };
+  /** Каналы уведомлений, настроенные в установке; по умолчанию только e-mail. */
+  readonly channels?: readonly ("email" | "whatsapp")[];
 }
 
 /** Инструменты наблюдений harness'а: `create_watch`, `list_watches`, `cancel_watch` (спеки `watches`, `harness`). */
@@ -25,6 +27,10 @@ export function watchTools(deps: WatchToolDeps): ToolHandler[] {
         const input = parsed.data;
         const interval = input.interval ?? q.defaultInterval;
         const until = input.until ?? new Date(Date.now() + Math.min(30, q.maxLifetimeDays) * 86_400_000).toISOString();
+        const channels = deps.channels ?? ["email"];
+        if (input.channel && !channels.includes(input.channel)) {
+          throw new ToolError("unsupported_channel", `channel ${input.channel} is not available; available: ${channels.join(", ")}`);
+        }
         if (input.kind && input.kind !== "web") throw new ToolError("unsupported_target", `target kind ${input.kind} is not supported yet; only web pages`);
         // Квоты роли (спека «Квоты наблюдений»).
         if (durationToMs(interval) < durationToMs(q.minInterval)) throw new ToolError("quota_interval", `interval is below the minimum ${q.minInterval}`);

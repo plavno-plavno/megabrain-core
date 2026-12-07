@@ -368,7 +368,7 @@ describe("client-gateway: ServerMessage схема", () => {
     expect(parsed.success).toBe(true);
   });
 
-  it("device.call не проходит StreamEvent.safeParse", () => {
+  it("client-gateway: Второе устройство переподключилось — device.call не проходит StreamEvent.safeParse: в поток не пишется и при stream.resume не воспроизводится", () => {
     const msg = {
       type: "device.call",
       callId: "call1",
@@ -457,5 +457,17 @@ describe("client-gateway: LOCAL_TOOL_SCHEMAS", () => {
     const validSha = "a".repeat(64);
     const parsed = FsUploadResult.safeParse({ size: 100, sha256: validSha });
     expect(parsed.success).toBe(true);
+  });
+});
+
+describe("client-gateway: Типы сообщений", () => {
+  it("client-gateway: Сообщения сверх таблицы концепта — approval.resolved, assistant.reset, stream.snapshot и error входят в ServerMessage", () => {
+    const msgs = [
+      { type: "approval.resolved", cursor: "1-0", requestId: "q1", outcome: "withdrawn" },
+      { type: "assistant.reset", cursor: "2-0", responseId: "r1" },
+      { type: "stream.snapshot", cursor: "3-0", messages: [], pendingApprovals: [], tasks: [] },
+      { type: "error", code: "unknown_type", message: "unknown message type" },
+    ];
+    for (const m of msgs) expect(ServerMessage.safeParse(m).success, m.type).toBe(true);
   });
 });

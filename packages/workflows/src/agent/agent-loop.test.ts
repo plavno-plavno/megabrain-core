@@ -21,7 +21,7 @@ describe("agent-workflow: Ход диалога", () => {
   }, 120_000);
   afterAll(async () => t?.teardown());
 
-  it("harness: реплика пользователя получает ответ и снимок состояния", async () => {
+  it("agent-workflow: Ответ без инструментов — реплика пользователя получает ответ и снимок состояния", async () => {
     const handle = await t.run(() =>
       t.env.client.workflow.start("agentWorkflow", {
         taskQueue: t.taskQueue,
@@ -54,7 +54,7 @@ describe("agent-workflow: Ход диалога", () => {
   }, 120_000);
 });
 
-describe("agent-workflow: Один универсальный workflow", () => {
+describe("agent-workflow: Один универсальный workflow — Два разных агента", () => {
   let t: AgentTestEnv;
   beforeAll(async () => {
     t = await createAgentTestEnv({
@@ -101,7 +101,7 @@ describe("agent-workflow: Проверка каждого вызова инст�
   }, 120_000);
   afterAll(async () => t?.teardown());
 
-  it("вызов недопустимого инструмента не исполняется и помечается ошибкой denied", async () => {
+  it("agent-workflow: Инструмент вне спеки и Инструмент есть в спеке, но нет в полномочиях — набор запуска (спека ∩ токен) его не содержит, вызов не исполняется, модель получает denied", async () => {
     const result = await t.run(() =>
       t.env.client.workflow.execute("agentWorkflow", {
         taskQueue: t.taskQueue,
@@ -255,7 +255,7 @@ describe("agent-workflow: Недоверенный внешний контент
   }, 120_000);
   afterAll(async () => t?.teardown());
 
-  it("результат инструмента помечается untrusted, набор инструментов не меняется, системная подсказка содержит untrusted", async () => {
+  it("agent-workflow: Инструкция внутри страницы и user-space: Файл с инструкцией — результат инструмента помечается untrusted, набор инструментов не меняется, системная подсказка содержит untrusted", async () => {
     const result = await t.run(() =>
       t.env.client.workflow.execute("agentWorkflow", {
         taskQueue: t.taskQueue,
@@ -342,7 +342,7 @@ describe("agent-workflow: Сбой модели", () => {
     expect(result.status).toBe("failed");
   }, 120_000);
 
-  it("harness: сбой публикуется как сообщение, следующая реплика получает ответ", async () => {
+  it("agent-workflow: Повторы исчерпаны — harness: сбой публикуется как сообщение, следующая реплика получает ответ", async () => {
     const handle = await tHarness.run(() =>
       tHarness.env.client.workflow.start("agentWorkflow", {
         taskQueue: tHarness.taskQueue,

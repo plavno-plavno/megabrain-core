@@ -73,7 +73,7 @@ describe("run-authorization: Реакция на события отзыва (с
   const publisher = () => new KafkaEventPublisher(["127.0.0.1:19092"]);
   const event = (body: Record<string, unknown>) => ({ id: `e-${randomUUID()}`, time: new Date().toISOString(), tenant: "acme", pv: 99, ...body });
 
-  it("run-authorization: Изменение ролей — harness получает сигнал пересчёта; повтор события ничего не меняет", async () => {
+  it("run-authorization: Изменение ролей и Событие доставлено повторно — harness получает сигнал пересчёта; повтор события ничего не меняет", async () => {
     await rt.client.workflow.execute("provisionUserWorkflow", { taskQueue: `harness-${tag}`, workflowId: `provision/acme/user:7/${tag}`, args: [{ tenant: "acme", userId: "user:7" }] });
     await delay(1_500); // видимость поисковых атрибутов
     const pub = publisher();
@@ -83,6 +83,15 @@ describe("run-authorization: Реакция на события отзыва (с
     await until(async () => (await signals("harness/acme/user:7")).includes("permissionsChanged"));
     await delay(1_500);
     expect((await signals("harness/acme/user:7")).filter((s) => s === "permissionsChanged")).toHaveLength(1);
+    await pub.close();
+  }, 60_000);
+
+  it("run-authorization: Закрыто подключение — идущие workflow клиента получают сигнал пересчёта прав", async () => {
+    // harness user:7 запущен предыдущим тестом.
+    const before = (await signals("harness/acme/user:7")).filter((s) => s === "permissionsChanged").length;
+    const pub = publisher();
+    await pub.publish(event({ type: "connection.closed", connectionId: "mcp:erp" }) as never);
+    await until(async () => (await signals("harness/acme/user:7")).filter((s) => s === "permissionsChanged").length > before);
     await pub.close();
   }, 60_000);
 
@@ -104,19 +113,41 @@ describe("run-authorization: Реакция на события отзыва (с
     });
     await delay(1_500);
     const pub = publisher();
+    const sent = Date.now();
     await pub.publish(event({ type: "agent.stopped", agentId: "supplier-monitor" }) as never);
     await until(async () => (await statusOf(runId)) === "COMPLETED");
     const result = (await rt.client.workflow.getHandle(runId).result()) as { status: string };
     expect(result.status).toBe("cancelled");
+    // Задача 14.4: время от события cortex до остановки запуска.
+    const stopped = (await rt.client.workflow.getHandle(runId).describe()).closeTime?.getTime() ?? Date.now();
+    console.log(`[14.4] agent.stopped → запуск остановлен за ${stopped - sent} мс`);
+    expect(stopped - sent).toBeLessThan(10_000);
     await pub.close();
   }, 60_000);
 
   it("run-authorization: Отключён пользователь — его harness останавливается", async () => {
     await rt.client.workflow.execute("provisionUserWorkflow", { taskQueue: `harness-${tag}`, workflowId: `provision/acme/user:42/${tag}`, args: [{ tenant: "acme", userId: "user:42" }] });
+    // Наблюдение владельца тоже должно остановиться (спека `watches`, «Владелец отключён»).
+    const watchId = `watch/acme/disabled-${tag}`;
+    await rt.client.workflow.start("watchWorkflow", {
+      taskQueue: `harness-${tag}`,
+      workflowId: watchId,
+      args: [{ spec: { id: watchId, owner: { tenant: "acme", userId: "user:42" }, title: "t", target: { kind: "web", url: "https://shop.example.com/" }, schedule: { interval: "1h" }, condition: "c", onMatch: { then: "stop" }, exit: { expiresAt: new Date(Date.now() + 86_400_000).toISOString(), maxConsecutiveErrors: 3 }, budget: { maxLlmCalls: 1 }, model: { provider: "fake", id: "fake" } } }],
+      typedSearchAttributes: [
+        { key: SA_TENANT, value: "acme" },
+        { key: SA_OWNER, value: "user:42" },
+        { key: SA_KIND, value: "watch" },
+      ],
+    });
     await delay(1_500);
     const pub = publisher();
+    const sent = Date.now();
     await pub.publish(event({ type: "user.disabled", userId: "user:42" }) as never);
-    await until(async () => (await statusOf("harness/acme/user:42")) === "COMPLETED");
+    await until(async () => (await statusOf("harness/acme/user:42")) === "COMPLETED" && (await statusOf(watchId)) === "COMPLETED");
+    expect(((await rt.client.workflow.getHandle(watchId).result()) as { status: string }).status).toBe("cancelled");
+    const closes = await Promise.all(["harness/acme/user:42", watchId].map(async (id) => (await rt.client.workflow.getHandle(id).describe()).closeTime?.getTime() ?? Date.now()));
+    console.log(`[14.4] user.disabled → harness остановлен за ${(closes[0] as number) - sent} мс, наблюдение — за ${(closes[1] as number) - sent} мс`);
+    expect(Math.max(...closes) - sent).toBeLessThan(10_000);
     await pub.close();
   }, 60_000);
 

@@ -75,6 +75,9 @@
               "ref": "registry:space.save_artifact@1"
             },
             {
+              "ref": "registry:space.delete@1"
+            },
+            {
               "ref": "mcp:erp",
               "allow": [
                 "stock.get",
@@ -212,7 +215,8 @@
     "space.save_artifact@1": "write",
     "mcp:erp/stock.get": "read",
     "mcp:erp/items.search": "read",
-    "mcp:erp/po.create": "irreversible"
+    "mcp:erp/po.create": "irreversible",
+    "space.delete@1": "irreversible"
   },
   "approvalByRisk": {
     "read": "never",

@@ -305,7 +305,7 @@ describe("client-gateway: Устройство отозвано", () => {
   });
   afterAll(async () => t?.close());
 
-  it("отзыв закрывает соединение (4403) и старый токен больше не принимается (403)", async () => {
+  it("client-gateway: Отозванное устройство с ещё не истёкшим токеном — отзыв закрывает соединение (4403) и старый токен больше не принимается (403)", async () => {
     const token = await t.sessionToken("user:42", "dev-1");
     const c = await t.connect(token);
     c.send({ type: "client.hello", protocol: 1, deviceId: "dev-1", capabilities: [], roots: [] });
@@ -405,7 +405,7 @@ describe("device-tools-bridge: Результат принимается тол�
   });
   afterAll(async () => t?.close());
 
-  it("результат от другого устройства не завершает вызов, повторный результат не дублируется", async () => {
+  it("device-tools-bridge: Чужой результат и Результат пришёл дважды — результат от другого устройства не завершает вызов, повторный результат не дублируется", async () => {
     const a = await t.connect(await t.sessionToken("user:42", "dev-1"));
     a.send({ type: "client.hello", protocol: 1, deviceId: "dev-1", capabilities: [], roots: [] });
     await new Promise((r) => setTimeout(r, 200));

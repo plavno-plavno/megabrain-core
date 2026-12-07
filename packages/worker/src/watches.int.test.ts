@@ -100,6 +100,13 @@ describe("watches: наблюдения на стенде", () => {
     expect(await fails(create({ url: `${base}/promo`, kind: "mcp" }))).toBe("unsupported_target");
   });
 
+  it("notifications: Запрошен неподдерживаемый канал — создание отклоняется с перечнем доступных каналов", async () => {
+    const e = await create({ url: `${base}/promo`, channel: "whatsapp" }).then(() => undefined, (x: unknown) => x);
+    expect(e).toBeInstanceOf(ToolError);
+    expect((e as ToolError).code).toBe("unsupported_channel");
+    expect((e as ToolError).message).toContain("available: email");
+  });
+
   it("watches: Интервал меньше минимального — создание отклоняется", async () => {
     expect(await fails(create({ url: `${base}/promo`, interval: "500ms" }))).toBe("quota_interval");
   });
@@ -129,7 +136,7 @@ describe("watches: наблюдения на стенде", () => {
     await tools.cancel_watch?.execute("cancel_watch", { watchId: a.watchId }, ctx());
   });
 
-  it("watches: Запрос статуса, Отмена владельцем и чужое наблюдение", async () => {
+  it("watches: Запрос статуса, Отмена владельцем и чужое наблюдение (harness: Список наблюдений, Отмена наблюдения)", async () => {
     const { watchId } = await create({ url: `${base}/promo`, interval: "1h" });
     const deadline = Date.now() + 20_000;
     let listed: WatchState | undefined;

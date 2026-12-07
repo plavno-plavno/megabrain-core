@@ -49,6 +49,7 @@ describe("user-space: пространство в сквозном потоке"
     const text = userText(o.prompt);
     const harness = names(o).includes("run_agent");
     if (last?.role === "user") {
+      if (harness && text.includes("удали")) return { toolCalls: [{ id: id(), name: "space_delete_1", input: { path: `inbox/${file}` } }] };
       if (harness && text.includes("загрузи")) return { toolCalls: [{ id: id(), name: "fs_upload", input: { root: "r1", path: file } }] };
       if (harness && text.includes("поручи")) {
         return { toolCalls: [{ id: id(), name: "run_agent", input: { agentId: "supplier-monitor", task: `прочитай inbox/${file}`, attach: [`files:inbox/${file}`] } }] };
@@ -164,5 +165,17 @@ describe("user-space: пространство в сквозном потоке"
     await until(async () => (await events()).some((e) => e.type === "approval.resolved" && e.requestId === req.requestId));
     await delay(1_000);
     expect((await events()).filter((e) => e.type === "task.update").length).toBe(before);
+  }, 60_000);
+
+  it("user-space: Удаление файла — запрос согласования, файл удаляется только после одобрения", async () => {
+    const live = async () =>
+      (await db.as("acme", "user:42", (q) => q.query("SELECT count(*)::int AS n FROM files WHERE path = $1 AND current AND deleted_at IS NULL", [`inbox/${file}`]))).rows[0].n as number;
+    expect(await live()).toBe(1);
+    desk.send({ type: "user.message", clientMessageId: `u4-${tag}`, text: "удали файл оферты" });
+    const req = (await desk.waitFor((m) => m.type === "approval.request" && m.tool === "space.delete@1", 20_000)) as Extract<ServerMessage, { type: "approval.request" }>;
+    await delay(1_000);
+    expect(await live()).toBe(1); // до одобрения файл на месте
+    desk.send({ type: "approval.decision", requestId: req.requestId, decisionId: `d4-${tag}`, decision: "approve" });
+    await until(async () => (await live()) === 0);
   }, 60_000);
 });

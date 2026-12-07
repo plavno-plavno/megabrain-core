@@ -275,15 +275,15 @@ describe("agent-workflow: Сочетание политик спеки и ток
     }
   );
 
-  it("explicit: never+always=always", () => {
+  it("agent-workflow: Токен строже спеки — never+always=always", () => {
     expect(combineApproval("never", "always")).toBe("always");
   });
 
-  it("explicit: once+auto=always", () => {
+  it("agent-workflow: once и auto — once+auto=always", () => {
     expect(combineApproval("once", "auto")).toBe("always");
   });
 
-  it("explicit: once+never=once", () => {
+  it("agent-workflow: Спека строже токена — once+never=once", () => {
     expect(combineApproval("once", "never")).toBe("once");
   });
 

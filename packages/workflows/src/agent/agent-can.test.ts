@@ -113,7 +113,8 @@ describe("agent-spec: Смена версии агента", () => {
       currentAgentVersion: () => current,
       onPrepare: (input, setup) => {
         if (input.upgrade && refuseUpgrade) throw ApplicationFailure.nonRetryable("cortex refused version", "CortexRefused");
-        return setup;
+        // Версия 7 разрешает stock.get, версия 8 — ещё и po.create.
+        return { ...setup, tools: input.version >= 8 ? [tool("mcp:erp/stock.get"), tool("mcp:erp/po.create")] : [tool("mcp:erp/stock.get")] };
       },
     });
   }, 120_000);
@@ -126,7 +127,7 @@ describe("agent-spec: Смена версии агента", () => {
     expect(t.prepareCalls.every((p) => p.version === 7)).toBe(true);
   }, 120_000);
 
-  it("agent-spec: Долгоживущий workflow — версия 8 после переноса, если cortex её авторизовал", async () => {
+  it("agent-spec: Долгоживущий workflow и У версий разные инструменты — версия 8 после переноса, если cortex её авторизовал, и po.create доступен", async () => {
     current = 8;
     refuseUpgrade = false;
     const workflowId = `harness/acme/user:upg-${Date.now()}`;
@@ -138,12 +139,17 @@ describe("agent-spec: Смена версии агента", () => {
       }
       await until(async () => (await t.env.client.workflow.getHandle(workflowId).query(snapshotQuery)).agent.version === 8);
       expect(t.prepareCalls.some((p) => p.version === 8 && p.upgrade === true)).toBe(true);
+      // Следующий отрезок работает по спеке 8: po.create доступен модели.
+      const before = t.modelCalls.length;
+      await handle.signal(userMessageSignal, { clientMessageId: `after-${Date.now()}`, text: "после перехода" });
+      await until(async () => t.modelCalls.length > before);
+      expect(t.modelCalls.at(-1)?.request.tools.map((x) => x.key)).toContain("mcp:erp/po.create");
     } finally {
       await t.env.client.workflow.getHandle(workflowId).terminate().catch(() => undefined);
     }
   }, 120_000);
 
-  it("agent-spec: Cortex отказал в версии 8 — работа продолжается на версии 7", async () => {
+  it("agent-spec: Cortex отказал в версии 8 и Cortex недоступен в точке перехода — работа продолжается по спеке 7, po.create недоступен", async () => {
     current = 8;
     refuseUpgrade = true;
     const workflowId = `harness/acme/user:refuse-${Date.now()}`;
@@ -155,6 +161,10 @@ describe("agent-spec: Смена версии агента", () => {
       }
       expect(await runCount(t, workflowId)).toBeGreaterThanOrEqual(2);
       expect((await t.env.client.workflow.getHandle(workflowId).query(snapshotQuery)).agent.version).toBe(7);
+      const before = t.modelCalls.length;
+      await handle.signal(userMessageSignal, { clientMessageId: `after-${Date.now()}`, text: "после отказа" });
+      await until(async () => t.modelCalls.length > before);
+      expect(t.modelCalls.at(-1)?.request.tools.map((x) => x.key)).not.toContain("mcp:erp/po.create");
     } finally {
       await t.env.client.workflow.getHandle(workflowId).terminate().catch(() => undefined);
     }

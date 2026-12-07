@@ -76,7 +76,7 @@ describe("agent-workflow: Обновление кода долгоживущих
     await native.close();
   });
 
-  it("agent-workflow: Переход в точке переноса и вывод старой версии — тот же диалог на новой версии", async () => {
+  it("agent-workflow: Переход в точке переноса, Выкат новой версии во время хода и вывод старой версии — тот же диалог на новой версии", async () => {
     const tag = randomUUID().slice(0, 8);
     const deploymentName = `test-agent-${tag}`;
     const taskQueue = `test-agent-${tag}`;

@@ -123,7 +123,7 @@ describe("harness: сквозной на стенде", () => {
     expect(d.status.name).toBe("RUNNING");
   }, 60_000);
 
-  it("harness: Сценарий А — вопрос про остаток идёт в ERP по MCP и ответ приходит стримом", async () => {
+  it("harness: Сценарий А, Быстрый вопрос — вопрос про остаток идёт в ERP по MCP и ответ приходит стримом", async () => {
     const h = rt.client.workflow.getHandle("harness/acme/user:42");
     await h.signal(userMessageSignal, { clientMessageId: `a-${tag}`, text: "Сколько у нас на складе позиции A-1?" });
     await until(async () => (await events("harness/acme/user:42")).some((e) => e.type === "assistant.message" && e.text.includes("5 шт.")));
@@ -133,7 +133,7 @@ describe("harness: сквозной на стенде", () => {
     expect(erp.calls.get("stock.get")).toBe(1);
   }, 60_000);
 
-  it("harness: Десктоп онлайн и Десктоп офлайн — локальные инструменты только у устройства текущей реплики", async () => {
+  it("harness: Десктоп онлайн и Десктоп офлайн (device-tools-bridge: Реплика с десктопа) — локальные инструменты только у устройства текущей реплики", async () => {
     await rt.presence.announce("acme", "user:42", {
       deviceId: "dev-1",
       capabilities: ["fs.search", "fs.read"],
@@ -162,7 +162,7 @@ describe("harness: сквозной на стенде", () => {
     expect(toolNames(call).some((n) => n.startsWith("mcp_erp"))).toBe(false);
   }, 60_000);
 
-  it("harness: Список доступных агентов — недоступные агенты не попадают в список", async () => {
+  it("harness: Список доступных агентов и Запрос списка — недоступные агенты не попадают в список", async () => {
     const h = rt.client.workflow.getHandle("harness/acme/user:42");
     await h.signal(userMessageSignal, { clientMessageId: `e-${tag}`, text: "какие агенты есть?" });
     await until(async () => (await events("harness/acme/user:42")).some((e) => e.type === "assistant.message" && e.text.includes("supplier-monitor")));
@@ -172,7 +172,7 @@ describe("harness: сквозной на стенде", () => {
     expect(result).not.toContain("stopped-agent");
   }, 60_000);
 
-  it("harness: Запуск агента фермы и Результат фермы возвращается в harness — диалог не блокируется, итог приходит", async () => {
+  it("harness: Запуск агента фермы, Длинная задача, Задача завершилась и Результат фермы возвращается в harness — диалог не блокируется, итог приходит", async () => {
     const h = rt.client.workflow.getHandle("harness/acme/user:42");
     await h.signal(userMessageSignal, { clientMessageId: `f-${tag}`, text: "Собери обзор поставщиков по категории Y" });
     await until(async () => (await events("harness/acme/user:42")).some((e) => e.type === "assistant.message" && e.text.startsWith("Запустил")));

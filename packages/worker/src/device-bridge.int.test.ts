@@ -108,7 +108,7 @@ describe("device-tools-bridge: сквозной на стенде", () => {
     await stub.close();
   }, 60_000);
 
-  it("device-tools-bridge: Успешный локальный вызов — устройство отвечает через другой экземпляр шлюза", async () => {
+  it("device-tools-bridge: Успешный локальный вызов и Фрагмент в пределах лимита — устройство отвечает через другой экземпляр шлюза", async () => {
     // Устройство подключено к шлюзу 0 (получает device.call), ответ отправляется через шлюз 1.
     const desk = await openClient(gateways[0]!.url, await session("dev-1"));
     clients.push(desk);
