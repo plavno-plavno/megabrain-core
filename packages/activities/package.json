@@ -29,6 +29,7 @@
     "ai": "7.1.1",
     "ioredis": "^6.1.1",
     "mammoth": "^1.13.1",
+    "nodemailer": "^6.10.1",
     "undici": "^8.14.1",
     "unpdf": "^2.2.3",
     "zod": "^4.6.7"
@@ -36,6 +37,7 @@
   "devDependencies": {
     "@megabrain/cortex-stub": "workspace:*",
     "@temporalio/testing": "1.27.0",
+    "@types/nodemailer": "^8.0.2",
     "docx": "^9.16.2",
     "pdf-lib": "^1.17.1"
   }

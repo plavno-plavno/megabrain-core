@@ -9,6 +9,7 @@ import {
   condition,
   getExternalWorkflowHandle,
   isCancellation,
+  log,
   makeContinueAsNewFunc,
   proxyActivities,
   setHandler,
@@ -71,6 +72,9 @@ export interface ModelActivities {
 const systemOptions: ActivityOptions = { ...QUEUE_ACTIVITY_OPTIONS.system, taskQueue: toolTaskQueue("system") };
 const run = proxyActivities<RunActivities>(systemOptions);
 const model = proxyActivities<ModelActivities>({ ...QUEUE_ACTIVITY_OPTIONS.llm, taskQueue: toolTaskQueue("llm") });
+const notifier = proxyActivities<{
+  notifyOwner(input: { tenant: string; userId: string; notificationId: string; title: string; body: string }): Promise<unknown>;
+}>({ ...QUEUE_ACTIVITY_OPTIONS.notify, taskQueue: toolTaskQueue("notify") });
 
 /** Диалог больше этого размера переносится через Continue-As-New ссылкой (лимит payload — 2 МБ). */
 const INLINE_TRANSCRIPT_BYTES = 256 * 1024;
@@ -515,6 +519,20 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       events.push({ type: "assistant.message", responseId: `${workflowId}#task:${r.taskId}`, text });
     }
     await publish(events);
+    // Уведомление о завершении: в клиент или, если он закрыт, по внешнему каналу. Сбой не меняет итог задачи.
+    for (const r of results) {
+      try {
+        await notifier.notifyOwner({
+          tenant: input.tenant,
+          userId: input.userId,
+          notificationId: `${r.taskId}#done`,
+          title: `Задача «${r.title}»`,
+          body: r.status === "completed" ? "Задача завершена, итог — в диалоге." : "Задача завершилась без результата, подробности — в диалоге.",
+        });
+      } catch (e) {
+        log.warn("notification delivery failed", { taskId: r.taskId, error: e instanceof Error ? e.message : String(e) });
+      }
+    }
   }
 
   async function continueAsNew(): Promise<never> {

@@ -24,10 +24,17 @@ import {
   streamDeltaSink,
   VaultSecretReader,
   webFetchTool,
+  createNotifyActivities,
+  createWatchActivities,
+  DomainRateLimiter,
+  emailChannel,
+  watchTools,
+  whatsappChannel,
   type CreateSpace,
   type LanguageModelResolver,
   type ToolHandler,
 } from "@megabrain/activities";
+import type { WatchQuotas } from "@megabrain/contracts";
 import { CortexClient, PermissionCache, TokenVerifier, type TokenStore } from "@megabrain/auth";
 import { DeviceBridge, PresenceRegistry, RedisStreamPort } from "@megabrain/stream";
 import { toolTaskQueue, workflowsPath } from "@megabrain/workflows";
@@ -53,6 +60,14 @@ export interface RuntimeConfig {
   /** Очереди workflow; в тестах — свои, чтобы не мешать другим воркерам стенда. */
   readonly harnessTaskQueue?: string;
   readonly farmTaskQueue?: string;
+  /** SMTP клиента для уведомлений по e-mail. */
+  readonly smtp?: { readonly host: string; readonly port: number; readonly from: string; readonly secure?: boolean; readonly user?: string; readonly pass?: string };
+  /** WhatsApp Business Platform: общий аккаунт установки, токен — в хранилище секретов. */
+  readonly whatsapp?: { readonly phoneNumberId: string; readonly tokenSecretPath: string; readonly template: { readonly name: string; readonly language: string }; readonly baseUrl?: string };
+  /** Квоты наблюдений роли; по умолчанию — DEFAULT_WATCH_QUOTAS. */
+  readonly watchQuotas?: WatchQuotas;
+  /** Модель оценки условий наблюдений. */
+  readonly watchModel?: { readonly provider: string; readonly id: string };
   /** Без версионирования воркеров (тесты на одном развёртывании). */
   readonly unversioned?: boolean;
 }
@@ -61,6 +76,8 @@ export interface RuntimeOverrides {
   readonly modelResolver?: LanguageModelResolver;
   readonly createSpace?: CreateSpace;
   readonly extraHandlers?: readonly ToolHandler[];
+  /** Загрузка страниц; в тестах — без запрета локальных адресов. */
+  readonly webFetch?: ToolHandler;
 }
 
 /** Токены полномочий в Redis: общий кэш для воркеров всех процессов (design, решение 8). */
@@ -125,8 +142,11 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
         await space.call(ownerRunId, "POST", "/v1/grants", { runId: childRunId, resource, expiresAt });
       }
     : undefined;
+  const webFetch = o.webFetch ?? webFetchTool(cfg.egressProxy ? { proxyUrl: cfg.egressProxy } : {});
+  const watchModel = cfg.watchModel ?? { provider: "deepseek", id: "deepseek-chat" };
   const handlers: ToolHandler[] = [
-    webFetchTool(cfg.egressProxy ? { proxyUrl: cfg.egressProxy } : {}),
+    webFetch,
+    ...watchTools({ client, webFetch, taskQueue: harnessTaskQueue, model: watchModel, ...(cfg.watchQuotas ? { quotas: cfg.watchQuotas } : {}) }),
     docParseTool(blobDocumentSource(blobs)),
     skillLoadTool({ specs, blobs, permissions }),
     listAgentsTool(cortex),
@@ -171,6 +191,27 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     },
   };
 
+  const modelPort = new AiSdkModelPort(modelResolver);
+  const watchActivities = createWatchActivities({ webFetch, blobs, model: modelPort, limiter: new DomainRateLimiter(redis) });
+  const smtp = cfg.smtp ?? { host: "127.0.0.1", port: 25, from: "megabrain@localhost" };
+  const notifyActivities = createNotifyActivities({
+    stream,
+    presence,
+    cortex,
+    redis,
+    email: emailChannel({ host: smtp.host, port: smtp.port, from: smtp.from, ...(smtp.secure !== undefined ? { secure: smtp.secure } : {}), ...(smtp.user && smtp.pass ? { auth: { user: smtp.user, pass: smtp.pass } } : {}) }),
+    ...(cfg.whatsapp
+      ? {
+          whatsapp: whatsappChannel({
+            phoneNumberId: cfg.whatsapp.phoneNumberId,
+            template: cfg.whatsapp.template,
+            ...(cfg.whatsapp.baseUrl ? { baseUrl: cfg.whatsapp.baseUrl } : {}),
+            token: () => secrets.read(cfg.whatsapp?.tokenSecretPath as string),
+          }),
+        }
+      : {}),
+  });
+
   const wf = async (role: "harness" | "farm", taskQueue: string) =>
     cfg.unversioned
       ? Worker.create({ connection: native, namespace: cfg.namespace, taskQueue, workflowsPath })
@@ -182,9 +223,10 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     wf("harness", harnessTaskQueue),
     wf("farm", farmTaskQueue),
     act("system", systemActivities),
-    act("llm", createModelActivities({ port: new AiSdkModelPort(modelResolver), sink: streamDeltaSink(stream) })),
+    act("llm", { ...createModelActivities({ port: modelPort, sink: streamDeltaSink(stream) }), evaluateWatchCondition: watchActivities.evaluateWatchCondition }),
     act("mcp", tools),
-    act("web-fetch", tools),
+    act("web-fetch", { ...tools, checkWatchTarget: watchActivities.checkWatchTarget }),
+    act("notify", notifyActivities),
     act("docs", tools),
     act("space", tools),
     act("device", tools),

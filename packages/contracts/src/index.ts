@@ -8,3 +8,4 @@ export * from "./agent-spec.js";
 export * from "./agent-events.js";
 export * from "./space.js";
 export * from "./tool-classes.js";
+export * from "./watch.js";

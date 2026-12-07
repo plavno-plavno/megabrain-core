@@ -1,0 +1,168 @@
+/**
+ * Наблюдение (спека `watches`; концепт 10.4, 10.5; design, решение 11). Между проверками workflow спит на durable-таймере
+ * и воркер не занимает; модель вызывается, только если изменился хэш нормализованного содержимого.
+ */
+import {
+  allHandlersFinished,
+  condition,
+  defineQuery,
+  log,
+  defineSignal,
+  makeContinueAsNewFunc,
+  proxyActivities,
+  setHandler,
+  workflowInfo,
+} from "@temporalio/workflow";
+import type { WatchSpec, WatchState, WatchStatus, StreamEventDraft } from "@megabrain/contracts";
+import { durationToMs } from "@megabrain/contracts";
+import { QUEUE_ACTIVITY_OPTIONS, toolTaskQueue } from "../agent/dispatch.js";
+import { cancelSignal, wakeSignal } from "../agent/messages.js";
+
+export const pauseWatchSignal = defineSignal("pause");
+export const resumeWatchSignal = defineSignal("resume");
+export const watchStateQuery = defineQuery<WatchState>("watchState");
+
+export interface WatchActivities {
+  checkWatchTarget(input: { watchId: string; url: string; check: number }): Promise<{ ok: boolean; hash?: string; ref?: string; error?: string }>;
+  evaluateWatchCondition(input: { condition: string; ref: string; model: { provider: string; id: string } }): Promise<{ matched: boolean; evidence: string }>;
+}
+export interface NotifyActivities {
+  notifyOwner(input: { tenant: string; userId: string; notificationId: string; title: string; body: string; channel?: "email" | "whatsapp" }): Promise<{ delivered: string }>;
+}
+interface StreamActivities {
+  publishStream(input: { streamKey: string; events: readonly StreamEventDraft[] }): Promise<void>;
+}
+
+const web = proxyActivities<Pick<WatchActivities, "checkWatchTarget">>({ ...QUEUE_ACTIVITY_OPTIONS["web-fetch"], taskQueue: toolTaskQueue("web-fetch"), retry: { maximumAttempts: 2 } });
+const llm = proxyActivities<Pick<WatchActivities, "evaluateWatchCondition">>({ ...QUEUE_ACTIVITY_OPTIONS.llm, taskQueue: toolTaskQueue("llm") });
+const notify = proxyActivities<NotifyActivities>({ ...QUEUE_ACTIVITY_OPTIONS.notify, taskQueue: toolTaskQueue("notify") });
+const system = proxyActivities<StreamActivities>({ ...QUEUE_ACTIVITY_OPTIONS.system, taskQueue: toolTaskQueue("system") });
+
+export interface WatchCarried {
+  readonly format: 1;
+  readonly checks: number;
+  readonly errors: number;
+  readonly llmCalls: number;
+  readonly lastHash: string | null;
+  readonly lastCheckAt: string | null;
+  readonly matches: readonly { at: string; evidence: string }[];
+  readonly paused: boolean;
+  readonly cooldownUntil: number | null;
+}
+
+export interface WatchInput {
+  readonly spec: WatchSpec;
+  readonly carried?: WatchCarried;
+}
+
+/** Проверок в одном отрезке исполнения; дальше — Continue-As-New (концепт: `checks % 500`). */
+const CHECKS_PER_RUN = 500;
+
+export async function watchWorkflow(input: WatchInput): Promise<WatchState> {
+  const { spec } = input;
+  const c = input.carried;
+  let checks = c?.checks ?? 0;
+  let errors = c?.errors ?? 0;
+  let llmCalls = c?.llmCalls ?? 0;
+  let lastHash = c?.lastHash ?? null;
+  let lastCheckAt = c?.lastCheckAt ?? null;
+  const matches = [...(c?.matches ?? [])];
+  let paused = c?.paused ?? false;
+  let cooldownUntil = c?.cooldownUntil ?? null;
+  let cancelled = false;
+  let status: WatchStatus = paused ? "paused" : "active";
+  const checksAtStart = checks;
+  const harness = `harness/${spec.owner.tenant}/${spec.owner.userId}`;
+
+  const state = (): WatchState => ({
+    id: spec.id,
+    title: spec.title,
+    url: spec.target.url,
+    status,
+    checks,
+    llmCalls,
+    lastCheckAt,
+    expiresAt: spec.exit.expiresAt,
+    matches,
+  });
+  setHandler(watchStateQuery, state);
+  setHandler(cancelSignal, () => {
+    cancelled = true;
+  });
+  setHandler(pauseWatchSignal, () => {
+    paused = true;
+    status = "paused";
+  });
+  setHandler(resumeWatchSignal, () => {
+    paused = false;
+    status = "active";
+  });
+  setHandler(wakeSignal, () => undefined);
+
+  const update = async (s: WatchStatus, summary?: string) => {
+    await system.publishStream({
+      streamKey: harness,
+      events: [{ type: "task.update", taskId: spec.id, kind: "watch", title: spec.title, status: s === "active" ? "running" : s === "paused" ? "paused" : s === "matched" ? "completed" : s === "cancelled" ? "cancelled" : s === "expired" ? "expired" : "failed", ...(summary ? { summary } : {}) }],
+    });
+  };
+  /** Сбой доставки уведомления не меняет итог наблюдения: фиксируется, итог виден в клиенте (спека `notifications`). */
+  const sendNotification = async (notificationId: string, body: string): Promise<void> => {
+    try {
+      await notify.notifyOwner({ tenant: spec.owner.tenant, userId: spec.owner.userId, notificationId, title: spec.title, body, ...(spec.onMatch.channel ? { channel: spec.onMatch.channel } : {}) });
+    } catch (e) {
+      log.warn("notification delivery failed", { watchId: spec.id, notificationId, error: e instanceof Error ? e.message : String(e) });
+    }
+  };
+  const finish = async (s: WatchStatus, message?: string): Promise<WatchState> => {
+    status = s;
+    if (message) await sendNotification(`${spec.id}#${s}`, message);
+    await update(s, message);
+    return state();
+  };
+
+  if (!c) await update("active");
+
+  for (;;) {
+    if (cancelled) return finish("cancelled");
+    if (Date.now() >= Date.parse(spec.exit.expiresAt)) return finish("expired", "Наблюдение завершено: срок истёк, условие не наступило.");
+    if (spec.exit.maxChecks !== undefined && checks >= spec.exit.maxChecks) return finish("limit");
+    await condition(() => !paused || cancelled);
+    if (cancelled) continue;
+
+    const snap = await web.checkWatchTarget({ watchId: spec.id, url: spec.target.url, check: checks + 1 });
+    checks += 1;
+    lastCheckAt = new Date(Date.now()).toISOString();
+    if (!snap.ok) {
+      errors += 1;
+      if (errors >= spec.exit.maxConsecutiveErrors) return finish("failed", `Наблюдение остановлено: страница недоступна (${snap.error ?? "ошибка"}).`);
+    } else {
+      errors = 0;
+      if (snap.hash !== lastHash && (cooldownUntil === null || Date.now() >= cooldownUntil)) {
+        lastHash = snap.hash ?? null;
+        if (llmCalls >= spec.budget.maxLlmCalls) return finish("limit", "Наблюдение остановлено: исчерпан бюджет проверок моделью.");
+        llmCalls += 1;
+        const verdict = await llm.evaluateWatchCondition({ condition: spec.condition, ref: snap.ref as string, model: spec.model });
+        if (verdict.matched) {
+          const at = new Date(Date.now()).toISOString();
+          matches.push({ at, evidence: verdict.evidence });
+          if (spec.onMatch.then === "stop") return finish("matched", `Условие выполнено: ${verdict.evidence}`);
+          await sendNotification(`${spec.id}#match-${matches.length}`, `Условие выполнено: ${verdict.evidence}`);
+          cooldownUntil = Date.now() + durationToMs(spec.onMatch.then.continueWithCooldown);
+        }
+      }
+    }
+
+    // Durable-таймер с разбросом: ресурсы не заняты, проверки разных наблюдений не совпадают по времени.
+    const interval = durationToMs(spec.schedule.interval);
+    const jitter = spec.schedule.jitter ? Math.floor(Math.random() * durationToMs(spec.schedule.jitter)) : 0;
+    const wakeAt = Math.min(Date.now() + interval + jitter, Date.parse(spec.exit.expiresAt));
+    await condition(() => cancelled || workflowInfo().targetWorkerDeploymentVersionChanged, Math.max(1, wakeAt - Date.now()));
+
+    const info = workflowInfo();
+    if (checks - checksAtStart >= CHECKS_PER_RUN || info.continueAsNewSuggested || info.targetWorkerDeploymentVersionChanged) {
+      await condition(allHandlersFinished);
+      const carried: WatchCarried = { format: 1, checks, errors, llmCalls, lastHash, lastCheckAt, matches: matches.slice(-20), paused, cooldownUntil };
+      return makeContinueAsNewFunc<typeof watchWorkflow>(info.targetWorkerDeploymentVersionChanged ? { initialVersioningBehavior: "AUTO_UPGRADE" } : {})({ spec, carried });
+    }
+  }
+}

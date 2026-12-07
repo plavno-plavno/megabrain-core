@@ -13,7 +13,7 @@ for job in temporal-schema temporal-init redpanda-init s3-init; do
   code=$(docker wait "$id")
   [ "$code" = 0 ] || { echo "init job $job failed with exit code $code"; $DC logs "$job" | tail -20; exit 1; }
 done
-for svc in postgres temporal redis redpanda s3 openbao; do
+for svc in postgres temporal redis redpanda s3 openbao mailpit; do
   for _ in $(seq 1 60); do
     [ "$(docker inspect -f '{{.State.Health.Status}}' "$($DC ps -q "$svc")")" = healthy ] && break
     sleep 2

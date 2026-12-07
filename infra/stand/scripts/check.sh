@@ -31,4 +31,7 @@ ver=$($DC run --rm -T --no-deps s3-init "aws s3api get-bucket-versioning --bucke
 code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${OPENBAO_PORT}/v1/sys/health")
 [ "$code" = 200 ] && ok openbao || bad openbao "http $code"
 
+code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${MAILPIT_PORT}/api/v1/info")
+[ "$code" = 200 ] && ok "mailpit (smtp :${SMTP_PORT})" || bad mailpit "http $code"
+
 [ "$fail" = 0 ] && echo "stand OK" || { echo "stand NOT OK"; exit 1; }

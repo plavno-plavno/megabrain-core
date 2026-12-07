@@ -54,7 +54,8 @@ export function createRunActivities(deps: RunActivityDeps) {
       add("list_agents");
       if (spec.capabilities.canRunAgents.length) add("run_agent", "never", "write");
       if (spec.capabilities.canCreateWatch) {
-        add("create_watch", "never", "write");
+        // Наблюдение стартует только после подтверждения пользователем (спека `watches`, «Создание с подтверждением»).
+        add("create_watch", "always", "write");
         add("list_watches");
         add("cancel_watch", "never", "write");
       }

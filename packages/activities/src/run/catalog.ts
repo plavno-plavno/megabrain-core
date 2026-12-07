@@ -58,9 +58,11 @@ export const SYSTEM_DESCRIPTORS: Readonly<Record<(typeof SYSTEM_TOOLS)[number], 
       z.object({
         url: z.string(),
         condition: z.string().describe("Что должно произойти, своими словами"),
-        interval: z.string().optional().describe("Например 1h"),
-        until: z.string().optional().describe("Дата окончания, ISO 8601"),
+        // Обязательны, чтобы пользователь видел итоговые параметры в запросе подтверждения.
+        interval: z.string().describe("Интервал проверки, например 1h; если пользователь не назвал — 1h"),
+        until: z.string().describe("Дата окончания, ISO 8601; если пользователь не назвал — через 30 дней"),
         channel: z.enum(["email", "whatsapp"]).optional(),
+        title: z.string().optional().describe("Короткое название наблюдения для списка и уведомлений"),
       }),
     ),
   },

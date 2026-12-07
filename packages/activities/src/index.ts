@@ -8,3 +8,5 @@ export * from "./secrets/index.js";
 export { FakeLanguageModel, ScriptedLanguageModel, type FakeStep, type ScriptedReply } from "./testing/fake-model.js";
 export { startTestMcpServer, type TestMcpServer } from "./testing/mcp-server.js";
 export * from "./run/index.js";
+export * from "./watch/index.js";
+export * from "./notify/index.js";
