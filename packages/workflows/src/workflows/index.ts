@@ -2,3 +2,4 @@
 export { pingWorkflow } from "./ping.js";
 export { versionProbeWorkflow } from "./version-probe.js";
 export { toolProbeWorkflow } from "./tool-probe.js";
+export { agentWorkflow } from "./agent.js";

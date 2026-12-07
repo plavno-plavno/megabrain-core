@@ -15,3 +15,7 @@ export {
   type VersionProbeState,
 } from "./workflows/version-probe.js";
 export { QUEUE_ACTIVITY_OPTIONS, toolTaskQueue, type ToolActivities, type ToolOutcomeLike } from "./agent/dispatch.js";
+export * from "./agent/types.js";
+export * from "./agent/messages.js";
+export { planApproval, onceSessionExpired, ONCE_SESSION_IDLE_MS, type ApprovalContext, type ApprovalDecisionPlan } from "./agent/policy.js";
+export type { RunActivities, ModelActivities } from "./agent/agent-workflow.js";
