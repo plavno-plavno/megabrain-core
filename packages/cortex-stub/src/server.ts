@@ -1,0 +1,272 @@
+import { randomUUID } from "node:crypto";
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
+import { decodeJwt } from "jose";
+import type { AgentSpec } from "@megabrain/contracts";
+import {
+  AuthorizeRunRequest,
+  CAPABILITY_TOKEN_AUDIENCE,
+  CORTEX_INTERNAL_PREFIX,
+  CortexEvent,
+  JWKS_PATH,
+  RenewRunRequest,
+  SESSION_TOKEN_AUDIENCE,
+  toolsHash,
+  UpgradeRunRequest,
+  type CortexErrorCode,
+  type GrantedTool,
+} from "@megabrain/contracts/cortex";
+import { z } from "zod";
+import type { StubConfig } from "./config.js";
+import type { EventPublisher } from "./events.js";
+import { signToken, type SigningKey } from "./keys.js";
+import { grantedTools, narrowToParent } from "./permissions.js";
+
+interface RunRecord {
+  readonly runId: string;
+  readonly userId: string;
+  readonly agentId: string;
+  version: number;
+  readonly parentRunId?: string;
+  /** Набор прав последнего выданного токена — по нему отвечает `GET /permissions`. */
+  tools: GrantedTool[];
+}
+
+export interface StubDeps {
+  readonly config: StubConfig;
+  readonly key: SigningKey;
+  readonly events: EventPublisher;
+  /** Часы в секундах; подменяются в тестах. */
+  readonly now?: () => number;
+}
+
+export interface StubState {
+  /** Версия политики клиента: растёт при каждом изменении прав. */
+  pv: number;
+  readonly runs: Map<string, RunRecord>;
+}
+
+function fail(reply: FastifyReply, status: number, code: CortexErrorCode, message: string): FastifyReply {
+  return reply.code(status).send({ code, message });
+}
+
+/** HTTP-сервер заглушки cortex: JWKS, внутренний API для runtime и служебные операции `/stub/*` для тестов. */
+export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: StubState } {
+  const { config, key, events } = deps;
+  const now = deps.now ?? (() => Math.floor(Date.now() / 1000));
+  const state: StubState = { pv: 1, runs: new Map() };
+  const app = Fastify({ logger: false });
+
+  const technical = async (req: FastifyRequest, reply: FastifyReply): Promise<void> => {
+    const header = req.headers.authorization ?? "";
+    const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+    if (!config.technicalTokens.includes(token)) {
+      await fail(reply, 401, "unauthorized", "technical account token required");
+    }
+  };
+
+  const issueCapability = async (run: RunRecord): Promise<{ token: string; expiresAt: string }> => {
+    const agent = config.agents[run.agentId];
+    const spec = agent?.versions[String(run.version)] as AgentSpec | undefined;
+    if (!spec) throw new Error(`no spec ${run.agentId}@${run.version}`);
+    const parent = run.parentRunId ? state.runs.get(run.parentRunId)?.tools : undefined;
+    const tools = narrowToParent(grantedTools(config, run.userId, spec), parent);
+    run.tools = tools;
+    const iat = now();
+    const exp = iat + config.capabilityTtlSec;
+    const inline = tools.length <= config.toolsHashThreshold;
+    const token = await signToken(key, {
+      iss: config.issuer,
+      aud: CAPABILITY_TOKEN_AUDIENCE,
+      sub: run.userId,
+      iat,
+      exp,
+      jti: randomUUID(),
+      tenant: config.tenant,
+      run_id: run.runId,
+      agent: { id: run.agentId, version: run.version },
+      ...(inline ? { tools } : { tools_hash: toolsHash(tools) }),
+      limits: spec.limits,
+      pv: state.pv,
+    });
+    return { token, expiresAt: new Date(exp * 1000).toISOString() };
+  };
+
+  /** Причина, по которой запуск пользователя U агента A больше не разрешён, или `undefined`. */
+  const refusal = (userId: string, agentId: string): { status: number; code: CortexErrorCode } | undefined => {
+    const user = config.users[userId];
+    if (!user) return { status: 404, code: "not_found" };
+    if (user.status !== "active") return { status: 403, code: "user_disabled" };
+    const agent = config.agents[agentId];
+    if (!agent) return { status: 404, code: "not_found" };
+    if (agent.status !== "active") return { status: 403, code: "agent_stopped" };
+    if (!user.canRun.includes(agentId)) return { status: 403, code: "forbidden" };
+    return undefined;
+  };
+
+  /** Токен, предъявленный при продлении, должен принадлежать этому запуску (подпись проверять не нужно: он наш). */
+  const tokenBelongsTo = (token: string, runId: string): boolean => {
+    try {
+      return decodeJwt(token).run_id === runId;
+    } catch {
+      return false;
+    }
+  };
+
+  app.get(JWKS_PATH, async () => ({ keys: [key.publicJwk] }));
+
+  app.register(
+    async (api) => {
+      api.addHook("onRequest", technical);
+
+      api.get<{ Params: { agentId: string } }>("/agents/:agentId", async (req, reply) => {
+        const agent = config.agents[req.params.agentId];
+        if (!agent) return fail(reply, 404, "not_found", "agent not found");
+        return { id: req.params.agentId, status: agent.status, currentVersion: agent.currentVersion };
+      });
+
+      api.get<{ Params: { agentId: string; version: string } }>("/agents/:agentId/versions/:version", async (req, reply) => {
+        const spec = config.agents[req.params.agentId]?.versions[req.params.version];
+        if (!spec) return fail(reply, 404, "version_not_found", "agent version not found");
+        return { agentId: req.params.agentId, version: Number(req.params.version), spec };
+      });
+
+      api.get<{ Params: { userId: string } }>("/users/:userId/agents", async (req) => {
+        const user = config.users[req.params.userId];
+        const agents = Object.entries(config.agents)
+          .filter(([id, a]) => user?.status === "active" && user.canRun.includes(id) && a.status === "active" && a.currentVersion !== null)
+          .map(([id, a]) => ({ id, title: a.title, description: a.description, version: a.currentVersion as number }));
+        return { agents };
+      });
+
+      api.get<{ Params: { userId: string } }>("/users/:userId/contacts", async (req, reply) => {
+        const user = config.users[req.params.userId];
+        if (!user) return fail(reply, 404, "not_found", "user not found");
+        return { email: user.email, phone: user.phone, preferredChannel: user.preferredChannel };
+      });
+
+      api.post("/runs", async (req, reply) => {
+        const body = AuthorizeRunRequest.safeParse(req.body);
+        if (!body.success) return fail(reply, 400, "invalid_request", body.error.message);
+        const { runId, userId, agentId, version, parentRunId } = body.data;
+        const refused = refusal(userId, agentId);
+        if (refused) return fail(reply, refused.status, refused.code, `run is not allowed: ${refused.code}`);
+        if (!config.agents[agentId]?.versions[String(version)]) return fail(reply, 404, "version_not_found", "agent version not found");
+        const run: RunRecord = { runId, userId, agentId, version, ...(parentRunId ? { parentRunId } : {}), tools: [] };
+        state.runs.set(runId, run);
+        return issueCapability(run);
+      });
+
+      api.post<{ Params: { runId: string } }>("/runs/:runId/renew", async (req, reply) => {
+        const body = RenewRunRequest.safeParse(req.body);
+        if (!body.success) return fail(reply, 400, "invalid_request", body.error.message);
+        const run = state.runs.get(req.params.runId);
+        if (!run || !tokenBelongsTo(body.data.token, run.runId)) return fail(reply, 404, "not_found", "run not found");
+        const refused = refusal(run.userId, run.agentId);
+        if (refused) return fail(reply, refused.status, refused.code, `renewal refused: ${refused.code}`);
+        return issueCapability(run);
+      });
+
+      api.post<{ Params: { runId: string } }>("/runs/:runId/upgrade", async (req, reply) => {
+        const body = UpgradeRunRequest.safeParse(req.body);
+        if (!body.success) return fail(reply, 400, "invalid_request", body.error.message);
+        const run = state.runs.get(req.params.runId);
+        if (!run || !tokenBelongsTo(body.data.token, run.runId)) return fail(reply, 404, "not_found", "run not found");
+        const refused = refusal(run.userId, run.agentId);
+        if (refused) return fail(reply, refused.status, refused.code, `upgrade refused: ${refused.code}`);
+        const agent = config.agents[run.agentId];
+        if (!agent?.versions[String(body.data.version)]) return fail(reply, 404, "version_not_found", "agent version not found");
+        if (agent.currentVersion === null || body.data.version > agent.currentVersion) {
+          return fail(reply, 409, "version_not_published", "version is not published");
+        }
+        run.version = body.data.version;
+        return issueCapability(run);
+      });
+
+      api.get<{ Params: { runId: string }; Querystring: { hash?: string } }>("/runs/:runId/permissions", async (req, reply) => {
+        const run = state.runs.get(req.params.runId);
+        if (!run) return fail(reply, 404, "not_found", "run not found");
+        const hash = toolsHash(run.tools);
+        if (req.query.hash && req.query.hash !== hash) return fail(reply, 409, "permissions_outdated", "permissions were recalculated");
+        return { hash, tools: run.tools };
+      });
+    },
+    { prefix: CORTEX_INTERNAL_PREFIX },
+  );
+
+  // --- Служебные операции заглушки: то, что в настоящем cortex делают вход и админ-интерфейс ---
+
+  app.post("/stub/session", async (req, reply) => {
+    const body = z.object({ userId: z.string(), deviceId: z.string().optional() }).safeParse(req.body);
+    if (!body.success) return fail(reply, 400, "invalid_request", body.error.message);
+    const user = config.users[body.data.userId];
+    if (!user || user.status !== "active") return fail(reply, 403, "user_disabled", "user is not active");
+    const iat = now();
+    const exp = iat + config.sessionTtlSec;
+    const token = await signToken(key, {
+      iss: config.issuer,
+      aud: SESSION_TOKEN_AUDIENCE,
+      sub: body.data.userId,
+      iat,
+      exp,
+      jti: randomUUID(),
+      tenant: config.tenant,
+      roles: user.roles,
+      pv: state.pv,
+      sid: randomUUID(),
+      ...(body.data.deviceId ? { device_id: body.data.deviceId } : {}),
+    });
+    return { token, expiresAt: new Date(exp * 1000).toISOString() };
+  });
+
+  /** Применяет событие к данным заглушки (как сделал бы cortex) и публикует его в `mb.cortex.events`. */
+  app.post("/stub/events", async (req, reply) => {
+    state.pv += 1;
+    const draft = { id: randomUUID(), time: new Date(now() * 1000).toISOString(), tenant: config.tenant, pv: state.pv, ...(req.body as object) };
+    const parsed = CortexEvent.safeParse(draft);
+    if (!parsed.success) return fail(reply, 400, "invalid_request", parsed.error.message);
+    const event = parsed.data;
+    switch (event.type) {
+      case "user.disabled": {
+        const u = config.users[event.userId];
+        if (u) u.status = "disabled";
+        break;
+      }
+      case "agent.stopped": {
+        const a = config.agents[event.agentId];
+        if (a) a.status = "stopped";
+        break;
+      }
+      case "connection.closed":
+        if (!config.closedConnections.includes(event.connectionId)) config.closedConnections.push(event.connectionId);
+        break;
+      case "user.roles_changed":
+      case "device.revoked":
+        break;
+    }
+    await events.publish(event);
+    return event;
+  });
+
+  /** Меняет права пользователя без события — чтобы проверить запасной предел задержки отзыва. */
+  app.patch<{ Params: { userId: string } }>("/stub/users/:userId", async (req, reply) => {
+    const user = config.users[req.params.userId];
+    if (!user) return fail(reply, 404, "not_found", "user not found");
+    const body = z.object({ deniedTools: z.array(z.string()).optional(), canRun: z.array(z.string()).optional() }).parse(req.body);
+    if (body.deniedTools) user.deniedTools = body.deniedTools;
+    if (body.canRun) user.canRun = body.canRun;
+    state.pv += 1;
+    return { pv: state.pv };
+  });
+
+  /** Публикует новую версию агента. */
+  app.post<{ Params: { agentId: string } }>("/stub/agents/:agentId/publish", async (req, reply) => {
+    const agent = config.agents[req.params.agentId];
+    const version = z.object({ version: z.number().int().positive() }).parse(req.body).version;
+    if (!agent?.versions[String(version)]) return fail(reply, 404, "version_not_found", "agent version not found");
+    agent.currentVersion = version;
+    state.pv += 1;
+    return { currentVersion: version };
+  });
+
+  return { app, state };
+}

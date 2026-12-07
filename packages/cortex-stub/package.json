@@ -12,8 +12,21 @@
       "default": "./dist/index.js"
     }
   },
-  "files": ["dist"],
+  "files": [
+    "dist",
+    "fixtures"
+  ],
   "dependencies": {
-    "@megabrain/contracts": "workspace:*"
+    "@megabrain/contracts": "workspace:*",
+    "@platformatic/kafka": "^2.20.0",
+    "fastify": "^5.12.8",
+    "jose": "^6.3.0",
+    "zod": "^4.6.7"
+  },
+  "scripts": {
+    "start": "node dist/main.js"
+  },
+  "bin": {
+    "megabrain-cortex-stub": "./dist/main.js"
   }
 }

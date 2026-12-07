@@ -1,0 +1,223 @@
+{
+  "tenant": "acme",
+  "capabilityTtlSec": 300,
+  "sessionTtlSec": 3600,
+  "toolsHashThreshold": 3,
+  "technicalTokens": [
+    "dev-runtime-token"
+  ],
+  "users": {
+    "user:42": {
+      "roles": [
+        "employee"
+      ],
+      "email": "user42@example.com",
+      "phone": "+375291234567",
+      "preferredChannel": "email",
+      "canRun": [
+        "harness",
+        "supplier-monitor",
+        "stopped-agent"
+      ]
+    },
+    "user:7": {
+      "roles": [
+        "employee"
+      ],
+      "email": "user7@example.com",
+      "canRun": [
+        "harness",
+        "supplier-monitor"
+      ]
+    },
+    "user:13": {
+      "status": "disabled",
+      "roles": [
+        "employee"
+      ],
+      "email": "user13@example.com",
+      "canRun": [
+        "harness",
+        "supplier-monitor"
+      ]
+    }
+  },
+  "agents": {
+    "harness": {
+      "title": "Персональный агент",
+      "description": "Harness пользователя",
+      "currentVersion": 1,
+      "versions": {
+        "1": {
+          "id": "harness",
+          "version": 1,
+          "owner": {
+            "tenant": "acme",
+            "createdBy": "user:42"
+          },
+          "model": {
+            "provider": "deepseek",
+            "id": "deepseek-chat"
+          },
+          "instructions": "blob://specs/harness/1/instructions.md",
+          "skills": [],
+          "tools": [
+            {
+              "ref": "registry:web.fetch@1"
+            },
+            {
+              "ref": "registry:doc.parse@1"
+            },
+            {
+              "ref": "registry:space.read@1"
+            },
+            {
+              "ref": "registry:space.save_artifact@1"
+            },
+            {
+              "ref": "mcp:erp",
+              "allow": [
+                "stock.get",
+                "items.search"
+              ]
+            }
+          ],
+          "limits": {
+            "maxSteps": 30,
+            "maxTokens": 200000,
+            "timeout": "10m"
+          },
+          "capabilities": {
+            "canCreateWatch": true,
+            "canRunAgents": [
+              "supplier-monitor"
+            ]
+          }
+        }
+      }
+    },
+    "supplier-monitor": {
+      "title": "Мониторинг поставщиков",
+      "description": "Следит за ценами и остатками поставщиков",
+      "currentVersion": 8,
+      "versions": {
+        "7": {
+          "id": "supplier-monitor",
+          "version": 7,
+          "owner": {
+            "tenant": "acme",
+            "createdBy": "user:42"
+          },
+          "model": {
+            "provider": "deepseek",
+            "id": "deepseek-chat"
+          },
+          "instructions": "blob://specs/supplier-monitor/7/instructions.md",
+          "skills": [],
+          "tools": [
+            {
+              "ref": "registry:web.fetch@1"
+            },
+            {
+              "ref": "registry:doc.parse@1"
+            },
+            {
+              "ref": "mcp:erp",
+              "allow": [
+                "stock.get"
+              ]
+            }
+          ],
+          "limits": {
+            "maxSteps": 60,
+            "maxTokens": 2000000,
+            "timeout": "2h"
+          }
+        },
+        "8": {
+          "id": "supplier-monitor",
+          "version": 8,
+          "owner": {
+            "tenant": "acme",
+            "createdBy": "user:42"
+          },
+          "model": {
+            "provider": "deepseek",
+            "id": "deepseek-chat"
+          },
+          "instructions": "blob://specs/supplier-monitor/8/instructions.md",
+          "skills": [],
+          "tools": [
+            {
+              "ref": "registry:web.fetch@1"
+            },
+            {
+              "ref": "registry:doc.parse@1"
+            },
+            {
+              "ref": "mcp:erp",
+              "allow": [
+                "stock.get",
+                {
+                  "name": "po.create",
+                  "approval": "always"
+                }
+              ]
+            }
+          ],
+          "limits": {
+            "maxSteps": 60,
+            "maxTokens": 2000000,
+            "timeout": "2h"
+          }
+        }
+      }
+    },
+    "stopped-agent": {
+      "status": "stopped",
+      "title": "Остановленный агент",
+      "currentVersion": 1,
+      "versions": {
+        "1": {
+          "id": "stopped-agent",
+          "version": 1,
+          "owner": {
+            "tenant": "acme",
+            "createdBy": "user:42"
+          },
+          "model": {
+            "provider": "deepseek",
+            "id": "deepseek-chat"
+          },
+          "instructions": "blob://specs/stopped-agent/1/instructions.md",
+          "skills": [],
+          "tools": [
+            {
+              "ref": "registry:web.fetch@1"
+            }
+          ],
+          "limits": {
+            "maxSteps": 60,
+            "maxTokens": 2000000,
+            "timeout": "2h"
+          }
+        }
+      }
+    }
+  },
+  "toolRisk": {
+    "web.fetch@1": "read",
+    "doc.parse@1": "read",
+    "space.read@1": "read",
+    "space.save_artifact@1": "write",
+    "mcp:erp/stock.get": "read",
+    "mcp:erp/items.search": "read",
+    "mcp:erp/po.create": "irreversible"
+  },
+  "approvalByRisk": {
+    "read": "never",
+    "write": "never",
+    "external": "always",
+    "irreversible": "always"
+  }
+}
