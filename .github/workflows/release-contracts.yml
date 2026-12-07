@@ -1,0 +1,38 @@
+name: Release contracts
+
+# Публикует пакет @megabrain/contracts архивом в выпуске репозитория (задача 3.6).
+# Запуск: git tag contracts-v<версия из packages/contracts/package.json> && git push origin <тег>.
+on:
+  push:
+    tags: ["contracts-v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm test
+      - name: Tag matches package version
+        run: |
+          version=$(node -p "require('./packages/contracts/package.json').version")
+          test "${GITHUB_REF_NAME}" = "contracts-v${version}" || { echo "tag ${GITHUB_REF_NAME} != contracts-v${version}"; exit 1; }
+      - name: Pack
+        run: pnpm --filter @megabrain/contracts pack --pack-destination "$RUNNER_TEMP/pack"
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/pack/*.tgz \
+            --title "@megabrain/contracts ${GITHUB_REF_NAME#contracts-v}" \
+            --notes "Установка: pnpm add https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/megabrain-contracts-${GITHUB_REF_NAME#contracts-v}.tgz"
