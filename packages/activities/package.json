@@ -17,8 +17,14 @@
   ],
   "dependencies": {
     "@ai-sdk/deepseek": "3.0.94",
+    "@ai-sdk/provider": "^4.0.40",
     "@megabrain/contracts": "workspace:*",
+    "@temporalio/activity": "1.27.0",
+    "@temporalio/common": "1.27.0",
     "ai": "7.1.1",
     "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@temporalio/testing": "1.27.0"
   }
 }
