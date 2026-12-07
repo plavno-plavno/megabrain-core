@@ -23,6 +23,9 @@
     },
     {
       "path": "../workflows"
+    },
+    {
+      "path": "../cortex-stub"
     }
   ]
 }
