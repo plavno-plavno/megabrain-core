@@ -13,7 +13,7 @@ import {
   setHandler,
   workflowInfo,
 } from "@temporalio/workflow";
-import type { WatchSpec, WatchState, WatchStatus, StreamEventDraft } from "@megabrain/contracts";
+import type { AgentEvent, WatchSpec, WatchState, WatchStatus, StreamEventDraft } from "@megabrain/contracts";
 import { durationToMs } from "@megabrain/contracts";
 import { QUEUE_ACTIVITY_OPTIONS, toolTaskQueue } from "../agent/dispatch.js";
 import { cancelSignal, wakeSignal } from "../agent/messages.js";
@@ -30,7 +30,7 @@ export interface NotifyActivities {
   notifyOwner(input: { tenant: string; userId: string; notificationId: string; title: string; body: string; channel?: "email" | "whatsapp" }): Promise<{ delivered: string }>;
 }
 interface StreamActivities {
-  publishStream(input: { streamKey: string; events: readonly StreamEventDraft[] }): Promise<void>;
+  publishStream(input: { streamKey: string; events: readonly StreamEventDraft[]; agentEvents?: readonly AgentEvent[] }): Promise<void>;
 }
 
 const web = proxyActivities<Pick<WatchActivities, "checkWatchTarget">>({ ...QUEUE_ACTIVITY_OPTIONS["web-fetch"], taskQueue: toolTaskQueue("web-fetch"), retry: { maximumAttempts: 2 } });
@@ -99,8 +99,28 @@ export async function watchWorkflow(input: WatchInput): Promise<WatchState> {
   });
   setHandler(wakeSignal, () => undefined);
 
+  // События mb.agent.events уходят вместе с task.update (спека `agent-events`); id детерминирован.
+  let eventSeq = 0;
+  let agentEvents: AgentEvent[] = [];
+  type WatchEventBody<T> = T extends unknown ? Omit<T, "schema" | "id" | "time" | "tenant" | "user" | "agent" | "watchId"> : never;
+  const emit = (e: WatchEventBody<Extract<AgentEvent, { watchId: string }>>): void => {
+    eventSeq += 1;
+    agentEvents.push({
+      schema: 1,
+      id: `${spec.id}@${workflowInfo().runId}#${eventSeq}`,
+      time: new Date(Date.now()).toISOString(),
+      tenant: spec.owner.tenant,
+      user: spec.owner.userId,
+      agent: { id: "watch", version: 1 },
+      watchId: spec.id,
+      ...e,
+    } as AgentEvent);
+  };
   const update = async (s: WatchStatus, summary?: string) => {
+    const batch = agentEvents;
+    agentEvents = [];
     await system.publishStream({
+      ...(batch.length > 0 ? { agentEvents: batch } : {}),
       streamKey: harness,
       events: [{ type: "task.update", taskId: spec.id, kind: "watch", title: spec.title, status: s === "active" ? "running" : s === "paused" ? "paused" : s === "matched" ? "completed" : s === "cancelled" ? "cancelled" : s === "expired" ? "expired" : "failed", ...(summary ? { summary } : {}) }],
     });
@@ -113,14 +133,19 @@ export async function watchWorkflow(input: WatchInput): Promise<WatchState> {
       log.warn("notification delivery failed", { watchId: spec.id, notificationId, error: e instanceof Error ? e.message : String(e) });
     }
   };
+  const REASON: Record<string, "fired" | "expired" | "max_checks" | "errors" | "cancelled"> = { matched: "fired", expired: "expired", limit: "max_checks", failed: "errors", cancelled: "cancelled" };
   const finish = async (s: WatchStatus, message?: string): Promise<WatchState> => {
     status = s;
+    emit({ type: "watch.completed", reason: REASON[s] ?? "cancelled", checks });
     if (message) await sendNotification(`${spec.id}#${s}`, message);
     await update(s, message);
     return state();
   };
 
-  if (!c) await update("active");
+  if (!c) {
+    emit({ type: "watch.created", expiresAt: spec.exit.expiresAt });
+    await update("active");
+  }
 
   for (;;) {
     if (cancelled) return finish("cancelled");
@@ -145,9 +170,11 @@ export async function watchWorkflow(input: WatchInput): Promise<WatchState> {
         if (verdict.matched) {
           const at = new Date(Date.now()).toISOString();
           matches.push({ at, evidence: verdict.evidence });
+          emit({ type: "watch.fired", check: checks });
           if (spec.onMatch.then === "stop") return finish("matched", `Условие выполнено: ${verdict.evidence}`);
           await sendNotification(`${spec.id}#match-${matches.length}`, `Условие выполнено: ${verdict.evidence}`);
           cooldownUntil = Date.now() + durationToMs(spec.onMatch.then.continueWithCooldown);
+          await update("active", `Условие выполнено: ${verdict.evidence}`);
         }
       }
     }

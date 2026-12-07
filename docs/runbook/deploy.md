@@ -20,7 +20,7 @@
 
 Команды выполняются из `packages/worker` после `pnpm build`, с `MB_TENANT` и `TEMPORAL_ADDRESS` в окружении. `OLD` и `NEW` — Build ID старой и новой версии.
 
-1. **Поднять воркеры новой версии** рядом со старыми для каждого развёртывания: `MB_WORKER_ROLE=harness MB_BUILD_ID=$NEW node dist/main.js` и то же для `farm`.
+1. **Поднять воркеры новой версии** рядом со старыми для каждого развёртывания: `MB_ROLES=harness MB_BUILD_ID=$NEW node dist/main.js` и то же для `farm`. Процессы очередей инструментов (`MB_ROLES=tools`) версий не имеют и обновляются обычной заменой.
 2. **Сделать новую версию текущей** — новые workflow стартуют на ней:
    ```bash
    pnpm rollout current megabrain-farm $NEW
@@ -37,6 +37,31 @@
    Каждый разбуженный workflow делает Continue-As-New и продолжает на новой версии с тем же состоянием (диалог, ожидающие согласования, одобрения `once`). Срок ожидания — `MB_DRAIN_TIMEOUT_MS`, по умолчанию 10 минут.
 5. **Дождаться фермы:** `pnpm rollout status megabrain-farm $OLD` до нуля. Будить не нужно: запуски завершатся сами.
 6. **Остановить воркеры старой версии**, когда в обоих развёртываниях на ней 0 идущих workflow.
+
+## Процессы и переменные окружения
+
+Точка входа одна — `node packages/worker/dist/main.js`; что исполняет процесс, задаёт `MB_ROLES` (через запятую, по умолчанию все три):
+
+- `harness` — workflow harness'ов и наблюдений, развёртывание `megabrain-harness`;
+- `farm` — workflow запусков агентов фермы, развёртывание `megabrain-farm`;
+- `tools` — очереди activity (`tools-llm`, `tools-mcp`, `tools-web-fetch`, `tools-docs`, `tools-space`, `tools-device`, `tools-notify`, `tools-system`), ретранслятор `mb.agent.events` и потребитель `mb.cortex.events`.
+
+| Переменная | Обязательна | Что задаёт |
+|---|---|---|
+| `MB_TENANT` | да | Namespace Temporal — клиент установки |
+| `MB_BUILD_ID` | да | Версия кода (хэш коммита) |
+| `TEMPORAL_ADDRESS` | нет | Адрес Temporal, по умолчанию `127.0.0.1:7233` |
+| `MB_REDIS_URL` | да | Redis: потоки диалога, присутствие, кэш токенов, исходящая очередь событий |
+| `MB_CORTEX_URL`, `MB_CORTEX_TOKEN` | да | Внутренний API cortex и технический токен ядра |
+| `MB_S3_ENDPOINT`, `MB_S3_BUCKET`, `MB_S3_ACCESS_KEY`, `MB_S3_SECRET_KEY` | да (кроме бакета) | Объектное хранилище: спеки, транскрипты, большие результаты |
+| `MB_VAULT_ADDR`, `MB_VAULT_TOKEN` | да | Хранилище секретов подключений |
+| `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL` | для `tools` | Модель; без ключа процесс `tools` не стартует |
+| `MB_EGRESS_PROXY` | нет | Egress-прокси для `web.fetch` и проверок наблюдений |
+| `MB_MCP_CONNECTIONS` | нет | MCP-подключения, которые обслуживает процесс |
+| `MB_SPACE_URL`, `MB_TECHNICAL_TOKEN` | нет | Space-сервис; без него инструменты пространства недоступны |
+| `MB_KAFKA_BROKERS` | нет | Redpanda; без неё события `mb.agent.events` копятся в Redis, события cortex не принимаются |
+| `MB_SMTP_HOST`, `MB_SMTP_PORT`, `MB_SMTP_FROM`, `MB_SMTP_SECURE`, `MB_SMTP_USER`, `MB_SMTP_PASS` | нет | SMTP клиента для уведомлений по e-mail |
+| `MB_WHATSAPP_PHONE_ID`, `MB_WHATSAPP_TOKEN_REF`, `MB_WHATSAPP_TEMPLATE`, `MB_WHATSAPP_LANG` | нет | WhatsApp Business Platform: номер, ссылка на токен в хранилище секретов, утверждённый шаблон |
 
 ## Откат
 

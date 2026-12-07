@@ -16,7 +16,7 @@ import {
   workflowInfo,
   type ActivityOptions,
 } from "@temporalio/workflow";
-import type { StreamEventDraft } from "@megabrain/contracts";
+import type { AgentEvent, StreamEventDraft } from "@megabrain/contracts";
 import { QUEUE_ACTIVITY_OPTIONS, toolActivity, toolTaskQueue } from "./dispatch.js";
 import {
   cancelSignal,
@@ -182,10 +182,41 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   const limits = (): RunSetup["limits"] => setup.limits;
   ready = true;
 
-  const publish = async (events: StreamEventDraft[]): Promise<void> => {
-    if (!streamKey || events.length === 0) return;
-    await run.publishStream({ streamKey, events });
+  // --- События mb.agent.events (спека `agent-events`) ---
+  // Копятся и уходят с ближайшей публикацией в поток: отдельных вызовов activity нет, недоступность шины ход не задерживает.
+  // Идентификатор детерминирован (workflow, отрезок исполнения, номер), повтор публикации даёт тот же id.
+  let eventSeq = 0;
+  let agentEvents: AgentEvent[] = [];
+  type EventBody<T> = T extends unknown ? Omit<T, "schema" | "id" | "time" | "tenant" | "user" | "agent" | "runId"> : never;
+  const emit = (e: EventBody<Exclude<AgentEvent, { watchId: string }>>): void => {
+    eventSeq += 1;
+    agentEvents.push({
+      schema: 1,
+      id: `${workflowId}@${info.runId}#${eventSeq}`,
+      time: new Date(Date.now()).toISOString(),
+      tenant: input.tenant,
+      user: input.userId,
+      agent: { id: input.agentId, version: agentVersion },
+      runId: input.runId,
+      ...e,
+    } as AgentEvent);
   };
+  const publish = async (events: StreamEventDraft[]): Promise<void> => {
+    if (!streamKey || (events.length === 0 && agentEvents.length === 0)) return;
+    const batch = agentEvents;
+    agentEvents = [];
+    await run.publishStream({ streamKey, events, ...(batch.length > 0 ? { agentEvents: batch } : {}) });
+  };
+  const emitTurnCompleted = (t: TurnState): void => {
+    const start = t.usageStart ?? ZERO;
+    emit({
+      type: "turn.completed",
+      turn: t.responseSeq,
+      steps: t.steps,
+      usage: { inputTokens: usage.inputTokens - start.inputTokens, outputTokens: usage.outputTokens - start.outputTokens, totalTokens: usage.totalTokens - start.totalTokens },
+    });
+  };
+  if (!c) emit({ type: "run.started", ...(input.parent ? { parentRunId: input.parent.workflowId } : {}) });
 
   if (!isHarness && input.task && messages.length === 0 && !turn) queue.push({ clientMessageId: "task", text: input.task });
   const taskTitle = (input.task ?? "").slice(0, 120);
@@ -215,7 +246,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       }
       const next = queue.shift() as QueuedMessage;
       messages.push({ role: "user", content: next.text });
-      turn = { steps: 0, tokens: 0, activeMs: 0, responseSeq: messages.length, localRead: false, calls: [] };
+      turn = { steps: 0, tokens: 0, activeMs: 0, responseSeq: messages.length, localRead: false, calls: [], usageStart: usage };
       currentDevice = next.deviceId;
     }
     status = "running";
@@ -241,6 +272,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     }
 
     if (outcome.kind === "continue_as_new") await continueAsNew();
+    if (outcome.kind !== "done") emitTurnCompleted(turn as TurnState);
     turn = undefined;
     if (outcome.kind === "cancelled") {
       await withdrawPending("withdrawn");
@@ -271,6 +303,9 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
 
   status = finalStatus as RunStatus;
   await run.finishRun({ runId: input.runId, status: finalStatus as RunStatus });
+  emit({ type: "run.completed", status: finalStatus as RunStatus, usage, durationMs: Math.max(0, Date.now() - runStartedMs) });
+  // У harness'а при отмене публикаций больше нет — события уходят отдельной публикацией.
+  if (isHarness) await publish([]);
   const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant");
   if (!isHarness) {
     const text = lastAssistant && lastAssistant.role === "assistant" ? lastAssistant.content : "";
@@ -338,6 +373,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       if (resp.toolCalls.length === 0) {
         messages.push({ role: "assistant", content: resp.text });
         // Ответ агента фермы в диалог не пишется: пользователь получает итог через task.update и harness.
+        emitTurnCompleted(t);
         if (isHarness) await publish([{ type: "assistant.message", responseId, text: resp.text }]);
         return { kind: "done" };
       }
@@ -363,6 +399,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     if (!tool) {
       cs.status = "done";
       cs.result = toolError(call, "denied", `tool ${call.tool} is not allowed for this agent`);
+      emit({ type: "tool.called", toolCallId: call.id, tool: call.tool, outcome: "denied", durationMs: 0 });
       return "ok";
     }
     if (cs.status === "new") {
@@ -387,6 +424,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         };
         pending.set(requestId, req);
         cs.status = "waiting";
+        emit({ type: "approval.requested", requestId, tool: call.tool, policy: tool.approval });
         await publish([{ type: "approval.request", requestId, tool: call.tool, args: req.args, runId: input.runId, agent: { id: input.agentId, version: agentVersion }, scope: ask.scope }]);
       } else {
         cs.status = "approved";
@@ -403,6 +441,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       status = "running";
       const outcome = decisions.get(requestId) as "approved" | "rejected";
       decisions.delete(requestId);
+      emit({ type: "approval.decided", requestId, tool: call.tool, decision: outcome, decidedBy: "user" });
+      if (outcome === "rejected") emit({ type: "tool.called", toolCallId: call.id, tool: call.tool, outcome: "rejected", durationMs: 0 });
       await publish([{ type: "approval.resolved", requestId, outcome }]);
       if (outcome === "rejected") {
         cs.status = "done";
@@ -450,7 +490,10 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       }
     }
     if (tool.source === "local" && (call.tool === "fs.read" || call.tool === "fs.search")) t.localRead = true;
-    await publish([{ type: "tool.finished", toolCallId: call.id, tool: call.tool, outcome: out.ok ? "ok" : out.error.code === "denied" ? "denied" : "failed" }]);
+    const toolOutcome = out.ok ? "ok" : out.error.code === "denied" ? "denied" : "failed";
+    // Только имя инструмента и идентификатор вызова: ни аргументов, ни результата (спека «Без содержимого и секретов»).
+    emit({ type: "tool.called", toolCallId: call.id, tool: call.tool, outcome: toolOutcome, durationMs: Math.max(0, Date.now() - started) });
+    await publish([{ type: "tool.finished", toolCallId: call.id, tool: call.tool, outcome: toolOutcome }]);
     cs.status = "done";
     cs.result = out.ok
       ? {
@@ -504,6 +547,10 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
 
   async function withdrawPending(outcome: "withdrawn"): Promise<void> {
     const ids = [...pending.keys()];
+    for (const requestId of ids) {
+      const p = pending.get(requestId);
+      if (p) emit({ type: "approval.decided", requestId, tool: p.tool, decision: outcome, decidedBy: "user" });
+    }
     pending.clear();
     await CancellationScope.nonCancellable(() => publish(ids.map((requestId) => ({ type: "approval.resolved" as const, requestId, outcome }))));
   }

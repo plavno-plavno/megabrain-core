@@ -1,5 +1,5 @@
 /** Типы цикла агента (спека `agent-workflow`; design, решения 2, 4, 7, 8). Только данные: код workflow детерминирован. */
-import type { ApprovalPolicy, StreamEventDraft } from "@megabrain/contracts";
+import type { AgentEvent, ApprovalPolicy, StreamEventDraft } from "@megabrain/contracts";
 
 export type RunKind = "harness" | "farm";
 export type RiskClassName = "read" | "write" | "external" | "irreversible";
@@ -95,6 +95,8 @@ export interface TurnState {
   responseSeq: number;
   localRead: boolean;
   calls: CallState[];
+  /** Расход запуска на начало хода: расход хода — разница (для события `turn.completed`). */
+  usageStart?: UsageData;
 }
 
 export interface QueuedMessage {
@@ -149,4 +151,6 @@ export interface AgentRunResult {
 export interface StreamPublish {
   readonly streamKey: string;
   readonly events: readonly StreamEventDraft[];
+  /** События `mb.agent.events`: уходят в исходящую очередь вместе с публикацией в поток, без отдельного вызова. */
+  readonly agentEvents?: readonly AgentEvent[];
 }

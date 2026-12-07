@@ -38,6 +38,7 @@ import type { WatchQuotas } from "@megabrain/contracts";
 import { CortexClient, PermissionCache, TokenVerifier, type TokenStore } from "@megabrain/auth";
 import { DeviceBridge, PresenceRegistry, RedisStreamPort } from "@megabrain/stream";
 import { toolTaskQueue, workflowsPath } from "@megabrain/workflows";
+import { kafkaSender, startAgentEventsRelay } from "./agent-events-relay.js";
 import { createWorkflowWorker } from "./create-worker.js";
 import { DEPLOYMENTS } from "./deployments.js";
 
@@ -64,10 +65,16 @@ export interface RuntimeConfig {
   readonly smtp?: { readonly host: string; readonly port: number; readonly from: string; readonly secure?: boolean; readonly user?: string; readonly pass?: string };
   /** WhatsApp Business Platform: общий аккаунт установки, токен — в хранилище секретов. */
   readonly whatsapp?: { readonly phoneNumberId: string; readonly tokenSecretPath: string; readonly template: { readonly name: string; readonly language: string }; readonly baseUrl?: string };
+  /** Брокеры Redpanda: без них события mb.agent.events копятся в исходящей очереди Redis. */
+  readonly kafkaBrokers?: readonly string[];
+  /** Ключ исходящей очереди событий; в тестах — свой. */
+  readonly agentEventsOutbox?: string;
   /** Квоты наблюдений роли; по умолчанию — DEFAULT_WATCH_QUOTAS. */
   readonly watchQuotas?: WatchQuotas;
   /** Модель оценки условий наблюдений. */
   readonly watchModel?: { readonly provider: string; readonly id: string };
+  /** Что исполняет процесс; по умолчанию — всё (design: harness и ферма — разные развёртывания, инструменты масштабируются отдельно). */
+  readonly roles?: readonly ("harness" | "farm" | "tools")[];
   /** Без версионирования воркеров (тесты на одном развёртывании). */
   readonly unversioned?: boolean;
 }
@@ -182,7 +189,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
       cortex,
       mcpCatalog: async (conn) => (await mcp.find((m) => m.name === conn)?.listTools()) ?? {},
     }),
-    ...createStreamActivities(stream),
+    ...createStreamActivities(stream, { redis, ...(cfg.agentEventsOutbox ? { key: cfg.agentEventsOutbox } : {}) }),
     ...createProvisioningActivities({ client, cortex, permissions, harnessTaskQueue, createSpace }),
     ...tools,
     async confirmUpload(input: { runId: string; workflowId: string; toolCallId: string; result: unknown }) {
@@ -219,9 +226,14 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
   const act = (queue: Parameters<typeof toolTaskQueue>[0], activities: object) =>
     Worker.create({ connection: native, namespace: cfg.namespace, taskQueue: toolTaskQueue(queue), activities });
 
+  const roles = new Set(cfg.roles ?? ["harness", "farm", "tools"]);
   const workers = await Promise.all([
-    wf("harness", harnessTaskQueue),
-    wf("farm", farmTaskQueue),
+    ...(roles.has("harness") ? [wf("harness", harnessTaskQueue)] : []),
+    ...(roles.has("farm") ? [wf("farm", farmTaskQueue)] : []),
+    ...(roles.has("tools") ? toolWorkers() : []),
+  ]);
+  function toolWorkers() {
+    return [
     act("system", systemActivities),
     act("llm", { ...createModelActivities({ port: modelPort, sink: streamDeltaSink(stream) }), evaluateWatchCondition: watchActivities.evaluateWatchCondition }),
     act("mcp", tools),
@@ -230,8 +242,11 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     act("docs", tools),
     act("space", tools),
     act("device", tools),
-  ]);
+    ];
+  }
 
+  const sender = cfg.kafkaBrokers?.length ? kafkaSender([...cfg.kafkaBrokers]) : undefined;
+  let relay: { close(): Promise<void> } | undefined;
   let running: Promise<unknown> | undefined;
   return {
     client,
@@ -241,12 +256,15 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     bridge,
     redis,
     run() {
+      if (sender && roles.has("tools")) relay = startAgentEventsRelay({ redis, send: sender.send, ...(cfg.agentEventsOutbox ? { key: cfg.agentEventsOutbox } : {}) });
       running = Promise.allSettled(workers.map((w) => w.run()));
       return running.then(() => undefined);
     },
     async shutdown() {
       for (const w of workers) if (w.getState() === "RUNNING") w.shutdown();
       await running;
+      await relay?.close();
+      await sender?.close();
       for (const m of mcp) await m.close();
       redis.disconnect();
       await client.connection.close();

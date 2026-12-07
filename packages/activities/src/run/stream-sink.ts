@@ -1,4 +1,5 @@
-import type { StreamEventDraft } from "@megabrain/contracts";
+import { AgentEvent, type StreamEventDraft } from "@megabrain/contracts";
+import type { Redis } from "ioredis";
 import type { RedisStreamPort } from "@megabrain/stream";
 import type { DeltaSink } from "../model/activity.js";
 
@@ -17,9 +18,18 @@ export function streamDeltaSink(port: RedisStreamPort): DeltaSink {
   };
 }
 
-export function createStreamActivities(port: RedisStreamPort) {
+/** Исходящая очередь событий `mb.agent.events` в Redis: ретранслятор доставляет её в Redpanda (спека `agent-events`). */
+export const AGENT_EVENTS_OUTBOX = "mb:agent-events:outbox";
+
+export function createStreamActivities(port: RedisStreamPort, outbox?: { redis: Redis; key?: string }) {
   return {
-    async publishStream(input: { streamKey: string; events: readonly StreamEventDraft[] }): Promise<void> {
+    async publishStream(input: { streamKey: string; events: readonly StreamEventDraft[]; agentEvents?: readonly AgentEvent[] }): Promise<void> {
+      // Сначала события шины: повтор activity после сбоя даст дубль с тем же id, потребитель его отсечёт.
+      if (outbox && input.agentEvents?.length) {
+        const pipe = outbox.redis.pipeline();
+        for (const e of input.agentEvents) pipe.xadd(outbox.key ?? AGENT_EVENTS_OUTBOX, "*", "e", JSON.stringify(AgentEvent.parse(e)));
+        await pipe.exec();
+      }
       for (const e of input.events) await port.publish(input.streamKey, e);
     },
   };
