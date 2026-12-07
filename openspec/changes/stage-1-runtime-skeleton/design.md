@@ -44,6 +44,11 @@ TypeScript на Node.js 22 LTS, Temporal TypeScript SDK 1.27 или новее, 
 | `gateway` | WebSocket-шлюз |
 | `space` | Space-сервис |
 | `cortex-stub` | Заглушка cortex для разработки и тестов |
+| `worker` | Процессы воркеров: развёртывания harness и фермы, команды выката (`rollout`) |
+| `auth` | Локальная проверка токенов cortex, клиент внутреннего API cortex, кэш полномочий запуска |
+| `stream` | `StreamPort` на Redis Streams и подписки шлюза (`StreamHub`) |
+
+Пакеты `worker`, `auth` и `stream` добавлены при реализации: их код общий для нескольких компонентов (шлюз, воркеры, Space-сервис), и класть его в `activities` значило бы тянуть код activity в шлюз.
 
 Почему: формат eve и AI SDK — TypeScript, псевдокод концепта — TypeScript, инструменты из папки eve на этапе 2 будут исполняться в тех же воркерах. Альтернатива — Go или Python для workflow — дала бы второй язык без выгоды. `contracts` публикуется как пакет, чтобы клиент и cortex не копировали схемы вручную.
 
