@@ -172,14 +172,18 @@ services:
   db-toolbox:
     profiles: ["connectors"]
     image: us-central1-docker.pkg.dev/database-toolbox/toolbox/toolbox:${TOOLBOX_VERSION}
-    command: ["--config", "/config/tools.yaml", "--address", "0.0.0.0", "--port", "5000", "--disable-version-check"]
+    # Папка конфигурации с горячей перезагрузкой: 00-demo.yaml — демо-базы стенда, cortex-*.yaml — базы из мастера
+    # подключения cortex (cortex пишет их в ту же папку; в git не попадают — там пароли).
+    command: ["--config-folder", "/config", "--address", "0.0.0.0", "--port", "5000", "--disable-version-check"]
     environment:
       DEMO_DB_READER_PASSWORD: ${DEMO_DB_READER_PASSWORD}
       DEMO_DB_WRITER_PASSWORD: ${DEMO_DB_WRITER_PASSWORD}
       DEMO_HR_READER_PASSWORD: ${DEMO_HR_READER_PASSWORD}
     ports: ["127.0.0.1:${DB_TOOLBOX_PORT}:5000"]
+    # Базы на самой машине стенда доступны toolbox по адресу host.docker.internal.
+    extra_hosts: ["host.docker.internal:host-gateway"]
     volumes:
-      - ./toolbox/tools.yaml:/config/tools.yaml:ro
+      - ./toolbox/conf.d:/config:ro
       # Аналитика продаж — файл SQLite, смонтирован только на чтение.
       - ./demo-sales:/data/sales:ro
     depends_on:

@@ -34,12 +34,13 @@ pnpm stand:reset   # остановить и удалить данные
 - `demo-db` — Postgres с демо-ERP (`demo-db/10-erp.sql`): товары, склады и остатки, клиенты, заказы.
   Роли из `demo-db/20-roles.sh`: `erp_reader` (транзакции только на чтение), `erp_writer` (создание заказов).
 - `db-toolbox` — [googleapis/mcp-toolbox](https://github.com/googleapis/mcp-toolbox) `${TOOLBOX_VERSION}`, MCP (streamable HTTP)
-  на `http://127.0.0.1:${DB_TOOLBOX_PORT}/mcp`, набор `erp` — `/mcp/erp`. Инструменты описаны в `toolbox/tools.yaml`;
-  файл перечитывается на лету, перезапуск не нужен.
-- В cortex — подключение `mcp:db` (без авторизации, адрес `/mcp/erp`): чтение — класс `read`, `create_order` — `irreversible`
+  на `http://127.0.0.1:${DB_TOOLBOX_PORT}/mcp`, набор `erp` — `/mcp/erp`. Конфигурация — папка `toolbox/conf.d`
+  (`00-demo.yaml` — демо-базы), перечитывается на лету, перезапуск не нужен.
+- В cortex — подключения `mcp:erp`, `mcp:hr`, `mcp:sales`: чтение — класс `read`, `create_order` — `irreversible`
   (всегда через согласование).
 
-Своя база: добавьте в `toolbox/tools.yaml` документ `kind: source` (postgres, mysql, mssql, oracledb, sqlite и др.;
-пароль — через `${ПЕРЕМЕННАЯ}` из окружения контейнера), инструменты `kind: tool` и набор `kind: toolset`, затем в консоли
-«MCP подключения» → «+ Подключение» с адресом `http://127.0.0.1:${DB_TOOLBOX_PORT}/mcp/<набор>` → «Обновить инструменты»
-→ классы риска и роли.
+Своя база — мастер в консоли cortex: «Базы данных» → «+ База данных» (движок → адрес и учётка → название и режим →
+проверка). Cortex кладёт пароль в vault, пишет `toolbox/conf.d/cortex-<id>.yaml` (в git не попадает), ждёт, пока toolbox
+поднимет набор, и создаёт подключение с классами риска. Для этого в `.env` cortex: `CORTEX_TOOLBOX_URL=http://127.0.0.1:${DB_TOOLBOX_PORT}`
+и `CORTEX_TOOLBOX_CONFIG_DIR=<путь к toolbox/conf.d>`. Адрес базы — как его видит контейнер toolbox: базы стенда по имени
+сервиса (`demo-db`), базы на самой машине — `host.docker.internal`.
