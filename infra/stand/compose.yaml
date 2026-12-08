@@ -113,6 +113,21 @@ services:
           rpk topic create $$t -p 3 -X brokers=redpanda:9092;
         done
 
+  # Консоль администратора cortex. Cortex запускается на хосте (`npm run start:prod` в megabrain-cortex);
+  # в его .env: CORTEX_ADMIN_REDIRECT_URI=http://localhost:${ADMIN_CONSOLE_PORT:-3200}/auth/callback.
+  # Запуск: docker compose --profile cortex up -d cortex-admin
+  cortex-admin:
+    profiles: ["cortex"]
+    build: ../../../megabrain-cortex/admin
+    # Сеть хоста: cortex слушает 127.0.0.1, консоль — 127.0.0.1:${ADMIN_CONSOLE_PORT:-3200}.
+    network_mode: host
+    environment:
+      PORT: ${ADMIN_CONSOLE_PORT:-3200}
+      HOSTNAME: 127.0.0.1
+      CORTEX_URL: http://127.0.0.1:${CORTEX_PORT:-3100}
+      CORTEX_PUBLIC_URL: http://localhost:${CORTEX_PORT:-3100}
+      ADMIN_PUBLIC_URL: http://localhost:${ADMIN_CONSOLE_PORT:-3200}
+
   s3:
     image: chrislusf/seaweedfs:${SEAWEEDFS_VERSION}
     command: ["server", "-dir=/data", "-s3", "-s3.port=8333", "-s3.config=/etc/seaweedfs/s3.json", "-master.volumeSizeLimitMB=256"]
