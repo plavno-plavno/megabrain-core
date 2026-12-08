@@ -4,6 +4,8 @@
  * (одна задача, лимиты на весь запуск). Модель и инструменты — только через activity.
  */
 import {
+  ActivityFailure,
+  ApplicationFailure,
   allHandlersFinished,
   CancellationScope,
   condition,
@@ -255,7 +257,14 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     if (permissionsDirty) {
       permissionsDirty = false;
       // Права изменились: пересчитать у cortex сейчас, не дожидаясь продления токена.
-      setup = await run.prepareRun({ runId: input.runId, kind: input.kind, tenant: input.tenant, userId: input.userId, agentId: input.agentId, version: agentVersion, refresh: true });
+      try {
+        setup = await run.prepareRun({ runId: input.runId, kind: input.kind, tenant: input.tenant, userId: input.userId, agentId: input.agentId, version: agentVersion, refresh: true });
+      } catch (e) {
+        // Cortex отказал в правах (агент остановлен, пользователь отключён): запуск завершается как отменённый.
+        if (!isRunRevoked(e)) throw e;
+        cancelled ??= "revoked";
+        continue;
+      }
     }
 
     scope = new CancellationScope();
@@ -634,4 +643,9 @@ const UNTRUSTED_NOTE =
 
 function toolError(call: { id: string; tool: string }, code: string, message: string): ChatMessageData {
   return { role: "tool", toolCallId: call.id, tool: call.tool, output: { error: { code, message } }, isError: true };
+}
+
+/** Отказ cortex в правах запуска (`RunRevoked`, неповторяемая ошибка activity). */
+function isRunRevoked(e: unknown): boolean {
+  return e instanceof ActivityFailure && e.cause instanceof ApplicationFailure && e.cause.type === "RunRevoked";
 }

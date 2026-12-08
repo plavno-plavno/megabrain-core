@@ -1,7 +1,9 @@
 import type { SYSTEM_TOOLS} from "@megabrain/contracts";
 import { combineApproval, specTools, type AgentSpec, type LocalToolName } from "@megabrain/contracts";
 import { durationToMs } from "@megabrain/contracts";
-import type { CortexClient, PermissionCache } from "@megabrain/auth";
+import { RunRevokedError, type CortexClient, type PermissionCache } from "@megabrain/auth";
+import { ApplicationFailure } from "@temporalio/activity";
+import { RUN_REVOKED_ERROR_TYPE } from "../tools/execute.js";
 import type { PresenceRegistry } from "@megabrain/stream";
 import type { BlobStore } from "../blob/store.js";
 import type { SpecRepository } from "../spec/repository.js";
@@ -65,11 +67,18 @@ export function createRunActivities(deps: RunActivityDeps) {
 
   return {
     async prepareRun(input: { runId: string; kind: RunKind; tenant: string; userId: string; agentId: string; version: number; upgrade?: boolean; refresh?: boolean }): Promise<RunSetupData> {
-      const grant = input.upgrade
-        ? await deps.permissions.upgrade(input.runId, input.version)
-        : input.refresh
-          ? await deps.permissions.refresh(input.runId)
-          : await deps.permissions.get(input.runId);
+      let grant;
+      try {
+        grant = input.upgrade
+          ? await deps.permissions.upgrade(input.runId, input.version)
+          : input.refresh
+            ? await deps.permissions.refresh(input.runId)
+            : await deps.permissions.get(input.runId);
+      } catch (e) {
+        // Отказ cortex окончателен: повтор activity лишь потерял бы причину (токен уже удалён → unknown_run).
+        if (e instanceof RunRevokedError) throw ApplicationFailure.create({ type: RUN_REVOKED_ERROR_TYPE, message: e.message, nonRetryable: true });
+        throw e;
+      }
       const spec = await deps.specs.get(input.agentId, grant.claims.agent.version);
       const ctx = await buildAgentContext(spec, deps.blobs);
       const tools: RunToolData[] = [];
