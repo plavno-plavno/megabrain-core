@@ -1,4 +1,6 @@
-# MCP Toolbox for Databases (googleapis/mcp-toolbox): инструменты подключения «База данных» к демо-ERP.
+# MCP Toolbox for Databases (googleapis/mcp-toolbox): демо-базы стенда, по набору инструментов на базу.
+# Набор = MCP-подключение в cortex: /mcp/erp (Postgres), /mcp/hr (MySQL), /mcp/sales (SQLite).
+# Имена инструментов в toolbox общие на все наборы, поэтому общие инструменты с префиксом базы.
 # Чтение идёт под erp_reader (транзакции только на чтение), создание заказа — под erp_writer.
 # Пароли подставляются из окружения контейнера.
 kind: source
@@ -20,13 +22,13 @@ user: erp_writer
 password: ${DEMO_DB_WRITER_PASSWORD}
 ---
 kind: tool
-name: list_tables
+name: erp_tables
 type: postgres-list-tables
 source: erp-read
 description: Список таблиц базы ERP со столбцами, ключами и комментариями. Вызывай первым, чтобы узнать схему.
 ---
 kind: tool
-name: execute_sql
+name: erp_sql
 type: postgres-execute-sql
 source: erp-read
 description: Выполнить произвольный SQL-запрос на чтение к базе ERP (схема erp). Изменения данных запрещены ролью.
@@ -98,4 +100,94 @@ statement: >-
 ---
 kind: toolset
 name: erp
-tools: [list_tables, execute_sql, find_products, stock_by_sku, customer_orders, order_details, create_order]
+tools: [erp_tables, erp_sql, find_products, stock_by_sku, customer_orders, order_details, create_order]
+---
+kind: source
+name: hr-read
+type: mysql
+host: demo-hr
+port: 3306
+database: hr
+user: hr_reader
+password: ${DEMO_HR_READER_PASSWORD}
+---
+kind: tool
+name: hr_tables
+type: mysql-list-tables
+source: hr-read
+description: Список таблиц кадровой базы со столбцами и ключами.
+---
+kind: tool
+name: hr_sql
+type: mysql-execute-sql
+source: hr-read
+description: Выполнить SQL-запрос на чтение к кадровой базе (MySQL). Пользователь базы имеет только SELECT.
+---
+kind: tool
+name: employees_by_department
+type: mysql-sql
+source: hr-read
+description: Сотрудники отдела по части названия отдела.
+parameters:
+  - name: department
+    type: string
+    description: Часть названия отдела, например «продаж».
+statement: SELECT e.full_name, e.position, e.email, e.hired_at, d.name AS department FROM employees e JOIN departments d ON d.id = e.department_id WHERE d.name LIKE CONCAT('%', ?, '%') ORDER BY e.full_name;
+---
+kind: tool
+name: vacation_balance
+type: mysql-sql
+source: hr-read
+description: Остаток отпуска сотрудника за год по части ФИО.
+parameters:
+  - name: name
+    type: string
+    description: Часть ФИО сотрудника.
+  - name: year
+    type: integer
+    description: Год, например 2026.
+statement: SELECT e.full_name, v.year, v.days_total, v.days_used, v.days_total - v.days_used AS days_left FROM vacations v JOIN employees e ON e.id = v.employee_id WHERE e.full_name LIKE CONCAT('%', ?, '%') AND v.year = ?;
+---
+kind: toolset
+name: hr
+tools: [hr_tables, hr_sql, employees_by_department, vacation_balance]
+---
+kind: source
+name: sales-read
+type: sqlite
+database: /data/sales/sales.db
+---
+kind: tool
+name: sales_sql
+type: sqlite-execute-sql
+source: sales-read
+description: Выполнить SQL-запрос к базе аналитики продаж (SQLite, файл только на чтение). Таблицы sales, plans, regions.
+---
+kind: tool
+name: revenue_by_month
+type: sqlite-sql
+source: sales-read
+description: Выручка и план по месяцам за год, по всем регионам.
+parameters:
+  - name: year
+    type: string
+    description: Год, например 2026.
+statement: SELECT substr(s.day, 1, 7) AS month, round(sum(s.amount)) AS revenue, (SELECT round(sum(p.amount)) FROM plans p WHERE p.month = substr(s.day, 1, 7)) AS plan FROM sales s WHERE substr(s.day, 1, 4) = ? GROUP BY 1 ORDER BY 1;
+---
+kind: tool
+name: top_customers
+type: sqlite-sql
+source: sales-read
+description: Крупнейшие клиенты по выручке за период.
+parameters:
+  - name: date_from
+    type: string
+    description: Начало периода, ГГГГ-ММ-ДД.
+  - name: date_to
+    type: string
+    description: Конец периода включительно, ГГГГ-ММ-ДД.
+statement: SELECT customer, round(sum(amount)) AS revenue, count(*) AS deals FROM sales WHERE day BETWEEN ? AND ? GROUP BY customer ORDER BY revenue DESC LIMIT 10;
+---
+kind: toolset
+name: sales
+tools: [sales_sql, revenue_by_month, top_customers]
