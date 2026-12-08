@@ -128,6 +128,42 @@ services:
       CORTEX_PUBLIC_URL: http://localhost:${CORTEX_PORT:-3100}
       ADMIN_PUBLIC_URL: http://localhost:${ADMIN_CONSOLE_PORT:-3200}
 
+  # Подключение «База данных»: демо-ERP в Postgres и MCP Toolbox for Databases (googleapis/mcp-toolbox) перед ней.
+  # MCP — http://127.0.0.1:${DB_TOOLBOX_PORT}/mcp (streamable HTTP). Запуск: docker compose --profile connectors up -d.
+  demo-db:
+    profiles: ["connectors"]
+    image: postgres:${POSTGRES_VERSION}
+    environment:
+      POSTGRES_USER: erp_owner
+      POSTGRES_PASSWORD: ${DEMO_DB_PASSWORD}
+      POSTGRES_DB: erp
+      DEMO_DB_READER_PASSWORD: ${DEMO_DB_READER_PASSWORD}
+      DEMO_DB_WRITER_PASSWORD: ${DEMO_DB_WRITER_PASSWORD}
+    ports: ["127.0.0.1:${DEMO_DB_PORT}:5432"]
+    volumes:
+      - demo-db-data:/var/lib/postgresql/data
+      - ./demo-db/10-erp.sql:/docker-entrypoint-initdb.d/10-erp.sql:ro
+      - ./demo-db/20-roles.sh:/docker-entrypoint-initdb.d/20-roles.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U erp_owner -d erp"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+
+  db-toolbox:
+    profiles: ["connectors"]
+    image: us-central1-docker.pkg.dev/database-toolbox/toolbox/toolbox:${TOOLBOX_VERSION}
+    command: ["--config", "/config/tools.yaml", "--address", "0.0.0.0", "--port", "5000", "--disable-version-check"]
+    environment:
+      DEMO_DB_READER_PASSWORD: ${DEMO_DB_READER_PASSWORD}
+      DEMO_DB_WRITER_PASSWORD: ${DEMO_DB_WRITER_PASSWORD}
+    ports: ["127.0.0.1:${DB_TOOLBOX_PORT}:5000"]
+    volumes:
+      - ./toolbox/tools.yaml:/config/tools.yaml:ro
+    depends_on:
+      demo-db:
+        condition: service_healthy
+
   s3:
     image: chrislusf/seaweedfs:${SEAWEEDFS_VERSION}
     command: ["server", "-dir=/data", "-s3", "-s3.port=8333", "-s3.config=/etc/seaweedfs/s3.json", "-master.volumeSizeLimitMB=256"]
@@ -182,6 +218,7 @@ services:
 
 volumes:
   postgres-data:
+  demo-db-data:
   redis-data:
   redpanda-data:
   s3-data:

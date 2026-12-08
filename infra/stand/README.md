@@ -26,3 +26,20 @@ pnpm stand:reset   # остановить и удалить данные
 - **SeaweedFS** вместо MinIO: MinIO больше не публикует образы сервера; SeaweedFS распространяется под Apache 2.0 и поддерживает версионирование S3.
 - **OpenBao** вместо HashiCorp Vault: тот же API, лицензия MPL 2.0 подходит для поставки on-prem.
 - **Postgres для видимости Temporal**: начиная с Postgres 12 он даёт Advanced Visibility без Elasticsearch.
+
+## Подключение «База данных» (MCP Toolbox for Databases)
+
+Профиль `connectors`: `docker compose --profile connectors up -d demo-db db-toolbox`.
+
+- `demo-db` — Postgres с демо-ERP (`demo-db/10-erp.sql`): товары, склады и остатки, клиенты, заказы.
+  Роли из `demo-db/20-roles.sh`: `erp_reader` (транзакции только на чтение), `erp_writer` (создание заказов).
+- `db-toolbox` — [googleapis/mcp-toolbox](https://github.com/googleapis/mcp-toolbox) `${TOOLBOX_VERSION}`, MCP (streamable HTTP)
+  на `http://127.0.0.1:${DB_TOOLBOX_PORT}/mcp`, набор `erp` — `/mcp/erp`. Инструменты описаны в `toolbox/tools.yaml`;
+  файл перечитывается на лету, перезапуск не нужен.
+- В cortex — подключение `mcp:db` (без авторизации, адрес `/mcp/erp`): чтение — класс `read`, `create_order` — `irreversible`
+  (всегда через согласование).
+
+Своя база: добавьте в `toolbox/tools.yaml` документ `kind: source` (postgres, mysql, mssql, oracledb, sqlite и др.;
+пароль — через `${ПЕРЕМЕННАЯ}` из окружения контейнера), инструменты `kind: tool` и набор `kind: toolset`, затем в консоли
+«MCP подключения» → «+ Подключение» с адресом `http://127.0.0.1:${DB_TOOLBOX_PORT}/mcp/<набор>` → «Обновить инструменты»
+→ классы риска и роли.

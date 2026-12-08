@@ -1,0 +1,101 @@
+# MCP Toolbox for Databases (googleapis/mcp-toolbox): инструменты подключения «База данных» к демо-ERP.
+# Чтение идёт под erp_reader (транзакции только на чтение), создание заказа — под erp_writer.
+# Пароли подставляются из окружения контейнера.
+kind: source
+name: erp-read
+type: postgres
+host: demo-db
+port: 5432
+database: erp
+user: erp_reader
+password: ${DEMO_DB_READER_PASSWORD}
+---
+kind: source
+name: erp-write
+type: postgres
+host: demo-db
+port: 5432
+database: erp
+user: erp_writer
+password: ${DEMO_DB_WRITER_PASSWORD}
+---
+kind: tool
+name: list_tables
+type: postgres-list-tables
+source: erp-read
+description: Список таблиц базы ERP со столбцами, ключами и комментариями. Вызывай первым, чтобы узнать схему.
+---
+kind: tool
+name: execute_sql
+type: postgres-execute-sql
+source: erp-read
+description: Выполнить произвольный SQL-запрос на чтение к базе ERP (схема erp). Изменения данных запрещены ролью.
+---
+kind: tool
+name: find_products
+type: postgres-sql
+source: erp-read
+description: Найти товары по части названия или артикула. Возвращает артикул, название, единицу и цену.
+parameters:
+  - name: query
+    type: string
+    description: Часть названия или артикула, например «ноутбук» или P-1001.
+statement: SELECT sku, name, unit, price FROM erp.products WHERE name ILIKE '%' || $1 || '%' OR sku ILIKE '%' || $1 || '%' ORDER BY sku LIMIT 50;
+---
+kind: tool
+name: stock_by_sku
+type: postgres-sql
+source: erp-read
+description: Остатки товара по складам.
+parameters:
+  - name: sku
+    type: string
+    description: Артикул товара, например P-1001.
+statement: SELECT w.code AS warehouse, w.name, w.city, COALESCE(s.qty, 0) AS qty FROM erp.warehouses w LEFT JOIN erp.stock s ON s.warehouse = w.code AND s.sku = $1 ORDER BY w.code;
+---
+kind: tool
+name: customer_orders
+type: postgres-sql
+source: erp-read
+description: Заказы клиента по части названия или ИНН, новые сверху.
+parameters:
+  - name: customer
+    type: string
+    description: Часть названия клиента или ИНН.
+statement: SELECT o.id, c.name AS customer, c.inn, o.status, o.total, o.created_at FROM erp.orders o JOIN erp.customers c ON c.id = o.customer_id WHERE c.name ILIKE '%' || $1 || '%' OR c.inn = $1 ORDER BY o.created_at DESC LIMIT 50;
+---
+kind: tool
+name: order_details
+type: postgres-sql
+source: erp-read
+description: Строки заказа с товарами, количеством и суммой.
+parameters:
+  - name: order_id
+    type: integer
+    description: Номер заказа.
+statement: SELECT l.sku, p.name, l.qty, l.price, l.qty * l.price AS amount FROM erp.order_lines l JOIN erp.products p ON p.sku = l.sku WHERE l.order_id = $1 ORDER BY l.sku;
+---
+kind: tool
+name: create_order
+type: postgres-sql
+source: erp-write
+description: Создать новый заказ клиента на один товар по текущей цене. Возвращает номер заказа и сумму.
+parameters:
+  - name: customer_id
+    type: integer
+    description: Идентификатор клиента (customers.id).
+  - name: sku
+    type: string
+    description: Артикул товара.
+  - name: qty
+    type: integer
+    description: Количество, больше нуля.
+statement: >-
+  WITH p AS (SELECT sku, price FROM erp.products WHERE sku = $2),
+  o AS (INSERT INTO erp.orders (customer_id, status, total) SELECT $1, 'new', p.price * $3 FROM p RETURNING id, total)
+  INSERT INTO erp.order_lines (order_id, sku, qty, price) SELECT o.id, p.sku, $3, p.price FROM o, p
+  RETURNING order_id, sku, qty, price, qty * price AS amount;
+---
+kind: toolset
+name: erp
+tools: [list_tables, execute_sql, find_products, stock_by_sku, customer_orders, order_details, create_order]
