@@ -435,7 +435,7 @@ describe.skipIf(!CORTEX)("stage-1: сквозная проверка с cortex (
       // Закрытие подключения при идущем запуске.
       const run2 = await startRun(u.ref, agentId, up.version, "создай заказ");
       await delay(2_000);
-      await page.getByTestId("nav-tools").click();
+      await page.getByTestId("nav-connections").click();
       await page.getByTestId("connection-row").filter({ hasText: `mcp:${conn}` }).click();
       await page.getByTestId("connection-close").click();
       await confirm("e2e 12.7");
