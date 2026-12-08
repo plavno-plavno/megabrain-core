@@ -2,7 +2,7 @@ import { proxyActivities } from "@temporalio/workflow";
 import { QUEUE_ACTIVITY_OPTIONS, toolTaskQueue } from "../agent/dispatch.js";
 
 export interface ProvisioningActivities {
-  createUserSpace(input: { tenant: string; userId: string }): Promise<{ created: boolean }>;
+  createUserSpace(input: { tenant: string; userId: string; quotas?: { spaceBytes: number } }): Promise<{ created: boolean }>;
   startHarness(input: { tenant: string; userId: string }): Promise<{ workflowId: string; started: boolean }>;
 }
 
@@ -22,8 +22,8 @@ export interface ProvisionResult {
  * Подготовка пользователя (design, решение 15): пространство, затем harness. Запускает cortex с
  * детерминированным ID `provision/{tenant}/{user}`; оба шага идемпотентны, сбой между ними повторяется.
  */
-export async function provisionUserWorkflow(input: { tenant: string; userId: string }): Promise<ProvisionResult> {
+export async function provisionUserWorkflow(input: { tenant: string; userId: string; quotas?: { spaceBytes: number } }): Promise<ProvisionResult> {
   const space = await acts.createUserSpace(input);
-  const harness = await acts.startHarness(input);
+  const harness = await acts.startHarness({ tenant: input.tenant, userId: input.userId });
   return { spaceCreated: space.created, harnessWorkflowId: harness.workflowId, harnessStarted: harness.started };
 }

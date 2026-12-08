@@ -166,7 +166,11 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
     technical(req);
     const b = CreateSpaceRequest.parse(req.body);
     return db.as(b.tenant, b.user, async (q) => {
-      const r = await q.query("INSERT INTO spaces (tenant, owner) VALUES ($1, $2) ON CONFLICT DO NOTHING", [b.tenant, b.user]);
+      const r = b.quotaBytes
+        ? await q.query("INSERT INTO spaces (tenant, owner, quota_bytes) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", [b.tenant, b.user, b.quotaBytes])
+        : await q.query("INSERT INTO spaces (tenant, owner) VALUES ($1, $2) ON CONFLICT DO NOTHING", [b.tenant, b.user]);
+      // Повторная подготовка не создаёт второе пространство, но квоту роли применяет.
+      if (r.rowCount === 0 && b.quotaBytes) await q.query("UPDATE spaces SET quota_bytes = $1", [b.quotaBytes]);
       return { created: r.rowCount === 1 };
     });
   });

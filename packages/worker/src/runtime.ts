@@ -189,12 +189,12 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
   const tools = createToolActivities({ handlers, permissions, blobs });
   const createSpace: CreateSpace =
     o.createSpace ??
-    (async (tenant, userId) => {
+    (async (tenant, userId, quotas) => {
       if (!cfg.spaceUrl || !cfg.technicalToken) return { created: false };
       const res = await fetch(`${cfg.spaceUrl}/v1/spaces`, {
         method: "POST",
         headers: { authorization: `Bearer ${cfg.technicalToken}`, "content-type": "application/json" },
-        body: JSON.stringify({ tenant, user: userId }),
+        body: JSON.stringify({ tenant, user: userId, ...(quotas ? { quotaBytes: quotas.spaceBytes } : {}) }),
       });
       if (!res.ok) throw new Error(`space: HTTP ${res.status}`);
       return (await res.json()) as { created: boolean };

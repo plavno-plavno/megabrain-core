@@ -52,13 +52,13 @@ export async function ensureHarness(deps: HarnessStarterDeps, tenant: string, us
 }
 
 /** Создание пространства в Space-сервисе (`POST /v1/spaces`), идемпотентно. */
-export type CreateSpace = (tenant: string, userId: string) => Promise<{ created: boolean }>;
+export type CreateSpace = (tenant: string, userId: string, quotas?: { spaceBytes: number }) => Promise<{ created: boolean }>;
 
 /** Activity workflow подготовки пользователя (design, решение 15). */
 export function createProvisioningActivities(deps: HarnessStarterDeps & { createSpace: CreateSpace }) {
   return {
-    async createUserSpace(input: { tenant: string; userId: string }): Promise<{ created: boolean }> {
-      return deps.createSpace(input.tenant, input.userId);
+    async createUserSpace(input: { tenant: string; userId: string; quotas?: { spaceBytes: number } }): Promise<{ created: boolean }> {
+      return deps.createSpace(input.tenant, input.userId, input.quotas);
     },
     async startHarness(input: { tenant: string; userId: string }): Promise<{ workflowId: string; started: boolean }> {
       return ensureHarness(deps, input.tenant, input.userId);

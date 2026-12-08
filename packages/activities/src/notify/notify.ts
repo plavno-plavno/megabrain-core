@@ -1,6 +1,7 @@
 import { ApplicationFailure } from "@temporalio/activity";
 import type { Redis } from "ioredis";
 import type { CortexClient } from "@megabrain/auth";
+import type { MailboxSender, PhoneCodeSender } from "./channels.js";
 import type { PresenceRegistry, RedisStreamPort } from "@megabrain/stream";
 
 /** Уведомление владельцу (спека `notifications`). */
@@ -36,9 +37,9 @@ export interface NotifyDeps {
   /** WhatsApp есть, только если он настроен в установке (спека «Канал WhatsApp»). */
   readonly whatsapp?: ExternalChannel;
   /** Письма через подключённый ящик Gmail или Outlook; без него — только SMTP. */
-  readonly mailbox?: import("./channels.js").MailboxSender;
+  readonly mailbox?: MailboxSender;
   /** Код подтверждения номера в WhatsApp; без него код не отправляется. */
-  readonly phoneCode?: import("./channels.js").PhoneCodeSender;
+  readonly phoneCode?: PhoneCodeSender;
   /** Сколько символов текста допускается во внешнем канале (без полного содержимого документов). */
   readonly maxExternalChars?: number;
 }
@@ -62,7 +63,7 @@ export function createNotifyActivities(deps: NotifyDeps) {
       void tenant;
       if (!deps.phoneCode) return { sent: false };
       const v = await deps.cortex.getPhoneVerification(userId, verificationId);
-      const sent = await once(deps, `mb:phone-code:${verificationId}`, () => (deps.phoneCode as import("./channels.js").PhoneCodeSender).send(v.phone, v.code, verificationId));
+      const sent = await once(deps, `mb:phone-code:${verificationId}`, () => (deps.phoneCode as PhoneCodeSender).send(v.phone, v.code, verificationId));
       return { sent };
     },
     /** Пробное уведомление из мастера настройки (событие cortex `user.test_notification_requested`). */

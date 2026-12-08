@@ -1048,6 +1048,11 @@
           "user": {
             "type": "string",
             "minLength": 1
+          },
+          "quotaBytes": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Квота объёма по ролям пользователя (cortex, user-provisioning). Повторный запрос для существующего пространства применяет квоту."
           }
         },
         "required": [

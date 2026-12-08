@@ -72,6 +72,24 @@ export type ToolRegistration = z.infer<typeof ToolRegistration>;
 export const ToolRegistrationResult = z.object({ registered: z.number().int(), unchanged: z.number().int() });
 export type ToolRegistrationResult = z.infer<typeof ToolRegistrationResult>;
 
+/**
+ * Workflow подготовки пользователя (cortex `user-provisioning`; core design, решение 15). Запускает cortex
+ * клиентом Temporal; код и воркер — в core. Идентификатор детерминирован: повторный старт не создаёт второго.
+ */
+export const PROVISION_WORKFLOW = "provisionUserWorkflow";
+export const PROVISION_TASK_QUEUE = "harness";
+export const provisionWorkflowId = (tenant: string, userId: string): string => `provision/${tenant}/${userId}`;
+export const ProvisionInput = z.object({
+  tenant: z.string().min(1),
+  /** `user:{id}`. */
+  userId: z.string().min(1),
+  /** Квоты по ролям пользователя: наибольшее значение среди ролей. */
+  quotas: z.object({ spaceBytes: z.number().int().positive() }).optional(),
+});
+export type ProvisionInput = z.infer<typeof ProvisionInput>;
+/** Шаги подготовки — имена activity; статус «ошибка» называет шаг. */
+export const PROVISION_STEPS = ["createUserSpace", "startHarness"] as const;
+
 /** Разрешённый запуску инструмент: ключ как в `specTools`, политика согласования токена и класс риска. */
 export const GrantedTool = z.object({
   key: z.string().min(1).max(300),

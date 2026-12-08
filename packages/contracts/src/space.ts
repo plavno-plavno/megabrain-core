@@ -69,7 +69,12 @@ export type SpaceError = z.infer<typeof SpaceError>;
 // --- Пространство ----------------------------------------------------------------------------
 
 /** `POST /v1/spaces` (техническая учётка) — идемпотентное создание пространства. */
-export const CreateSpaceRequest = z.object({ tenant: z.string().min(1), user: z.string().min(1) });
+export const CreateSpaceRequest = z.object({
+  tenant: z.string().min(1),
+  user: z.string().min(1),
+  /** Квота объёма по ролям пользователя (cortex, `user-provisioning`); без неё — значение по умолчанию сервиса. */
+  quotaBytes: z.number().int().positive().optional(),
+});
 export const CreateSpaceResponse = z.object({ created: z.boolean() });
 
 /** `GET /v1/quota` — использование и квоты пространства владельца. */
