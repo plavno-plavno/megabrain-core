@@ -41,7 +41,8 @@ export function providerClient(c: Pick<LlmConnectionInfo, "id" | "kind" | "baseU
       return (id) => p(id);
     }
     case "openai-compatible": {
-      const p = createOpenAICompatible({ name: c.id, baseURL: c.baseUrl, ...(apiKey ? { apiKey } : {}) });
+      // includeUsage: без него многие совместимые серверы не присылают расход токенов в потоке, и лимит токенов агента не считается.
+      const p = createOpenAICompatible({ name: c.id, baseURL: c.baseUrl, includeUsage: true, ...(apiKey ? { apiKey } : {}) });
       return (id) => p.chatModel(id);
     }
   }

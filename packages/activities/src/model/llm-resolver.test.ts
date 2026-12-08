@@ -91,7 +91,7 @@ describe("модель агента из подключений LLM в наст�
   });
 
   it("вызов через порт модели: OpenAI-совместимый сервер получает ключ в Authorization и модель; ошибка подключения — ModelError", async () => {
-    const seen: { url?: string; headers: IncomingHttpHeaders; body: { model?: string; stream?: boolean } }[] = [];
+    const seen: { url?: string; headers: IncomingHttpHeaders; body: { model?: string; stream?: boolean; stream_options?: unknown } }[] = [];
     const srv = createServer((req, res) => {
       let raw = "";
       req.on("data", (c: Buffer) => (raw += c.toString()));
@@ -115,7 +115,8 @@ describe("модель агента из подключений LLM в наст�
       expect(seen).toHaveLength(1);
       expect(seen[0]!.url).toBe("/v1/chat/completions");
       expect(seen[0]!.headers.authorization).toBe(`Bearer ${KEY}`);
-      expect(seen[0]!.body).toMatchObject({ model: "qwen3-32b", stream: true });
+      expect(seen[0]!.body).toMatchObject({ model: "qwen3-32b", stream: true, stream_options: { include_usage: true } });
+      expect(out.usage.totalTokens).toBe(4);
 
       const bad = new AiSdkModelPort(createLlmResolver({ connections: async () => [conn({ baseUrl, status: "closed" })], secrets }));
       await rejectsWith(bad.call({ model: { provider: "local", id: "qwen3-32b" }, messages: [{ role: "user", content: "x" }], tools: [] }), false, /closed/);
