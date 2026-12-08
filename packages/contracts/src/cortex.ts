@@ -235,6 +235,33 @@ export const ConnectionInfo = z.object({
 });
 export type ConnectionInfo = z.infer<typeof ConnectionInfo>;
 
+/** Вид LLM-провайдера: определяет клиента в runtime и формат проверки подключения. */
+export const LlmProviderKind = z.enum(["deepseek", "openai", "anthropic", "openai-compatible"]);
+export type LlmProviderKind = z.infer<typeof LlmProviderKind>;
+
+/**
+ * `GET /internal/v1/llm-connections` — подключения к LLM, заданные в настройках системы cortex.
+ * `id` — ключ маршрутизации: `AgentSpec.model.provider` указывает на подключение, `model.id` — на модель в нём.
+ * Ключа API в ответе нет: только ссылка `путь#поле` в KV v2; значение воркер читает сам.
+ */
+export const LlmConnectionInfo = z.object({
+  id: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/),
+  kind: LlmProviderKind,
+  baseUrl: z.url(),
+  auth: z.discriminatedUnion("mode", [
+    z.object({ mode: z.literal("none") }),
+    z.object({ mode: z.literal("api_key"), secretRef: z.string().regex(/^[^#\s]+#[^#\s]+$/) }),
+  ]),
+  models: z.array(z.object({ id: z.string().min(1).max(200), label: z.string().max(200).optional() })),
+  /** Подключение и модель по умолчанию: для служебных вызовов runtime (условия наблюдений). */
+  isDefault: z.boolean(),
+  defaultModel: z.string().nullable(),
+  status: z.enum(["open", "closed"]),
+});
+export type LlmConnectionInfo = z.infer<typeof LlmConnectionInfo>;
+export const LlmConnections = z.object({ connections: z.array(LlmConnectionInfo) });
+export type LlmConnections = z.infer<typeof LlmConnections>;
+
 /** `GET /internal/v1/users/{userId}/contacts` — контакты для уведомлений (cortex, `identity-access`). */
 export const UserContacts = z.object({
   /** null — адреса нет (SSO его не передал): уведомления без WhatsApp остаются в клиенте. */
