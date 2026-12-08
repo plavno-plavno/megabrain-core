@@ -66,6 +66,13 @@ export async function handleCortexEvent(raw: unknown, deps: CortexEventDeps): Pr
       return { handled: true, affected: await signalAll(client, `${tenant} AND owner = ${quote(e.userId)}`, (id) => client.workflow.getHandle(id).signal(permissionsChangedSignal, { eventId: e.id })) };
     case "connection.closed":
       return { handled: true, affected: await signalAll(client, tenant, (id) => client.workflow.getHandle(id).signal(permissionsChangedSignal, { eventId: e.id })) };
+    case "connection.opened":
+      // Инструменты подключения возвращаются в права: запуски пересчитывают их при продлении.
+      return { handled: true, affected: await signalAll(client, tenant, (id) => client.workflow.getHandle(id).signal(permissionsChangedSignal, { eventId: e.id })) };
+    case "user.enabled":
+    case "agent.resumed":
+      // Остановленные запуски не возобновляются; новые разрешит cortex при выдаче токена.
+      return { handled: true, affected: 0 };
     case "device.revoked": {
       const at = Date.parse(e.revokedAt);
       await deps.revocations.revoke(e.deviceId, at);

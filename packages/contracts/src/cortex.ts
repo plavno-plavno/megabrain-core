@@ -295,6 +295,10 @@ export const CortexEvent = z.discriminatedUnion("type", [
     revokedAt: z.iso.datetime(),
   }),
   z.object({ type: z.literal("connection.closed"), ...eventBase, connectionId: z.string().regex(/^mcp:\S+$/) }),
+  /** Обратное включение (cortex `emergency-shutdown`, «Отключение обратимо и записано»). */
+  z.object({ type: z.literal("user.enabled"), ...eventBase, userId: z.string().min(1) }),
+  z.object({ type: z.literal("agent.resumed"), ...eventBase, agentId: z.string().min(1) }),
+  z.object({ type: z.literal("connection.opened"), ...eventBase, connectionId: z.string().regex(/^mcp:\S+$/) }),
   /** Пользователь запросил код подтверждения номера; номер и код core берёт по внутреннему API, в событии их нет. */
   z.object({ type: z.literal("user.phone_verification_requested"), ...eventBase, userId: z.string().min(1), verificationId: z.uuid() }),
   /** Пользователь попросил пробное уведомление из мастера настройки. */

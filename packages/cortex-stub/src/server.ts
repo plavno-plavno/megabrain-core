@@ -261,6 +261,19 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
       case "connection.closed":
         if (!config.closedConnections.includes(event.connectionId)) config.closedConnections.push(event.connectionId);
         break;
+      case "user.enabled": {
+        const u = config.users[event.userId];
+        if (u) u.status = "active";
+        break;
+      }
+      case "agent.resumed": {
+        const a = config.agents[event.agentId];
+        if (a) a.status = "active";
+        break;
+      }
+      case "connection.opened":
+        config.closedConnections = config.closedConnections.filter((c) => c !== event.connectionId);
+        break;
       case "user.roles_changed":
       case "device.revoked":
         break;

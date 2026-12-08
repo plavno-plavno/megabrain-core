@@ -183,8 +183,14 @@ describe("run-authorization: Реакция на события отзыва", (
     expect(res.success).toBe(false);
   });
 
-  it("CortexEvent не парсит неизвестный тип 'user.enabled'", () => {
-    const res = CortexEvent.safeParse({ type: "user.enabled", ...eventBase, userId: "user:42" });
+  it("CortexEvent: события обратного включения разбираются", () => {
+    expect(CortexEvent.safeParse({ type: "user.enabled", ...eventBase, userId: "user:42" }).success).toBe(true);
+    expect(CortexEvent.safeParse({ type: "agent.resumed", ...eventBase, agentId: "supplier-monitor" }).success).toBe(true);
+    expect(CortexEvent.safeParse({ type: "connection.opened", ...eventBase, connectionId: "mcp:erp" }).success).toBe(true);
+  });
+
+  it("CortexEvent не парсит неизвестный тип 'user.deleted'", () => {
+    const res = CortexEvent.safeParse({ type: "user.deleted", ...eventBase, userId: "user:42" });
     expect(res.success).toBe(false);
   });
 });
