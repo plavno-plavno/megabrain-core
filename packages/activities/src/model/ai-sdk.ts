@@ -12,7 +12,7 @@ import {
 import { ToolNameMap } from "./tool-names.js";
 
 /** Возвращает модель AI SDK по ссылке из спеки; провайдеры подключает воркер (секреты — только там). */
-export type LanguageModelResolver = (ref: ModelRequest["model"]) => LanguageModelV4;
+export type LanguageModelResolver = (ref: ModelRequest["model"]) => LanguageModelV4 | Promise<LanguageModelV4>;
 
 const MAX_RETRY_AFTER_MS = 300_000;
 
@@ -92,15 +92,17 @@ export class AiSdkModelPort implements ModelPort {
     const reasoning = req.model.reasoning;
     let streamError: unknown;
     try {
+      const model = await this.resolve(req.model);
       const result = streamText({
-        model: this.resolve(req.model),
+        model,
         ...(req.system ? { system: req.system } : {}),
         messages: toModelMessages(req.messages, names),
         ...(req.tools.length ? { tools } : {}),
         ...(req.responseSchema ? { output: Output.object({ schema: jsonSchema(req.responseSchema) }) } : {}),
         ...(req.maxOutputTokens ? { maxOutputTokens: req.maxOutputTokens } : {}),
         ...(reasoning && reasoning !== "none"
-          ? { providerOptions: { deepseek: { reasoningEffort: reasoning === "medium" ? "high" : reasoning } } }
+          ? // Ключ параметров — по провайдеру; чужие ключи AI SDK игнорирует.
+            { providerOptions: { deepseek: { reasoningEffort: reasoning === "medium" ? "high" : reasoning }, openai: { reasoningEffort: reasoning } } }
           : {}),
         maxRetries: 0,
         ...(hooks.signal ? { abortSignal: hooks.signal } : {}),

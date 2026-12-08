@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { AgentSpec, ApprovalPolicy } from "@megabrain/contracts";
-import { ConnectionInfo, RiskClass } from "@megabrain/contracts/cortex";
+import { ConnectionInfo, LlmConnectionInfo, RiskClass } from "@megabrain/contracts/cortex";
 import { z } from "zod";
 
 /** Данные заглушки cortex (design, решение 14): всё, что настоящий cortex хранил бы в своей базе. */
@@ -52,6 +52,8 @@ export const StubConfig = z.object({
   approvalByRisk: z.record(RiskClass, ApprovalPolicy).default({ read: "never", write: "always", external: "always", irreversible: "always" }),
   /** Реестр MCP-подключений. */
   connections: z.record(z.string(), ConnectionInfo.omit({ id: true, status: true })).default({}),
+  /** Подключения к LLM из настроек системы; пусто — runtime работает на запасной модели из env. */
+  llmConnections: z.array(LlmConnectionInfo).default([]),
   /** Закрытые MCP-подключения: их инструменты не попадают в права. */
   closedConnections: z.array(z.string()).default([]),
 });

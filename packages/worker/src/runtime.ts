@@ -34,6 +34,8 @@ import {
   mailboxSender,
   type CreateSpace,
   type LanguageModelResolver,
+  createLlmResolver,
+  ModelError,
   type ToolHandler,
 } from "@megabrain/activities";
 import type { WatchQuotas } from "@megabrain/contracts";
@@ -153,12 +155,22 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
   const harnessTaskQueue = cfg.harnessTaskQueue ?? DEPLOYMENTS.harness.taskQueue;
   const farmTaskQueue = cfg.farmTaskQueue ?? DEPLOYMENTS.farm.taskQueue;
 
+  // Модель агента — из подключений LLM в настройках системы cortex (`model.provider` = идентификатор подключения);
+  // DeepSeek из env воркера — запасной вариант для провайдера, которого в настройках нет.
   const modelResolver: LanguageModelResolver =
     o.modelResolver ??
     (() => {
-      if (!cfg.deepseek) throw new Error("no model provider configured");
-      const ds = createDeepSeek({ apiKey: cfg.deepseek.apiKey, baseURL: `${cfg.deepseek.baseUrl ?? "https://api.deepseek.com"}/v1` });
-      return (ref) => ds(ref.id);
+      const ds = cfg.deepseek
+        ? createDeepSeek({ apiKey: cfg.deepseek.apiKey, baseURL: `${cfg.deepseek.baseUrl ?? "https://api.deepseek.com"}/v1` })
+        : null;
+      return createLlmResolver({
+        connections: () => fetchLlmConnections(cfg),
+        secrets,
+        fallback: (ref) => {
+          if (!ds) throw new ModelError(`LLM connection "${ref.provider}" is not configured and no fallback model provider is set`, false);
+          return ds(ref.id);
+        },
+      });
     })();
 
   const space = cfg.spaceUrl ? new SpaceClient(cfg.spaceUrl, permissions) : undefined;
@@ -303,6 +315,16 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
       await native.close();
     },
   };
+}
+
+async function fetchLlmConnections(cfg: RuntimeConfig) {
+  const { LlmConnections } = await import("@megabrain/contracts/cortex");
+  const res = await fetch(`${cfg.cortexUrl}/internal/v1/llm-connections`, {
+    headers: { authorization: `Bearer ${cfg.cortexToken}` },
+    signal: AbortSignal.timeout(5_000),
+  });
+  if (!res.ok) throw new Error(`cortex LLM connections: HTTP ${res.status}`);
+  return LlmConnections.parse(await res.json()).connections;
 }
 
 async function fetchConnection(cfg: RuntimeConfig, connectionId: string) {

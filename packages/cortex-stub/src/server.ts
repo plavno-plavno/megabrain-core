@@ -159,6 +159,8 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
         return v;
       });
 
+      api.get("/llm-connections", async () => ({ connections: config.llmConnections }));
+
       api.get<{ Params: { connectionId: string } }>("/connections/:connectionId", async (req, reply) => {
         const c = config.connections[req.params.connectionId];
         if (!c) return fail(reply, 404, "not_found", "connection not found");
