@@ -210,6 +210,8 @@ export const ConnectionInfo = z.object({
     z.object({ mode: z.literal("none") }),
     /** Сервисная учётка: ссылка `путь#поле` в KV v2 хранилища секретов. */
     z.object({ mode: z.literal("service_account"), secretRef: z.string().regex(/^[^#\s]+#[^#\s]+$/) }),
+    /** Учётка пользователя: данные входа берутся на каждый вызов для пользователя запуска (change `user-connections`). */
+    z.object({ mode: z.literal("user_account") }),
   ]),
   status: z.enum(["open", "closed"]),
 });
