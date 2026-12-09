@@ -1,16 +1,19 @@
 import { randomUUID } from "node:crypto";
 import {
   parseClientMessage,
+  splitAttachments,
   type ClientMessage,
   type DeviceCall,
   type ErrorCode,
   type ServerMessage,
   type StreamEvent,
+  type StreamSnapshot,
 } from "@megabrain/contracts";
 import type { SessionTokenClaims } from "@megabrain/contracts/cortex";
 import type { DeviceBridge, PresenceRegistry, StreamHub } from "@megabrain/stream";
 import { harnessWorkflowId } from "@megabrain/workflows";
 import { ApprovalRejectedError, type RuntimePort } from "./runtime-port.js";
+import { FilesError, type FilesPort } from "./space-files.js";
 
 /** Транспорт одного соединения: отправить сообщение и закрыть. Под ним — WebSocket. */
 export interface ClientSocket {
@@ -26,6 +29,8 @@ export interface ConnectionDeps {
   readonly gatewayId: string;
   /** Подписка на адресные `device.call` устройства; возвращает отписку. */
   readonly subscribeDeviceCalls: (deviceId: string, onCall: (call: DeviceCall) => void) => Promise<() => void>;
+  /** Файлы пространства владельца; без Space-сервиса сообщения `files.*` получают `unavailable`. */
+  readonly files?: FilesPort;
   /** Предел размера результата локального инструмента, байт (спека `device-tools-bridge`). */
   readonly maxDeviceResultBytes?: number;
   /** Как часто продлевать запись присутствия, мс. */
@@ -102,6 +107,7 @@ export class ClientConnection {
         const ok = await this.deps.runtime.sendUserMessage(this.tenant, this.userId, {
           clientMessageId: m.clientMessageId,
           text: m.text,
+          ...(m.attachments?.length ? { attachments: m.attachments } : {}),
           ...(this.deviceId ? { deviceId: this.deviceId } : {}),
         });
         if (!ok) this.error("unavailable", "personal agent is not provisioned yet", m.type);
@@ -119,6 +125,43 @@ export class ClientConnection {
         return this.onResume(m.cursor);
       case "device.result":
         return this.onDeviceResult(m);
+      case "files.list":
+      case "files.upload":
+      case "files.upload.confirm":
+      case "files.download":
+        return this.onFiles(m);
+    }
+  }
+
+  /** Файлы пространства владельца: ответ с тем же `requestId`, ошибка — `error` с `ref = requestId`. */
+  private async onFiles(m: Extract<ClientMessage, { type: `files.${string}` }>): Promise<void> {
+    const files = this.deps.files;
+    if (!files) {
+      this.error("unavailable", "space service is not configured", m.requestId);
+      return;
+    }
+    try {
+      switch (m.type) {
+        case "files.list":
+          this.socket.send({ type: "files.listing", requestId: m.requestId, files: await files.list(this.tenant, this.userId, m.prefix) });
+          return;
+        case "files.upload": {
+          const up = await files.beginUpload(this.tenant, this.userId, { requestId: m.requestId, name: m.name, size: m.size });
+          this.socket.send({ type: "files.upload.ready", requestId: m.requestId, ...up });
+          return;
+        }
+        case "files.upload.confirm": {
+          const file = await files.confirmUpload(this.tenant, this.userId, { uploadId: m.uploadId, size: m.size, sha256: m.sha256, ...(m.text ? { text: m.text } : {}) });
+          this.socket.send({ type: "files.uploaded", requestId: m.requestId, file });
+          return;
+        }
+        case "files.download":
+          this.socket.send({ type: "files.download.ready", requestId: m.requestId, ...(await files.downloadUrl(this.tenant, this.userId, m.path)) });
+          return;
+      }
+    } catch (e) {
+      if (e instanceof FilesError) this.error(e.code, e.message, m.requestId);
+      else this.error("internal", e instanceof Error ? e.message : "internal error", m.requestId);
     }
   }
 
@@ -184,9 +227,13 @@ export class ClientConnection {
       this.socket.send({
         type: "stream.snapshot",
         cursor: last ?? "0-0",
-        messages: (snap?.messages ?? []).flatMap((m, i) =>
-          m.role === "user" || (m.role === "assistant" && m.content) ? [{ role: m.role, id: `${i}`, text: m.content }] : [],
-        ),
+        messages: (snap?.messages ?? []).flatMap((m, i): StreamSnapshot["messages"] => {
+          if (m.role === "user") {
+            const { text, attachments } = splitAttachments(m.content);
+            return [{ role: m.role, id: `${i}`, text, ...(attachments ? { attachments } : {}) }];
+          }
+          return m.role === "assistant" && m.content ? [{ role: m.role, id: `${i}`, text: m.content }] : [];
+        }),
         pendingApprovals: (snap?.pendingApprovals ?? []).map((p) => ({ requestId: p.requestId, tool: p.tool, args: p.args, runId: this.harnessId, scope: p.scope })),
         tasks: [],
       });

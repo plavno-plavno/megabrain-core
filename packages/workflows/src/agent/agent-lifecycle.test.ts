@@ -225,3 +225,35 @@ describe("watches: Создание с подтверждением", () => {
     }
   }, 120_000);
 });
+
+describe("agent-workflow: Вложения пользователя и карточка артефакта", () => {
+  let t: AgentTestEnv;
+  beforeAll(async () => {
+    t = await createAgentTestEnv({
+      tools: [tool("space.save_artifact@1")],
+      model: (req) => {
+        const last = req.messages.at(-1);
+        if (last?.role === "user") return callTools([{ id: "a1", tool: "space.save_artifact@1", input: { name: "report.md", title: "Сводка", content: "# Итог" } }]);
+        return reply("Сохранил сводку");
+      },
+      executeTool: async () => ({ ok: true, output: { id: "art-1", type: "text/markdown", title: "Сводка", path: "artifacts/harness/run-1/report.md", content: "не уходит клиенту" } }),
+    });
+  }, 120_000);
+  afterAll(async () => t?.teardown());
+
+  it("agent-workflow: Реплика с вложениями — модель видит пути; client-gateway: Карточка артефакта — путь, название и тип без содержимого", async () => {
+    const h = await t.env.client.workflow.start("agentWorkflow", { taskQueue: t.taskQueue, workflowId: `attach-${Date.now()}`, args: [runInput({ kind: "harness", task: undefined })] });
+    try {
+      await h.signal(userMessageSignal, { clientMessageId: "m1", text: "Сделай сводку по файлу", attachments: ["inbox/Продажи.xlsx"] });
+      await until(() => t.published.some((e) => e.type === "assistant.message"));
+      const userMsg = t.modelCalls[0]?.request.messages.find((m) => m.role === "user");
+      expect(userMsg?.content).toContain("Сделай сводку по файлу");
+      expect(userMsg?.content).toContain("- inbox/Продажи.xlsx");
+      const finished = t.published.find((e) => e.type === "tool.finished") as { artifact?: unknown } | undefined;
+      expect(finished?.artifact).toEqual({ path: "artifacts/harness/run-1/report.md", title: "Сводка", mediaType: "text/markdown" });
+      expect(JSON.stringify(finished)).not.toContain("не уходит клиенту");
+    } finally {
+      await h.terminate().catch(() => undefined);
+    }
+  }, 120_000);
+});

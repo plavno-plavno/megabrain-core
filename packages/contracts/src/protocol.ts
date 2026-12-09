@@ -62,6 +62,44 @@ export const UserMessage = z.object({
   /** Идентификатор от клиента: повтор с тем же значением не создаёт второй реплики. */
   clientMessageId: id,
   text: text.min(1),
+  /** Файлы пространства владельца, приложенные к реплике (пути `inbox/…`, `docs/…`, `artifacts/…`). */
+  attachments: z.array(z.string().min(1).max(1024)).max(10).optional(),
+});
+
+// Файлы пространства владельца (спека `client-gateway`, «Файлы пространства в клиенте»). Шлюз обращается
+// к Space-сервису от имени harness'а владельца из проверенного токена; ответ несёт тот же `requestId`.
+const requestId = id;
+
+export const FilesList = z.object({
+  type: z.literal("files.list"),
+  requestId,
+  /** Префикс раздела: `inbox/`, `docs/`, `artifacts/`; без префикса — все разделы, кроме служебного. */
+  prefix: z.string().max(1024).optional(),
+});
+
+export const FilesUpload = z.object({
+  type: z.literal("files.upload"),
+  requestId,
+  /** Имя файла без пути; файл ложится в `inbox/`. */
+  name: z.string().min(1).max(255),
+  size: z.number().int().nonnegative(),
+  mediaType: z.string().max(200).optional(),
+});
+
+export const FilesUploadConfirm = z.object({
+  type: z.literal("files.upload.confirm"),
+  requestId,
+  uploadId: id,
+  size: z.number().int().nonnegative(),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  /** Текст, извлечённый клиентом из PDF, DOCX, XLSX: агент читает его вместо двоичного файла. */
+  text: z.string().max(2_000_000).optional(),
+});
+
+export const FilesDownload = z.object({
+  type: z.literal("files.download"),
+  requestId,
+  path: z.string().min(1).max(1024),
 });
 
 export const ApprovalDecision = z.object({
@@ -108,6 +146,10 @@ export const ClientMessage = z.union([
   TaskPause,
   StreamResume,
   DeviceResult,
+  FilesList,
+  FilesUpload,
+  FilesUploadConfirm,
+  FilesDownload,
 ]);
 export type ClientMessage = z.infer<typeof ClientMessage>;
 
@@ -119,6 +161,10 @@ export const CLIENT_MESSAGE_TYPES = [
   "task.pause",
   "stream.resume",
   "device.result",
+  "files.list",
+  "files.upload",
+  "files.upload.confirm",
+  "files.download",
 ] as const;
 export type ClientMessageType = (typeof CLIENT_MESSAGE_TYPES)[number];
 
@@ -165,6 +211,8 @@ export const ToolFinished = z.object({
   toolCallId: id,
   tool: z.string().min(1).max(200),
   outcome: z.enum(["ok", "failed", "denied", "rejected", "cancelled"]),
+  /** Сохранённый артефакт (`space.save_artifact`): владелец видит карточку и может открыть файл. */
+  artifact: z.object({ path: z.string().max(1024), title: z.string().max(500), mediaType: z.string().max(200) }).optional(),
 });
 
 export const ApprovalRequest = z.object({
@@ -219,6 +267,7 @@ export const StreamSnapshot = z.object({
         role: z.enum(["user", "assistant"]),
         id: id,
         text: text,
+        attachments: z.array(z.string().max(1024)).max(10).optional(),
       }),
     )
     .max(1000),
@@ -235,6 +284,29 @@ export const DeviceCall = z.object({
   /** Время (ISO 8601), после которого результат сервер уже не примет. */
   deadline: z.iso.datetime(),
 });
+
+/** Запись каталога пространства в виде для клиента. */
+export const SpaceFile = z.object({
+  path: z.string().max(1024),
+  size: z.number().int().nonnegative(),
+  mediaType: z.string().max(200),
+  createdAt: z.string().max(40),
+  author: z.object({ user: z.string(), agent: z.string().optional(), runId: z.string().optional() }),
+});
+
+export const FilesListing = z.object({ type: z.literal("files.listing"), requestId, files: z.array(SpaceFile).max(5000) });
+export const FilesUploadReady = z.object({
+  type: z.literal("files.upload.ready"),
+  requestId,
+  uploadId: id,
+  /** Временная ссылка загрузки (PUT) ровно одного объекта. */
+  url: z.string().max(4096),
+  targetPath: z.string().max(1024),
+  expiresAt: z.string().max(40),
+  maxBytes: z.number().int().positive(),
+});
+export const FilesUploaded = z.object({ type: z.literal("files.uploaded"), requestId, file: SpaceFile });
+export const FilesDownloadReady = z.object({ type: z.literal("files.download.ready"), requestId, url: z.string().max(4096), expiresAt: z.string().max(40) });
 
 export const ErrorMessage = z.object({
   type: z.literal("error"),
@@ -256,6 +328,10 @@ export const ServerMessage = z.discriminatedUnion("type", [
   Notification,
   StreamSnapshot,
   DeviceCall,
+  FilesListing,
+  FilesUploadReady,
+  FilesUploaded,
+  FilesDownloadReady,
   ErrorMessage,
 ]);
 export type ServerMessage = z.infer<typeof ServerMessage>;
@@ -286,6 +362,30 @@ export type ApprovalResolved = z.infer<typeof ApprovalResolved>;
 export type TaskUpdate = z.infer<typeof TaskUpdate>;
 export type StreamSnapshot = z.infer<typeof StreamSnapshot>;
 export type ErrorMessage = z.infer<typeof ErrorMessage>;
+export type SpaceFile = z.infer<typeof SpaceFile>;
+export type FilesListing = z.infer<typeof FilesListing>;
+export type FilesUploadReady = z.infer<typeof FilesUploadReady>;
+export type FilesUploaded = z.infer<typeof FilesUploaded>;
+export type FilesDownloadReady = z.infer<typeof FilesDownloadReady>;
+
+/** Блок вложений в тексте реплики для модели; шлюз отделяет его при показе снимка диалога. */
+const ATTACH_OPEN = "\n\n<attachments>\n";
+const ATTACH_CLOSE = "\n</attachments>";
+
+/** Текст реплики для модели: вложения перечислены отдельным блоком, читать их — через `space.read`. */
+export function withAttachments(text: string, attachments: readonly string[] | undefined): string {
+  if (!attachments?.length) return text;
+  return `${text}${ATTACH_OPEN}Пользователь приложил файлы из своего пространства, прочитай их через space.read:\n${attachments.map((p) => `- ${p}`).join("\n")}${ATTACH_CLOSE}`;
+}
+
+/** Обратное к `withAttachments`: текст реплики и пути вложений. */
+export function splitAttachments(content: string): { text: string; attachments?: string[] } {
+  const at = content.lastIndexOf(ATTACH_OPEN);
+  if (at < 0 || !content.endsWith(ATTACH_CLOSE)) return { text: content };
+  const block = content.slice(at + ATTACH_OPEN.length, content.length - ATTACH_CLOSE.length);
+  const attachments = block.split("\n").filter((l) => l.startsWith("- ")).map((l) => l.slice(2));
+  return { text: content.slice(0, at), attachments };
+}
 
 const CLIENT_SCHEMAS: Record<ClientMessageType, z.ZodType<ClientMessage>> = {
   "client.hello": ClientHello,
@@ -295,6 +395,10 @@ const CLIENT_SCHEMAS: Record<ClientMessageType, z.ZodType<ClientMessage>> = {
   "task.pause": TaskPause,
   "stream.resume": StreamResume,
   "device.result": DeviceResult,
+  "files.list": FilesList,
+  "files.upload": FilesUpload,
+  "files.upload.confirm": FilesUploadConfirm,
+  "files.download": FilesDownload,
 };
 
 export type ParseClientMessageResult =

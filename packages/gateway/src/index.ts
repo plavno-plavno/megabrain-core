@@ -6,3 +6,4 @@ export { ApprovalRejectedError, type RuntimePort } from "./runtime-port.js";
 export { TemporalRuntime } from "./temporal-runtime.js";
 export { followDeviceRevocations, type RevocationSubscriber } from "./revocation-feed.js";
 export { FakeRuntime, openClient, startTestGateway, type TestClient, type TestGateway } from "./testing.js";
+export { FilesError, SpaceFiles, safeFileName, type FilesPort } from "./space-files.js";

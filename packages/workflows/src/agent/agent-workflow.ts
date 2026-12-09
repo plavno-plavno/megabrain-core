@@ -21,6 +21,7 @@ import {
   type ActivityOptions,
 } from "@temporalio/workflow";
 import type { AgentEvent, StreamEventDraft } from "@megabrain/contracts";
+import { routeTool, withAttachments } from "@megabrain/contracts";
 import { QUEUE_ACTIVITY_OPTIONS, toolActivity, toolTaskQueue } from "./dispatch.js";
 import {
   cancelSignal,
@@ -256,7 +257,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         break;
       }
       const next = queue.shift() as QueuedMessage;
-      messages.push({ role: "user", content: next.text });
+      messages.push({ role: "user", content: withAttachments(next.text, next.attachments) });
       turn = { steps: 0, tokens: 0, activeMs: 0, responseSeq: messages.length, localRead: false, calls: [], usageStart: usage };
       currentDevice = next.deviceId;
     }
@@ -513,7 +514,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     const toolOutcome = out.ok ? "ok" : out.error.code === "denied" ? "denied" : "failed";
     // Только имя инструмента и идентификатор вызова: ни аргументов, ни результата (спека «Без содержимого и секретов»).
     emit({ type: "tool.called", toolCallId: call.id, tool: call.tool, outcome: toolOutcome, durationMs: Math.max(0, Date.now() - started) });
-    await publish([{ type: "tool.finished", toolCallId: call.id, tool: call.tool, outcome: toolOutcome }]);
+    const saved = out.ok && "output" in out && routeTool(call.tool)?.name === "space.save_artifact" ? artifactOf(out.output) : undefined;
+    await publish([{ type: "tool.finished", toolCallId: call.id, tool: call.tool, outcome: toolOutcome, ...(saved ? { artifact: saved } : {}) }]);
     cs.status = "done";
     cs.result = out.ok
       ? {
@@ -673,4 +675,11 @@ function toolError(call: { id: string; tool: string }, code: string, message: st
 /** Отказ cortex в правах запуска (`RunRevoked`, неповторяемая ошибка activity). */
 function isRunRevoked(e: unknown): boolean {
   return e instanceof ActivityFailure && e.cause instanceof ApplicationFailure && e.cause.type === "RunRevoked";
+}
+
+/** Карточка сохранённого артефакта для клиента: только путь, название и тип, без содержимого. */
+function artifactOf(output: unknown): { path: string; title: string; mediaType: string } | undefined {
+  const a = output as { path?: unknown; title?: unknown; type?: unknown } | null;
+  if (!a || typeof a.path !== "string" || typeof a.title !== "string") return undefined;
+  return { path: a.path, title: a.title.slice(0, 500), mediaType: typeof a.type === "string" ? a.type : "text/plain" };
 }

@@ -126,6 +126,8 @@ export interface Runtime {
   readonly presence: PresenceRegistry;
   readonly bridge: DeviceBridge;
   readonly redis: Redis;
+  /** Токены полномочий запусков (общий кэш в Redis): шлюз берёт токен harness'а для файлов владельца. */
+  readonly permissions: PermissionCache;
   /** Код подтверждения номера и пробное уведомление — по событиям cortex. */
   readonly notifications: {
     sendPhoneCode(tenant: string, userId: string, verificationId: string): Promise<void>;
@@ -297,6 +299,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     presence,
     bridge,
     redis,
+    permissions,
     /** Обработчики событий cortex о настройке уведомлений: код подтверждения номера и пробное уведомление. */
     notifications: {
       sendPhoneCode: async (tenant: string, userId: string, verificationId: string) => void (await notifyActivities.sendPhoneCode(tenant, userId, verificationId)),

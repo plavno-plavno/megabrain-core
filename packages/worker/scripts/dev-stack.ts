@@ -19,7 +19,8 @@
 import { BUILTIN_DESCRIPTORS, S3BlobStore } from "@megabrain/activities";
 import { TokenVerifier } from "@megabrain/auth";
 import { startStub } from "@megabrain/cortex-stub";
-import { startGateway, TemporalRuntime } from "@megabrain/gateway";
+import { SpaceFiles, startGateway, TemporalRuntime } from "@megabrain/gateway";
+import { harnessWorkflowId } from "@megabrain/workflows";
 import { DEVICE_REVOKED_CHANNEL, DeviceRevocations, StreamHub } from "@megabrain/stream";
 import { buildSpaceServer, migrate as migrateSpace, ObjectStore, SpaceDb } from "@megabrain/space";
 import { startCortexEventsConsumer } from "../dist/cortex-events.js";
@@ -113,6 +114,8 @@ const gw = await startGateway({
   revocations,
   verifier: new TokenVerifier({ cortexUrl }),
   gatewayId: "gw-dev",
+  // Файлы пространства в клиенте: вызовы Space с токеном harness'а владельца.
+  files: new SpaceFiles(spaceUrl, async (tenant, userId) => (await rt.permissions.get(harnessWorkflowId(tenant, userId))).token),
   port,
   path: "/v1/connect",
   async subscribeDeviceCalls(deviceId, onCall) {

@@ -3,7 +3,7 @@ import type { ApprovalDecisionAck, ApprovalDecisionInput, RunSnapshot } from "@m
 /** Всё, что шлюз делает с исполняющим контуром (Temporal), за одним интерфейсом — для тестов без сервера. */
 export interface RuntimePort {
   /** Реплика в harness пользователя `harness/{tenant}/{user}`; `false` — harness не найден. */
-  sendUserMessage(tenant: string, userId: string, msg: { clientMessageId: string; text: string; deviceId?: string }): Promise<boolean>;
+  sendUserMessage(tenant: string, userId: string, msg: { clientMessageId: string; text: string; attachments?: string[]; deviceId?: string }): Promise<boolean>;
   /** Решение по согласованию в workflow, указанный в идентификаторе запроса. */
   decideApproval(workflowId: string, input: ApprovalDecisionInput): Promise<ApprovalDecisionAck>;
   /** Команда задаче; задача должна принадлежать пользователю. */

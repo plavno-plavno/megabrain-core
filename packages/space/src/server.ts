@@ -210,6 +210,8 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
     });
   });
 
+  const isTextual = (mediaType: string): boolean => /^text\/|json|xml|csv|markdown|yaml/i.test(mediaType);
+
   app.post("/v1/files/read", async (req) => {
     const c = await caller(req);
     const b = ReadFileRequest.parse(req.body);
@@ -219,7 +221,10 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
       return currentFile(q, b.path);
     });
     if (!row) throw notFound();
-    const text = new TextDecoder().decode(await objects.get(objects.key(c.tenant, c.owner, row.path), row.version_id === "null" ? undefined : row.version_id));
+    // Для PDF, DOCX, XLSX из клиента рядом лежит извлечённый текст (`.derived/{путь}.txt`): модель читает его.
+    const derived = b.versionId || isTextual(row.media_type) ? undefined : await db.as(c.tenant, c.owner, (q) => currentFile(q, `.derived/${row.path}.txt`));
+    const source = derived ?? row;
+    const text = new TextDecoder().decode(await objects.get(objects.key(c.tenant, c.owner, source.path), source.version_id === "null" ? undefined : source.version_id));
     const length = b.length ?? 65_536;
     return { path: row.path, text: text.slice(b.offset, b.offset + length), offset: b.offset, total: text.length, truncated: b.offset + length < text.length, untrusted: true as const };
   });

@@ -471,3 +471,40 @@ describe("client-gateway: Типы сообщений", () => {
     for (const m of msgs) expect(ServerMessage.safeParse(m).success, m.type).toBe(true);
   });
 });
+
+describe("client-gateway: Файлы пространства в клиенте — сообщения", () => {
+  it("files.* и user.message с вложениями проходят схему", async () => {
+    const { parseClientMessage } = await import("./protocol.js");
+    for (const m of [
+      { type: "files.list", requestId: "r1", prefix: "inbox/" },
+      { type: "files.upload", requestId: "r2", name: "a.pdf", size: 10, mediaType: "application/pdf" },
+      { type: "files.upload.confirm", requestId: "r3", uploadId: "u", size: 10, sha256: "a".repeat(64), text: "x" },
+      { type: "files.download", requestId: "r4", path: "artifacts/x/y/report.md" },
+      { type: "user.message", clientMessageId: "m", text: "см. файл", attachments: ["inbox/a.pdf"] },
+    ]) {
+      expect(parseClientMessage(JSON.stringify(m))).toMatchObject({ ok: true });
+    }
+  });
+
+  it("неверный хэш и больше 10 вложений — invalid_message", async () => {
+    const { parseClientMessage } = await import("./protocol.js");
+    expect(parseClientMessage(JSON.stringify({ type: "files.upload.confirm", requestId: "r", uploadId: "u", size: 1, sha256: "zz" }))).toMatchObject({ ok: false, error: { code: "invalid_message" } });
+    const many = Array.from({ length: 11 }, (_, i) => `inbox/${i}.txt`);
+    expect(parseClientMessage(JSON.stringify({ type: "user.message", clientMessageId: "m", text: "x", attachments: many }))).toMatchObject({ ok: false, error: { code: "invalid_message" } });
+  });
+
+  it("withAttachments и splitAttachments взаимно обратны; текст без вложений не меняется", async () => {
+    const { withAttachments, splitAttachments } = await import("./protocol.js");
+    expect(withAttachments("привет", undefined)).toBe("привет");
+    const content = withAttachments("Что в договоре?", ["inbox/Договор.docx", "docs/b.pdf"]);
+    expect(content).toContain("space.read");
+    expect(splitAttachments(content)).toEqual({ text: "Что в договоре?", attachments: ["inbox/Договор.docx", "docs/b.pdf"] });
+    expect(splitAttachments("просто текст")).toEqual({ text: "просто текст" });
+  });
+
+  it("tool.finished несёт карточку артефакта", async () => {
+    const { ServerMessage } = await import("./protocol.js");
+    const ok = ServerMessage.safeParse({ type: "tool.finished", cursor: "1-0", toolCallId: "c", tool: "space.save_artifact", outcome: "ok", artifact: { path: "artifacts/harness/r/report.md", title: "Отчёт", mediaType: "text/markdown" } });
+    expect(ok.success).toBe(true);
+  });
+});

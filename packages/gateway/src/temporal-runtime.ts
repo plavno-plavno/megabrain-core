@@ -20,7 +20,7 @@ export class TemporalRuntime implements RuntimePort {
     private readonly updateTimeoutMs = 10_000,
   ) {}
 
-  async sendUserMessage(tenant: string, userId: string, msg: { clientMessageId: string; text: string; deviceId?: string }): Promise<boolean> {
+  async sendUserMessage(tenant: string, userId: string, msg: { clientMessageId: string; text: string; attachments?: string[]; deviceId?: string }): Promise<boolean> {
     try {
       await this.client.workflow.getHandle(harnessWorkflowId(tenant, userId)).signal(userMessageSignal, msg);
       return true;

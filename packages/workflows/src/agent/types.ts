@@ -102,6 +102,8 @@ export interface TurnState {
 export interface QueuedMessage {
   readonly clientMessageId: string;
   readonly text: string;
+  /** Файлы пространства владельца, приложенные к реплике. */
+  readonly attachments?: readonly string[];
   readonly deviceId?: string;
 }
 

@@ -2,7 +2,7 @@ import { defineQuery, defineSignal, defineUpdate } from "@temporalio/workflow";
 import type { ApprovalScope, ChatMessageData, PendingApproval, RunStatus, UsageData } from "./types.js";
 
 /** Реплика пользователя в harness (спека `client-gateway`, «Маршрутизация только в свой harness»). */
-export const userMessageSignal = defineSignal<[{ clientMessageId: string; text: string; deviceId?: string }]>("userMessage");
+export const userMessageSignal = defineSignal<[{ clientMessageId: string; text: string; attachments?: string[]; deviceId?: string }]>("userMessage");
 
 export interface ApprovalDecisionInput {
   readonly requestId: string;
