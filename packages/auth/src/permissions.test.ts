@@ -320,3 +320,52 @@ describe("run-authorization: Cortex недоступен, набора нет", 
     await expect(cache2.get(runId)).rejects.toThrowError(CortexUnavailableError);
   });
 });
+
+describe("run-authorization: Личный агент долго простаивал", () => {
+  let stub: RunningStub;
+
+  beforeAll(async () => {
+    stub = await startStub();
+  });
+
+  afterAll(async () => {
+    await stub.close();
+  });
+
+  /** Cortex отказывает в продлении: токен истёк слишком давно. */
+  class ExpiredRenew extends CortexClient {
+    authorized = 0;
+    override renewRun(): Promise<never> {
+      return Promise.reject(new CortexRefusedError("unauthorized" as never, 401, "token expired too long ago"));
+    }
+    override authorizeRun(req: Parameters<CortexClient["authorizeRun"]>[0]) {
+      this.authorized += 1;
+      return super.authorizeRun(req);
+    }
+  }
+
+  it("harness: продление отклонено как слишком старое — права запрашиваются заново тем же запуском", async () => {
+    const cortex = new ExpiredRenew({ baseUrl: stub.baseUrl, technicalToken: stub.technicalToken });
+    const verifier = new TokenVerifier({ cortexUrl: stub.baseUrl });
+    const probe = await new PermissionCache({ cortex, verifier }).authorize({ runId: `probe-${Date.now()}`, userId: "user:42", agentId: "supplier-monitor", version: 7 });
+    const runId = `harness/${probe.claims.tenant}/user:42`;
+    const cache = new PermissionCache({ cortex, verifier, renewMarginMs: 600_000 });
+    await cache.authorize({ runId, userId: "user:42", agentId: "supplier-monitor", version: 7 });
+    cortex.authorized = 0;
+    const grant = await cache.get(runId);
+    expect(cortex.authorized).toBe(1);
+    expect(grant.runId).toBe(runId);
+    expect(grant.claims.agent.version).toBe(7);
+  });
+
+  it("запуск фермы: тот же отказ — права отозваны, заново не запрашиваются", async () => {
+    const cortex = new ExpiredRenew({ baseUrl: stub.baseUrl, technicalToken: stub.technicalToken });
+    const verifier = new TokenVerifier({ cortexUrl: stub.baseUrl });
+    const cache = new PermissionCache({ cortex, verifier, renewMarginMs: 600_000 });
+    const runId = `run-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    await cache.authorize({ runId, userId: "user:42", agentId: "supplier-monitor", version: 7 });
+    cortex.authorized = 0;
+    await expect(cache.get(runId)).rejects.toThrowError(RunRevokedError);
+    expect(cortex.authorized).toBe(0);
+  });
+});

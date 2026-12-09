@@ -26,6 +26,22 @@ export class RunGrant {
   }
 }
 
+/**
+ * Запрос прав заново для harness'а по его прежнему токену. Только для `harness/{tenant}/{user}`: у harness'а нет
+ * родителя, поэтому новый запрос не шире прежнего. Подпись не проверяется — значения перепроверяет cortex.
+ */
+function harnessRequest(runId: string, token: string): AuthorizeRunRequest | undefined {
+  let c: { sub?: unknown; tenant?: unknown; run_id?: unknown; agent?: { id?: unknown; version?: unknown } };
+  try {
+    c = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8")) as typeof c;
+  } catch {
+    return undefined;
+  }
+  if (typeof c.sub !== "string" || typeof c.tenant !== "string" || c.run_id !== runId || runId !== `harness/${c.tenant}/${c.sub}`) return undefined;
+  if (typeof c.agent?.id !== "string" || typeof c.agent.version !== "number") return undefined;
+  return { runId, userId: c.sub, agentId: c.agent.id, version: c.agent.version };
+}
+
 /** Права запуска отозваны cortex: запуск должен прекратить вызовы инструментов и завершиться с причиной. */
 export class RunRevokedError extends Error {
   constructor(
@@ -160,6 +176,20 @@ export class PermissionCache {
       await this.remember(grant);
       return grant;
     } catch (e) {
+      // Личный агент долго простаивал: токен истёк дольше, чем cortex продлевает. Права запрашиваются заново
+      // тем же путём, что при старте: cortex снова проверяет пользователя, агента и версию.
+      const again = e instanceof CortexRefusedError && e.status === 401 ? harnessRequest(runId, token) : undefined;
+      if (again) {
+        try {
+          return await this.authorize(again);
+        } catch (re) {
+          if (re instanceof CortexRefusedError) {
+            await this.store.delete(runId);
+            throw new RunRevokedError(runId, re.code);
+          }
+          throw re;
+        }
+      }
       if (e instanceof CortexRefusedError) {
         await this.store.delete(runId);
         throw new RunRevokedError(runId, e.code);

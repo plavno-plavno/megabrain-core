@@ -106,13 +106,17 @@ export interface RuntimeOverrides {
 }
 
 /** Токены полномочий в Redis: общий кэш для воркеров всех процессов (design, решение 8). */
+const TOKEN_RETENTION_MS = 30 * 24 * 60 * 60_000;
+
 class RedisTokenStore implements TokenStore {
   constructor(private readonly redis: Redis) {}
   get(runId: string) {
     return this.redis.get(`mb:run-token:${runId}`).then((v) => v ?? undefined);
   }
   async set(runId: string, token: string, ttlMs: number) {
-    await this.redis.set(`mb:run-token:${runId}`, token, "PX", Math.max(1, ttlMs + 60 * 60_000));
+    // Токен хранится, пока запуск идёт (удаляет `forget`), а не до истечения: простаивающий harness без него
+    // не может продлить права. Срок — только сборка мусора от упавших запусков.
+    await this.redis.set(`mb:run-token:${runId}`, token, "PX", Math.max(ttlMs + 60 * 60_000, TOKEN_RETENTION_MS));
   }
   async delete(runId: string) {
     await this.redis.del(`mb:run-token:${runId}`);
