@@ -23,7 +23,21 @@ export async function ensureHarness(deps: HarnessStarterDeps, tenant: string, us
   const workflowId = harnessId(tenant, userId);
   try {
     const d = await deps.client.workflow.getHandle(workflowId).describe();
-    if (d.status.name === "RUNNING") return { workflowId, started: false };
+    if (d.status.name === "RUNNING") {
+      // Harness идёт, но его токен потерян (например, очищено хранилище токенов): права выдаются заново,
+      // иначе шлюз и инструменты не могут действовать от его имени. Отказ cortex здесь не скрывается.
+      if (!(await deps.permissions.get(workflowId).then(() => true, () => false))) {
+        // Версия — та, на которой harness работает сейчас (из его снимка), иначе действующая.
+        const snap = await deps.client.workflow
+          .getHandle(workflowId)
+          .query<{ agent?: { version?: number } }>("snapshot")
+          .catch(() => undefined);
+        const version = snap?.agent?.version ?? (await deps.cortex.getAgent(HARNESS_AGENT_ID)).currentVersion;
+        if (version === null || version === undefined) throw new Error("harness agent has no published version");
+        await deps.permissions.authorize({ runId: workflowId, userId, agentId: HARNESS_AGENT_ID, version });
+      }
+      return { workflowId, started: false };
+    }
   } catch {
     // нет такого workflow — запускаем
   }
