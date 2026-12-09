@@ -22,7 +22,7 @@
 | `approval.decision` | Решение по запросу согласования; `decisionId` защищает от повтора |
 | `task.cancel`, `task.pause` | Управление своей задачей фермы |
 | `device.result` | Результат локального инструмента по `callId` |
-| `files.list`, `files.upload`, `files.upload.confirm`, `files.download` | Файлы пространства владельца; ответ несёт тот же `requestId` |
+| `files.list`, `files.upload`, `files.upload.confirm`, `files.download`, `files.delete` | Файлы пространства владельца; ответ несёт тот же `requestId` |
 | `conversations.list`, `conversations.read`, `conversations.switch` | Список диалогов, текст диалога, переключение (без `conversationId` — новый диалог); ответ несёт тот же `requestId` |
 
 | Шлюз → клиент | Назначение |
@@ -34,7 +34,7 @@
 | `task.update`, `notification` | Статус задач и уведомления |
 | `stream.snapshot` | Состояние диалога вместо пропуска, если курсор клиента старше хранимого |
 | `device.call` | Вызов локального инструмента на этом устройстве |
-| `files.listing`, `files.upload.ready`, `files.uploaded`, `files.download.ready` | Ответы на `files.*` |
+| `files.listing`, `files.upload.ready`, `files.uploaded`, `files.download.ready`, `files.deleted` | Ответы на `files.*` |
 | `conversations.listing`, `conversations.transcript`, `conversations.switched` | Ответы на `conversations.*`; текст диалога — только реплики пользователя и ассистента |
 | `conversation.switched` | Событие потока: harness сменил текущий диалог, устройство запрашивает его текст через `conversations.read` |
 | `error` | Ошибка с кодом из `ErrorCode` |

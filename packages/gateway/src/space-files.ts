@@ -20,6 +20,8 @@ export interface FilesPort {
   beginUpload(tenant: string, userId: string, req: { requestId: string; name: string; size: number }): Promise<{ uploadId: string; url: string; targetPath: string; expiresAt: string; maxBytes: number }>;
   confirmUpload(tenant: string, userId: string, req: { uploadId: string; size: number; sha256: string; text?: string }): Promise<SpaceFile>;
   downloadUrl(tenant: string, userId: string, path: string): Promise<{ url: string; expiresAt: string }>;
+  /** Удалить файл владельца вместе с извлечённым текстом; прежние версии остаются в хранилище. */
+  deleteFile(tenant: string, userId: string, path: string): Promise<void>;
 }
 
 /** Разделы, которые видит пользователь; `.derived/` служебный. */
@@ -106,5 +108,14 @@ export class SpaceFiles implements FilesPort {
   async downloadUrl(tenant: string, userId: string, path: string) {
     if (!USER_SECTIONS.some((s) => path.startsWith(s))) throw new FilesError("not_found", "file not found");
     return this.call<{ url: string; expiresAt: string }>(tenant, userId, "POST", "/v1/files/download-url", { path });
+  }
+
+  async deleteFile(tenant: string, userId: string, path: string): Promise<void> {
+    if (!USER_SECTIONS.some((s) => path.startsWith(s))) throw new FilesError("not_found", "file not found");
+    await this.call(tenant, userId, "DELETE", `/v1/files?path=${encodeURIComponent(path)}`);
+    // Текст документа для агента удаляется вместе с файлом; его может и не быть.
+    await this.call(tenant, userId, "DELETE", `/v1/files?path=${encodeURIComponent(`.derived/${path}.txt`)}`).catch((e: unknown) => {
+      if (!(e instanceof FilesError && e.code === "not_found")) throw e;
+    });
   }
 }

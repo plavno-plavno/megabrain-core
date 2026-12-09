@@ -480,6 +480,7 @@ describe("client-gateway: Файлы пространства в клиенте 
       { type: "files.upload", requestId: "r2", name: "a.pdf", size: 10, mediaType: "application/pdf" },
       { type: "files.upload.confirm", requestId: "r3", uploadId: "u", size: 10, sha256: "a".repeat(64), text: "x" },
       { type: "files.download", requestId: "r4", path: "artifacts/x/y/report.md" },
+      { type: "files.delete", requestId: "r5", path: "inbox/a.pdf" },
       { type: "user.message", clientMessageId: "m", text: "см. файл", attachments: ["inbox/a.pdf"] },
     ]) {
       expect(parseClientMessage(JSON.stringify(m))).toMatchObject({ ok: true });

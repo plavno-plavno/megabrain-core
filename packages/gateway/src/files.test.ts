@@ -23,12 +23,34 @@ function fakeFiles(): FilesPort & { calls: unknown[][] } {
     beginUpload: async (...a) => (calls.push(["begin", ...a]), { uploadId: "u1", url: "http://s3/put", targetPath: "inbox/offer.pdf", expiresAt: "2026-12-09T10:10:00.000Z", maxBytes: 100 }),
     confirmUpload: async (...a) => (calls.push(["confirm", ...a]), file),
     downloadUrl: async (...a) => (calls.push(["download", ...a]), { url: "http://s3/get", expiresAt: "2026-12-09T10:05:00.000Z" }),
+    deleteFile: async (...a) => void calls.push(["delete", ...a]),
   };
 }
 
 afterEach(() => vi.restoreAllMocks());
 
 describe("client-gateway: Файлы пространства в клиенте", () => {
+  it("client-gateway: Удаление файла — владелец из токена, ответ files.deleted с тем же requestId", async () => {
+    const files = fakeFiles();
+    const { conn, sent } = connect(files);
+    await conn.onMessage(JSON.stringify({ type: "files.delete", requestId: "d1", path: "inbox/offer.pdf" }));
+    expect(files.calls[0]).toEqual(["delete", "acme", "user:2", "inbox/offer.pdf"]);
+    expect(sent).toEqual([{ type: "files.deleted", requestId: "d1", path: "inbox/offer.pdf" }]);
+    await conn.dispose();
+  });
+
+  it("SpaceFiles.deleteFile: файл и его текст для агента; служебный раздел недоступен", async () => {
+    const calls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      calls.push(`${init?.method} ${String(url).replace("http://space", "")}`);
+      return String(url).includes(".derived") ? new Response(JSON.stringify({ code: "not_found", message: "file not found" }), { status: 404 }) : new Response(JSON.stringify({ deleted: true }), { status: 200 });
+    });
+    const sf = new SpaceFiles("http://space", async () => "tok");
+    await sf.deleteFile("acme", "user:2", "inbox/offer.pdf");
+    expect(calls).toEqual(["DELETE /v1/files?path=inbox%2Foffer.pdf", "DELETE /v1/files?path=.derived%2Finbox%2Foffer.pdf.txt"]);
+    await expect(sf.deleteFile("acme", "user:2", ".derived/inbox/offer.pdf.txt")).rejects.toMatchObject({ code: "not_found" });
+  });
+
   it("client-gateway: Список файлов владельца — владелец из токена соединения, ответ с тем же requestId", async () => {
     const files = fakeFiles();
     const { conn, sent } = connect(files);

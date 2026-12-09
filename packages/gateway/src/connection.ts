@@ -128,6 +128,7 @@ export class ClientConnection {
       case "files.upload":
       case "files.upload.confirm":
       case "files.download":
+      case "files.delete":
         return this.onFiles(m);
       case "conversations.list":
       case "conversations.read":
@@ -187,6 +188,10 @@ export class ClientConnection {
         }
         case "files.download":
           this.socket.send({ type: "files.download.ready", requestId: m.requestId, ...(await files.downloadUrl(this.tenant, this.userId, m.path)) });
+          return;
+        case "files.delete":
+          await files.deleteFile(this.tenant, this.userId, m.path);
+          this.socket.send({ type: "files.deleted", requestId: m.requestId, path: m.path });
           return;
       }
     } catch (e) {

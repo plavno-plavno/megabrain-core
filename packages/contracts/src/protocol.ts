@@ -111,6 +111,13 @@ export const ConversationsRead = z.object({ type: z.literal("conversations.read"
 /** Сделать диалог текущим; без `conversationId` — начать новый. */
 export const ConversationsSwitch = z.object({ type: z.literal("conversations.switch"), requestId, conversationId: conversationId.optional() });
 
+/** Удаление файла владельца; прежние версии остаются в хранилище. */
+export const FilesDelete = z.object({
+  type: z.literal("files.delete"),
+  requestId,
+  path: z.string().min(1).max(1024),
+});
+
 export const ApprovalDecision = z.object({
   type: z.literal("approval.decision"),
   requestId: id,
@@ -159,6 +166,7 @@ export const ClientMessage = z.union([
   FilesUpload,
   FilesUploadConfirm,
   FilesDownload,
+  FilesDelete,
   ConversationsList,
   ConversationsRead,
   ConversationsSwitch,
@@ -177,6 +185,7 @@ export const CLIENT_MESSAGE_TYPES = [
   "files.upload",
   "files.upload.confirm",
   "files.download",
+  "files.delete",
   "conversations.list",
   "conversations.read",
   "conversations.switch",
@@ -327,6 +336,7 @@ export const FilesUploadReady = z.object({
   maxBytes: z.number().int().positive(),
 });
 export const FilesUploaded = z.object({ type: z.literal("files.uploaded"), requestId, file: SpaceFile });
+export const FilesDeleted = z.object({ type: z.literal("files.deleted"), requestId, path: z.string().max(1024) });
 export const FilesDownloadReady = z.object({ type: z.literal("files.download.ready"), requestId, url: z.string().max(4096), expiresAt: z.string().max(40) });
 
 /** Диалог в списке: название по первой реплике, время последней реплики, число реплик. */
@@ -370,6 +380,7 @@ export const ServerMessage = z.discriminatedUnion("type", [
   FilesUploadReady,
   FilesUploaded,
   FilesDownloadReady,
+  FilesDeleted,
   ConversationSwitched,
   ConversationsListing,
   ConversationsTranscript,
@@ -464,6 +475,7 @@ const CLIENT_SCHEMAS: Record<ClientMessageType, z.ZodType<ClientMessage>> = {
   "files.upload": FilesUpload,
   "files.upload.confirm": FilesUploadConfirm,
   "files.download": FilesDownload,
+  "files.delete": FilesDelete,
   "conversations.list": ConversationsList,
   "conversations.read": ConversationsRead,
   "conversations.switch": ConversationsSwitch,
