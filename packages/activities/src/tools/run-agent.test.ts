@@ -2,7 +2,7 @@ import type { Client } from "@temporalio/client";
 import { CortexClient, MemoryTokenStore, PermissionCache, TokenVerifier } from "@megabrain/auth";
 import { startStub, type RunningStub } from "@megabrain/cortex-stub";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { runAgentTool } from "./system.js";
+import { listAgentsTool, runAgentTool } from "./system.js";
 import { ToolError, type ToolCallContext } from "./types.js";
 
 // run_agent с заглушкой cortex в процессе: отказ в праве на агента и полномочия агента в пределах прав пользователя.
@@ -51,5 +51,23 @@ describe("harness: Запуск агента фермы — права", () => {
     const grant = await permissions.get(out.taskId);
     expect(grant.allows("mcp:erp/stock.get")).toBe(false);
     expect(grant.allows("web.fetch@1")).toBe(true);
+  });
+
+  it("harness: Агент не в списке спеки — запуск не стартует, причина «не в списке»", async () => {
+    const before = started;
+    const tool = runAgentTool({ client, cortex, permissions, farmTaskQueue: "farm", allowedAgents: async () => ["sales-report"] });
+    const err = await tool.execute("run_agent", { agentId: "supplier-monitor", task: "обзор" }, ctx("user:42")).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ToolError);
+    expect((err as ToolError).code).toBe("not_allowed");
+    expect(started).toBe(before);
+  });
+
+  it("harness: Список доступных агентов по спеке — только перечисленные агенты", async () => {
+    const all = (await listAgentsTool(cortex).execute("list_agents", {}, ctx("user:42"))) as { agents: { id: string }[] };
+    expect(all.agents.map((a) => a.id)).toContain("supplier-monitor");
+    const none = (await listAgentsTool(cortex, async () => []).execute("list_agents", {}, ctx("user:42"))) as { agents: { id: string }[] };
+    expect(none.agents).toEqual([]);
+    const one = (await listAgentsTool(cortex, async () => ["supplier-monitor"]).execute("list_agents", {}, ctx("user:42"))) as { agents: { id: string }[] };
+    expect(one.agents.map((a) => a.id)).toEqual(["supplier-monitor"]);
   });
 });

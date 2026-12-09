@@ -7,7 +7,7 @@ import { CortexRefusedError } from "@megabrain/auth";
 import type { BlobStore } from "../blob/store.js";
 import { loadSkill } from "../spec/context.js";
 import type { SpecRepository } from "../spec/repository.js";
-import { ToolError, type ToolHandler } from "./types.js";
+import { ToolError, type ToolCallContext, type ToolHandler } from "./types.js";
 
 /** Поисковые атрибуты workflow (design, решение 13). */
 export const SA_TENANT = defineSearchAttributeKey("tenant", SearchAttributeType.KEYWORD);
@@ -32,12 +32,26 @@ export function skillLoadTool(deps: { specs: SpecRepository; blobs: BlobStore; p
   };
 }
 
-/** `list_agents` (спека `harness`, «Список доступных агентов»): только агенты, на запуск которых есть право. */
-export function listAgentsTool(cortex: CortexClient): ToolHandler {
+/** Агенты, которых запуск может запускать: `capabilities.canRunAgents` спеки его версии (спека `harness`, «Запуск только перечисленных агентов»). */
+export type AllowedAgents = (ctx: ToolCallContext) => Promise<readonly string[]>;
+
+/** `allowedAgents` по спеке версии запуска из токена полномочий. */
+export function specAllowedAgents(deps: { specs: SpecRepository; permissions: PermissionCache }): AllowedAgents {
+  return async (ctx) => {
+    const grant = await deps.permissions.get(ctx.runId);
+    return (await deps.specs.get(ctx.agentId, grant.claims.agent.version)).capabilities.canRunAgents;
+  };
+}
+
+/** `list_agents` (спека `harness`, «Список доступных агентов»): только агенты, на запуск которых есть право и которые перечислены в спеке. */
+export function listAgentsTool(cortex: CortexClient, allowedAgents?: AllowedAgents): ToolHandler {
   return {
     name: "list_agents",
     async execute(_key, _input, ctx) {
-      return cortex.listAvailableAgents(ctx.userId);
+      const all = await cortex.listAvailableAgents(ctx.userId);
+      if (!allowedAgents) return all;
+      const allowed = new Set(await allowedAgents(ctx));
+      return { ...all, agents: all.agents.filter((a) => allowed.has(a.id)) };
     },
   };
 }
@@ -50,6 +64,8 @@ export interface RunAgentDeps {
   readonly permissions: PermissionCache;
   /** Очередь workflow развёртывания фермы. */
   readonly farmTaskQueue: string;
+  /** Список разрешённых спекой агентов; без него проверка не выполняется (тесты с заглушкой). */
+  readonly allowedAgents?: AllowedAgents;
 }
 
 const RunAgentInput = z.object({ agentId: z.string().min(1), task: z.string().min(1).max(20_000), attach: z.array(z.string()).max(50).optional() });
@@ -66,6 +82,7 @@ export function runAgentTool(deps: RunAgentDeps): ToolHandler {
       const input = RunAgentInput.safeParse(raw);
       if (!input.success) throw new ToolError("invalid_input", input.error.issues[0]?.message ?? "invalid input");
       const { agentId, task } = input.data;
+      if (deps.allowedAgents && !(await deps.allowedAgents(ctx)).includes(agentId)) throw new ToolError("not_allowed", `agent ${agentId} is not in the list of agents this agent may run`);
       const agent = await deps.cortex.getAgent(agentId).catch((e: unknown) => {
         if (e instanceof CortexRefusedError) throw new ToolError("not_found", `agent ${agentId} is not available`);
         throw e;

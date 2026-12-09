@@ -13,6 +13,7 @@ import {
   docParseTool,
   blobDocumentSource,
   listAgentsTool,
+  specAllowedAgents,
   mcpTool,
   runAgentTool,
   S3BlobStore,
@@ -189,8 +190,8 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     ...watchTools({ client, webFetch, taskQueue: harnessTaskQueue, model: watchModel, channels: cfg.whatsapp ? ["email", "whatsapp"] : ["email"], ...(cfg.watchQuotas ? { quotas: cfg.watchQuotas } : {}) }),
     docParseTool(blobDocumentSource(blobs)),
     skillLoadTool({ specs, blobs, permissions }),
-    listAgentsTool(cortex),
-    runAgentTool({ client, cortex, permissions, farmTaskQueue, ...(grant ? { grant } : {}) }),
+    listAgentsTool(cortex, specAllowedAgents({ specs, permissions })),
+    runAgentTool({ client, cortex, permissions, farmTaskQueue, allowedAgents: specAllowedAgents({ specs, permissions }), ...(grant ? { grant } : {}) }),
     ...(space ? spaceTools(space) : []),
     ...mcp,
     ...deviceTools({
