@@ -9,7 +9,7 @@ import { startCortexEventsConsumer } from "./cortex-events.js";
 import { createRuntime, type Runtime } from "./runtime.js";
 
 // Задача 4.5 на стенде: события cortex из Redpanda доходят до затронутых workflow и шлюзов, повтор безопасен.
-const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret" };
+const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret", prefix: `test/${process.pid}-${Date.now()}/` };  // свой префикс: тесты не трогают тексты стенда (platform/)
 
 describe("run-authorization: Реакция на события отзыва (стенд)", () => {
   const tag = randomUUID().slice(0, 8);
@@ -39,7 +39,7 @@ describe("run-authorization: Реакция на события отзыва (с
 
   beforeAll(async () => {
     stub = await startStub();
-    const blobs = new S3BlobStore({ bucket: s3.bucket, config: { endpoint: s3.endpoint, credentials: { accessKeyId: s3.accessKeyId, secretAccessKey: s3.secretAccessKey } } });
+    const blobs = new S3BlobStore({ bucket: s3.bucket, prefix: s3.prefix, config: { endpoint: s3.endpoint, credentials: { accessKeyId: s3.accessKeyId, secretAccessKey: s3.secretAccessKey } } });
     for (const [a, v] of [["harness", 1], ["supplier-monitor", 8]] as const) await blobs.putText(`blob://specs/${a}/${v}/instructions.md`, "test");
     rt = await createRuntime(
       {

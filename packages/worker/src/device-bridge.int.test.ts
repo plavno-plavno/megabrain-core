@@ -14,7 +14,7 @@ import { createRuntime, type Runtime } from "./runtime.js";
 // Задачи 10.1–10.3, 10.5 на стенде: вызов локального инструмента из harness'а доходит до устройства через шлюз,
 // ответ принимает другой экземпляр шлюза и завершает activity; офлайн — быстрая ошибка; ферма — отказ.
 const env = { temporal: "127.0.0.1:7233", redis: process.env.MB_REDIS_URL ?? "redis://127.0.0.1:16379" };
-const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret" };
+const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret", prefix: `test/${process.pid}-${Date.now()}/` };  // свой префикс: тесты не трогают тексты стенда (platform/)
 
 type Prompt = LanguageModelV4CallOptions["prompt"];
 const userText = (p: Prompt) => {
@@ -58,7 +58,7 @@ describe("device-tools-bridge: сквозной на стенде", () => {
 
   beforeAll(async () => {
     stub = await startStub();
-    const blobs = new S3BlobStore({ bucket: s3.bucket, config: { endpoint: s3.endpoint, credentials: { accessKeyId: s3.accessKeyId, secretAccessKey: s3.secretAccessKey } } });
+    const blobs = new S3BlobStore({ bucket: s3.bucket, prefix: s3.prefix, config: { endpoint: s3.endpoint, credentials: { accessKeyId: s3.accessKeyId, secretAccessKey: s3.secretAccessKey } } });
     await blobs.putText("blob://specs/harness/1/instructions.md", "test harness");
     rt = await createRuntime(
       {

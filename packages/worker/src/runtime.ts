@@ -53,7 +53,8 @@ export interface RuntimeConfig {
   readonly redisUrl: string;
   readonly cortexUrl: string;
   readonly cortexToken: string;
-  readonly s3: { readonly endpoint: string; readonly bucket: string; readonly accessKeyId: string; readonly secretAccessKey: string };
+  /** `prefix` — префикс ключей текстов (по умолчанию `platform/`, как пишет cortex); тесты задают свой, чтобы не трогать стенд. */
+  readonly s3: { readonly endpoint: string; readonly bucket: string; readonly accessKeyId: string; readonly secretAccessKey: string; readonly prefix?: string };
   readonly vault: { readonly address: string; readonly token: string };
   readonly deepseek?: { readonly apiKey: string; readonly baseUrl?: string };
   readonly egressProxy?: string;
@@ -147,6 +148,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
   const blobs = new S3BlobStore({
     bucket: cfg.s3.bucket,
     config: { endpoint: cfg.s3.endpoint, credentials: { accessKeyId: cfg.s3.accessKeyId, secretAccessKey: cfg.s3.secretAccessKey } },
+    ...(cfg.s3.prefix ? { prefix: cfg.s3.prefix } : {}),
   });
   const secrets = new VaultSecretReader({ address: cfg.vault.address, token: cfg.vault.token });
   const mcp = cfg.mcpConnections.map((id) =>

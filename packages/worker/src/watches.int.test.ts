@@ -12,7 +12,7 @@ import { createRuntime, type Runtime } from "./runtime.js";
 // Задачи 12.2, 12.8, 12.9 на стенде: create_watch с квотами и первой загрузкой, list/cancel по search attributes,
 // сквозной цикл: страница меняется → модель без инструментов → уведомление на e-mail (Mailpit).
 const MAILPIT = "http://127.0.0.1:18025";
-const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret" };
+const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret", prefix: `test/${process.pid}-${Date.now()}/` };  // свой префикс: тесты не трогают тексты стенда (platform/)
 const quotas: WatchQuotas = { maxActive: 3, minInterval: "1s", maxLifetimeDays: 90, maxLlmCalls: 5, defaultInterval: "2s" };
 
 describe("watches: наблюдения на стенде", () => {

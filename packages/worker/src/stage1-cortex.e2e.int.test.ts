@@ -23,7 +23,7 @@ const env = (k: string) => {
   if (!v) throw new Error(`${k} is required`);
   return v;
 };
-const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret" };
+const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret", prefix: `test/${process.pid}-${Date.now()}/` };  // свой префикс: тесты не трогают тексты стенда (platform/)
 const VAULT = { address: "http://127.0.0.1:18200", token: "dev-root" };
 const TENANT = process.env.MB_E2E_TENANT ?? "acme";
 const QUEUE = "harness-e2e";
@@ -133,7 +133,7 @@ describe.skipIf(!CORTEX)("stage-1: сквозная проверка с cortex (
     }
   };
   const statusOf = async (id: string) => (await rt.client.workflow.getHandle(id).describe()).status.name;
-  const blobs = new S3BlobStore({ bucket: s3.bucket, config: { endpoint: s3.endpoint, credentials: { accessKeyId: s3.accessKeyId, secretAccessKey: s3.secretAccessKey } } });
+  const blobs = new S3BlobStore({ bucket: s3.bucket, prefix: s3.prefix, config: { endpoint: s3.endpoint, credentials: { accessKeyId: s3.accessKeyId, secretAccessKey: s3.secretAccessKey } } });
 
   /** Загрузка версии из CI (технический аккаунт) и публикация администратором. */
   const uploadAndPublish = async (spec: Record<string, unknown>) => {

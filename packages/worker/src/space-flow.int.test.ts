@@ -14,7 +14,7 @@ import { createRuntime, type Runtime } from "./runtime.js";
 
 // Задачи 11.6, 11.6a, 11.7, 9.6 на стенде: загрузка с устройства в inbox/ с подтверждением платформой,
 // вложение для агента фермы с согласованием пользователя, артефакт агента в папке запуска.
-const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret" };
+const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret", prefix: `test/${process.pid}-${Date.now()}/` };  // свой префикс: тесты не трогают тексты стенда (platform/)
 type Prompt = LanguageModelV4CallOptions["prompt"];
 const userText = (p: Prompt) => {
   const m = [...p].reverse().find((x) => x.role === "user");
@@ -75,7 +75,7 @@ describe("user-space: пространство в сквозном потоке"
     await space.listen({ port: 0, host: "127.0.0.1" });
     spaceUrl = `http://127.0.0.1:${(space.server.address() as AddressInfo).port}`;
     closeSpace = () => space.close();
-    const blobs = new S3BlobStore({ bucket: s3.bucket, config: { endpoint: s3.endpoint, credentials: { accessKeyId: s3.accessKeyId, secretAccessKey: s3.secretAccessKey } } });
+    const blobs = new S3BlobStore({ bucket: s3.bucket, prefix: s3.prefix, config: { endpoint: s3.endpoint, credentials: { accessKeyId: s3.accessKeyId, secretAccessKey: s3.secretAccessKey } } });
     for (const [a, v] of [["harness", 1], ["supplier-monitor", 8]] as const) await blobs.putText(`blob://specs/${a}/${v}/instructions.md`, "test");
     rt = await createRuntime(
       {

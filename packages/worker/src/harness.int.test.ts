@@ -17,7 +17,7 @@ const env = {
   s3: process.env.MB_S3_ENDPOINT ?? "http://127.0.0.1:18333",
   vault: process.env.MB_VAULT_ADDR ?? "http://127.0.0.1:18200",
 };
-const s3 = { endpoint: env.s3, bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret" };
+const s3 = { endpoint: env.s3, bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret", prefix: `test/${process.pid}-${Date.now()}/` };  // свой префикс: тесты не трогают тексты стенда (platform/)
 
 type Prompt = LanguageModelV4CallOptions["prompt"];
 const lastMessage = (p: Prompt) => p[p.length - 1];
@@ -78,7 +78,7 @@ describe("harness: сквозной на стенде", () => {
       // Пользователь без доступа к ERP — для проверки набора инструментов по роли.
       c.users["user:7"] = { ...(c.users["user:7"] as NonNullable<(typeof c.users)[string]>), deniedTools: ["mcp:erp/stock.get", "mcp:erp/items.search"] };
     });
-    const blobs = new S3BlobStore({ bucket: s3.bucket, config: { endpoint: s3.endpoint, credentials: { accessKeyId: s3.accessKeyId, secretAccessKey: s3.secretAccessKey } } });
+    const blobs = new S3BlobStore({ bucket: s3.bucket, prefix: s3.prefix, config: { endpoint: s3.endpoint, credentials: { accessKeyId: s3.accessKeyId, secretAccessKey: s3.secretAccessKey } } });
     for (const [agent, versions] of [["harness", [1]], ["supplier-monitor", [7, 8]]] as const) {
       for (const v of versions) await blobs.putText(`blob://specs/${agent}/${v}/instructions.md`, `Ты агент ${agent}. Отвечай кратко.`);
     }

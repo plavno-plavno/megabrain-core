@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { Consumer, stringDeserializers } from "@platformatic/kafka";
 import { Agent } from "undici";
-import { ScriptedLanguageModel, webFetchTool, type ScriptedReply } from "@megabrain/activities";
+import { S3BlobStore, ScriptedLanguageModel, webFetchTool, type ScriptedReply } from "@megabrain/activities";
 import { AGENT_EVENTS_TOPIC, AgentEvent } from "@megabrain/contracts";
 import { startStub, type RunningStub } from "@megabrain/cortex-stub";
 import { decideApprovalUpdate, userMessageSignal } from "@megabrain/workflows";
@@ -16,7 +16,7 @@ import { createRuntime, type Runtime } from "./runtime.js";
 // Задачи 13.4–13.6 на стенде: события хода в mb.agent.events через исходящую очередь Redis и ретранслятор,
 // без содержимого и секретов; недоступная шина не останавливает ход.
 const BROKERS = ["127.0.0.1:19092"];
-const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret" };
+const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret", prefix: `test/${process.pid}-${Date.now()}/` };  // свой префикс: тесты не трогают тексты стенда (platform/)
 
 describe("agent-events: события агентов", () => {
   const tag = randomUUID().slice(0, 8);
@@ -51,6 +51,8 @@ describe("agent-events: события агентов", () => {
       else done(null, "127.0.0.1", 4);
     };
     stub = await startStub();
+    const blobs = new S3BlobStore({ bucket: s3.bucket, prefix: s3.prefix, config: { endpoint: s3.endpoint, credentials: { accessKeyId: s3.accessKeyId, secretAccessKey: s3.secretAccessKey } } });
+    for (const [a, v] of [["harness", 1], ["supplier-monitor", 8]] as const) await blobs.putText(`blob://specs/${a}/${v}/instructions.md`, "test");
     rt = await createRuntime(
       {
         temporalAddress: "127.0.0.1:7233",
