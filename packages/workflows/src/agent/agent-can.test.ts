@@ -170,3 +170,79 @@ describe("agent-spec: Смена версии агента", () => {
     }
   }, 120_000);
 });
+
+describe("agent-spec: Смена версии перед ходом harness'а", () => {
+  // Без заниженного порога Continue-As-New: перенос вызывает только смена действующей версии в cortex.
+  let current: number | null = 7;
+  let refuse = false;
+  let t: AgentTestEnv;
+  beforeAll(async () => {
+    t = await createAgentTestEnv({
+      model: () => reply("ok"),
+      currentAgentVersion: () => current,
+      onPrepare: (input, setup) => {
+        if (input.upgrade && refuse) throw ApplicationFailure.nonRetryable("cortex refused version", "CortexRefused");
+        return { ...setup, tools: input.version >= 8 ? [tool("mcp:erp/stock.get"), tool("mcp:erp/po.create")] : [tool("mcp:erp/stock.get")] };
+      },
+    });
+  }, 120_000);
+  afterAll(async () => t?.teardown());
+
+  const start = async (name: string, agentVersion = 7) => {
+    const workflowId = `harness/acme/user:${name}-${Date.now()}`;
+    const handle = await t.env.client.workflow.start("agentWorkflow", { taskQueue: t.taskQueue, workflowId, args: [runInput({ kind: "harness", task: undefined, agentVersion })] });
+    return { workflowId, handle };
+  };
+  const say = async (workflowId: string, text: string) => {
+    const before = t.modelCalls.length;
+    await t.env.client.workflow.getHandle(workflowId).signal(userMessageSignal, { clientMessageId: `${text}-${Date.now()}`, text });
+    await until(() => t.modelCalls.length > before);
+    return t.modelCalls.at(-1)?.request.tools.map((x) => x.key) ?? [];
+  };
+  const version = async (workflowId: string) => (await t.env.client.workflow.getHandle(workflowId).query(snapshotQuery)).agent.version;
+
+  it("agent-spec: Публикация между ходами — следующий ход уже на новой версии", async () => {
+    current = 7;
+    refuse = false;
+    const { workflowId } = await start("pub");
+    try {
+      expect(await say(workflowId, "до публикации")).not.toContain("mcp:erp/po.create");
+      current = 8;
+      expect(await say(workflowId, "после публикации")).toContain("mcp:erp/po.create");
+      expect(await version(workflowId)).toBe(8);
+      expect(t.prepareCalls.some((p) => p.version === 8 && p.upgrade === true)).toBe(true);
+    } finally {
+      await t.env.client.workflow.getHandle(workflowId).terminate().catch(() => undefined);
+    }
+  }, 120_000);
+
+  it("agent-spec: Откат — harness на версии 8 переходит на включённую прежнюю версию 7 с полномочиями на неё", async () => {
+    current = 8;
+    refuse = false;
+    const { workflowId } = await start("rollback", 8);
+    try {
+      expect(await say(workflowId, "на восьмой")).toContain("mcp:erp/po.create");
+      current = 7;
+      expect(await say(workflowId, "после отката")).not.toContain("mcp:erp/po.create");
+      expect(await version(workflowId)).toBe(7);
+      expect(t.prepareCalls.some((p) => p.version === 7 && p.upgrade === true)).toBe(true);
+    } finally {
+      await t.env.client.workflow.getHandle(workflowId).terminate().catch(() => undefined);
+    }
+  }, 120_000);
+
+  it("agent-spec: Отказ не повторяется на каждом ходу — один перенос, дальше ходы на прежней версии", async () => {
+    current = 7;
+    refuse = true;
+    const { workflowId } = await start("refuse-loop");
+    try {
+      await say(workflowId, "первый");
+      current = 8;
+      for (let i = 0; i < 4; i += 1) expect(await say(workflowId, `ход ${i}`)).not.toContain("mcp:erp/po.create");
+      expect(await version(workflowId)).toBe(7);
+      expect(await runCount(t, workflowId)).toBe(2);
+    } finally {
+      await t.env.client.workflow.getHandle(workflowId).terminate().catch(() => undefined);
+    }
+  }, 120_000);
+});

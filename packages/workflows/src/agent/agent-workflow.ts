@@ -13,6 +13,7 @@ import {
   isCancellation,
   log,
   makeContinueAsNewFunc,
+  patched,
   proxyActivities,
   setHandler,
   TimeoutFailure,
@@ -98,6 +99,9 @@ function sizeOf(value: unknown): number {
   return JSON.stringify(value).length;
 }
 
+/** Маркер версии кода: проверка версии агента перед ходом harness'а и переход на меньшую (откат). */
+const VERSION_SWITCH_PATCH = "harness-agent-version-switch";
+
 export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResult> {
   const info = workflowInfo();
   const workflowId = info.workflowId;
@@ -119,6 +123,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   const pending = new Map<string, PendingApproval>((c?.pending ?? []).map((p) => [p.requestId, p]));
   const decisions = new Map<string, "approved" | "rejected">();
   const agentVersion = c?.agentVersion ?? input.agentVersion;
+  /** Версия, в переходе на которую cortex отказал: к ней не возвращаемся до новой публикации (иначе перенос на каждом ходу). */
+  const versionRefused = c?.versionRefused;
 
   let cancelled: string | undefined;
   let scope: CancellationScope | undefined;
@@ -243,6 +249,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         if (queue.length === 0) {
           await continueAsNew();
         }
+        // Перед ходом: действующая версия агента сменилась (публикация или откат) — перенос, ход идёт уже на ней.
+        if (patched(VERSION_SWITCH_PATCH) && (await versionChanged())) await continueAsNew();
       } else if (queue.length === 0) {
         finalStatus = "completed";
         break;
@@ -594,18 +602,34 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     }
   }
 
-  async function continueAsNew(): Promise<never> {
-    await condition(allHandlersFinished);
-    // Новая опубликованная версия агента — только с полномочиями на неё (спека `agent-spec`, решение 5.3a).
-    let nextVersion = agentVersion;
+  /** Действующая версия агента отличается от закреплённой и в переходе на неё ещё не отказывали. Сбой cortex — «не сменилась». */
+  async function versionChanged(): Promise<boolean> {
     try {
       const current = await run.currentAgentVersion({ agentId: input.agentId });
-      if (current !== null && current > agentVersion) {
+      return current !== null && current !== agentVersion && current !== versionRefused;
+    } catch {
+      return false;
+    }
+  }
+
+  async function continueAsNew(): Promise<never> {
+    await condition(allHandlersFinished);
+    // Действующая версия агента — только с полномочиями на неё (спека `agent-spec`, решение 5.3a).
+    // Harness переходит и на меньшую версию: откат в cortex включает прежнюю версию; запуск фермы — только вверх.
+    let nextVersion = agentVersion;
+    let nextRefused = versionRefused;
+    let current: number | null = null;
+    try {
+      current = await run.currentAgentVersion({ agentId: input.agentId });
+      const switchTo = isHarness && patched(VERSION_SWITCH_PATCH) ? current !== null && current !== agentVersion && current !== versionRefused : current !== null && current > agentVersion;
+      if (switchTo && current !== null) {
         await run.prepareRun({ runId: input.runId, kind: input.kind, tenant: input.tenant, userId: input.userId, agentId: input.agentId, version: current, upgrade: true });
         nextVersion = current;
+        nextRefused = undefined;
       }
     } catch {
       nextVersion = agentVersion; // отказ или недоступность cortex — остаёмся на прежней версии
+      if (current !== null && current !== agentVersion) nextRefused = current;
     }
     const inline = sizeOf(messages) <= INLINE_TRANSCRIPT_BYTES;
     const transcriptRef = inline ? undefined : await run.storeTranscript({ runId: input.runId, messages });
@@ -622,6 +646,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       ...(turn ? { turn } : {}),
       pending: [...pending.values()],
       agentVersion: nextVersion,
+      ...(nextRefused !== undefined ? { versionRefused: nextRefused } : {}),
     };
     const next = makeContinueAsNewFunc<typeof agentWorkflow>(
       workflowInfo().targetWorkerDeploymentVersionChanged ? { initialVersioningBehavior: "AUTO_UPGRADE" } : {},

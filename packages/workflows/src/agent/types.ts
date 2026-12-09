@@ -121,6 +121,8 @@ export interface CarriedState {
   readonly turn?: TurnState;
   readonly pending: readonly PendingApproval[];
   readonly agentVersion: number;
+  /** Версия, в переходе на которую cortex отказал (не повторять, пока действующая не сменится). */
+  readonly versionRefused?: number;
 }
 
 export interface AgentRunInput {
