@@ -192,6 +192,29 @@ services:
       demo-hr:
         condition: service_healthy
 
+  # Samba AD DC: домен corp.local с оргструктурой тест-плана active-directory-sync (Москва/Продажи, Москва/ИТ,
+  # Казань/Продажи, Бухгалтерия; 12 сотрудников). LDAPS — ldaps://127.0.0.1:${DIRECTORY_LDAPS_PORT}, CA сертификата:
+  # docker compose exec directory cat /var/lib/samba/private/stand-tls/ca.pem. Запуск: docker compose --profile directory up -d.
+  directory:
+    profiles: ["directory"]
+    build: ./directory
+    hostname: dc
+    domainname: corp.local
+    # Samba пишет ACL каталогов в расширенные атрибуты — нужен SYS_ADMIN.
+    cap_add: ["SYS_ADMIN"]
+    environment:
+      DIRECTORY_ADMIN_PASSWORD: ${DIRECTORY_ADMIN_PASSWORD}
+      DIRECTORY_READER_PASSWORD: ${DIRECTORY_READER_PASSWORD}
+      DIRECTORY_USER_PASSWORD: ${DIRECTORY_USER_PASSWORD}
+    ports: ["127.0.0.1:${DIRECTORY_LDAPS_PORT}:636"]
+    volumes:
+      - directory-data:/var/lib/samba
+    healthcheck:
+      test: ["CMD-SHELL", "ldbsearch -H /var/lib/samba/private/sam.ldb -b 'OU=Service,DC=corp,DC=local' '(sAMAccountName=svc-megabrain)' dn | grep -q '^dn:'"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
   s3:
     image: chrislusf/seaweedfs:${SEAWEEDFS_VERSION}
     command: ["server", "-dir=/data", "-s3", "-s3.port=8333", "-s3.config=/etc/seaweedfs/s3.json", "-master.volumeSizeLimitMB=256"]
@@ -246,6 +269,7 @@ services:
 
 volumes:
   postgres-data:
+  directory-data:
   demo-db-data:
   demo-hr-data:
   redis-data:
