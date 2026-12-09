@@ -102,6 +102,15 @@ export const FilesDownload = z.object({
   path: z.string().min(1).max(1024),
 });
 
+// Диалоги пользователя (спека `client-gateway`, «Список и переключение диалогов»). Адресат — harness из токена.
+const conversationId = z.string().min(1).max(100);
+
+export const ConversationsList = z.object({ type: z.literal("conversations.list"), requestId });
+/** Текст диалога без переключения: текущего или архивного. */
+export const ConversationsRead = z.object({ type: z.literal("conversations.read"), requestId, conversationId });
+/** Сделать диалог текущим; без `conversationId` — начать новый. */
+export const ConversationsSwitch = z.object({ type: z.literal("conversations.switch"), requestId, conversationId: conversationId.optional() });
+
 export const ApprovalDecision = z.object({
   type: z.literal("approval.decision"),
   requestId: id,
@@ -150,6 +159,9 @@ export const ClientMessage = z.union([
   FilesUpload,
   FilesUploadConfirm,
   FilesDownload,
+  ConversationsList,
+  ConversationsRead,
+  ConversationsSwitch,
 ]);
 export type ClientMessage = z.infer<typeof ClientMessage>;
 
@@ -165,6 +177,9 @@ export const CLIENT_MESSAGE_TYPES = [
   "files.upload",
   "files.upload.confirm",
   "files.download",
+  "conversations.list",
+  "conversations.read",
+  "conversations.switch",
 ] as const;
 export type ClientMessageType = (typeof CLIENT_MESSAGE_TYPES)[number];
 
@@ -256,21 +271,27 @@ export const Notification = z.object({
   link: z.string().max(2000).optional(),
 });
 
+/** Harness переключил текущий диалог: устройство показывает его, текст — через `conversations.read`. */
+export const ConversationSwitched = z.object({
+  type: z.literal("conversation.switched"),
+  ...streamed,
+  conversationId,
+});
+
+/** Реплика диалога в виде для показа: только текст пользователя и ассистента. */
+const ShownMessage = z.object({
+  role: z.enum(["user", "assistant"]),
+  id: id,
+  text: text,
+  attachments: z.array(z.string().max(1024)).max(10).optional(),
+});
+
 /** Снимок диалога: отдаётся вместо пропуска, когда курсор клиента старше хранимого потока. */
 export const StreamSnapshot = z.object({
   type: z.literal("stream.snapshot"),
   /** Курсор, с которого продолжится поток после снимка. */
   cursor: Cursor,
-  messages: z
-    .array(
-      z.object({
-        role: z.enum(["user", "assistant"]),
-        id: id,
-        text: text,
-        attachments: z.array(z.string().max(1024)).max(10).optional(),
-      }),
-    )
-    .max(1000),
+  messages: z.array(ShownMessage).max(1000),
   pendingApprovals: z.array(ApprovalRequest.omit({ type: true, cursor: true })).max(100),
   tasks: z.array(TaskUpdate.omit({ type: true, cursor: true })).max(500),
 });
@@ -308,6 +329,23 @@ export const FilesUploadReady = z.object({
 export const FilesUploaded = z.object({ type: z.literal("files.uploaded"), requestId, file: SpaceFile });
 export const FilesDownloadReady = z.object({ type: z.literal("files.download.ready"), requestId, url: z.string().max(4096), expiresAt: z.string().max(40) });
 
+/** Диалог в списке: название по первой реплике, время последней реплики, число реплик. */
+export const ConversationSummary = z.object({
+  id: conversationId,
+  title: z.string().max(200),
+  updatedAt: z.string().max(40),
+  messageCount: z.number().int().nonnegative(),
+});
+export const ConversationsListing = z.object({
+  type: z.literal("conversations.listing"),
+  requestId,
+  currentId: conversationId,
+  /** Текущий диалог и архив, новые сверху. */
+  conversations: z.array(ConversationSummary).max(500),
+});
+export const ConversationsTranscript = z.object({ type: z.literal("conversations.transcript"), requestId, conversationId, messages: z.array(ShownMessage).max(1000) });
+export const ConversationsSwitched = z.object({ type: z.literal("conversations.switched"), requestId, conversationId, messages: z.array(ShownMessage).max(1000) });
+
 export const ErrorMessage = z.object({
   type: z.literal("error"),
   code: ErrorCode,
@@ -332,6 +370,10 @@ export const ServerMessage = z.discriminatedUnion("type", [
   FilesUploadReady,
   FilesUploaded,
   FilesDownloadReady,
+  ConversationSwitched,
+  ConversationsListing,
+  ConversationsTranscript,
+  ConversationsSwitched,
   ErrorMessage,
 ]);
 export type ServerMessage = z.infer<typeof ServerMessage>;
@@ -347,6 +389,7 @@ export const StreamEvent = z.discriminatedUnion("type", [
   ApprovalResolved,
   TaskUpdate,
   Notification,
+  ConversationSwitched,
 ]);
 export type StreamEvent = z.infer<typeof StreamEvent>;
 /** Событие до назначения курсора: его присваивает поток при публикации. */
@@ -367,6 +410,8 @@ export type FilesListing = z.infer<typeof FilesListing>;
 export type FilesUploadReady = z.infer<typeof FilesUploadReady>;
 export type FilesUploaded = z.infer<typeof FilesUploaded>;
 export type FilesDownloadReady = z.infer<typeof FilesDownloadReady>;
+export type ConversationSummary = z.infer<typeof ConversationSummary>;
+export type ShownMessage = z.infer<typeof ShownMessage>;
 
 /** Блок вложений в тексте реплики для модели; шлюз отделяет его при показе снимка диалога. */
 const ATTACH_OPEN = "\n\n<attachments>\n";
@@ -387,6 +432,26 @@ export function splitAttachments(content: string): { text: string; attachments?:
   return { text: content.slice(0, at), attachments };
 }
 
+/** Реплики диалога для показа: текст пользователя без блока вложений и непустые ответы ассистента, не больше 1000 последних. */
+export function toShownMessages(messages: readonly { role: string; content?: unknown }[]): ShownMessage[] {
+  const out = messages.flatMap((m, i): ShownMessage[] => {
+    if (typeof m.content !== "string") return [];
+    if (m.role === "user") {
+      const { text, attachments } = splitAttachments(m.content);
+      return [{ role: "user", id: `${i}`, text, ...(attachments ? { attachments } : {}) }];
+    }
+    return m.role === "assistant" && m.content ? [{ role: "assistant", id: `${i}`, text: m.content }] : [];
+  });
+  return out.slice(-1000);
+}
+
+/** Название диалога: первая реплика пользователя без вложений, в одну строку. */
+export function conversationTitle(messages: readonly { role: string; content?: unknown }[]): string {
+  const first = messages.find((m) => m.role === "user" && typeof m.content === "string");
+  const text = first ? splitAttachments(first.content as string).text.replace(/\s+/g, " ").trim() : "";
+  return text.length > 80 ? `${text.slice(0, 79)}…` : text;
+}
+
 const CLIENT_SCHEMAS: Record<ClientMessageType, z.ZodType<ClientMessage>> = {
   "client.hello": ClientHello,
   "user.message": UserMessage,
@@ -399,6 +464,9 @@ const CLIENT_SCHEMAS: Record<ClientMessageType, z.ZodType<ClientMessage>> = {
   "files.upload": FilesUpload,
   "files.upload.confirm": FilesUploadConfirm,
   "files.download": FilesDownload,
+  "conversations.list": ConversationsList,
+  "conversations.read": ConversationsRead,
+  "conversations.switch": ConversationsSwitch,
 };
 
 export type ParseClientMessageResult =

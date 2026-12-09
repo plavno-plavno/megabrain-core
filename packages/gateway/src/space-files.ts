@@ -29,6 +29,7 @@ const BINARY_TEXT_TYPES = /\.(pdf|docx|xlsx)$/i;
 
 /** Имя файла без пути и управляющих символов; пустое после очистки — ошибка. */
 export function safeFileName(name: string): string {
+  // eslint-disable-next-line no-control-regex -- управляющие символы и есть то, что вырезается
   const base = (name.split(/[\\/]/).pop() ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim();
   if (!base || base === "." || base === "..") throw new FilesError("invalid_message", "file name is empty");
   return base.slice(0, 255);

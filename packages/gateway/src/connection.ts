@@ -1,18 +1,17 @@
 import { randomUUID } from "node:crypto";
 import {
   parseClientMessage,
-  splitAttachments,
+  toShownMessages,
   type ClientMessage,
   type DeviceCall,
   type ErrorCode,
   type ServerMessage,
   type StreamEvent,
-  type StreamSnapshot,
 } from "@megabrain/contracts";
 import type { SessionTokenClaims } from "@megabrain/contracts/cortex";
 import type { DeviceBridge, PresenceRegistry, StreamHub } from "@megabrain/stream";
 import { harnessWorkflowId } from "@megabrain/workflows";
-import { ApprovalRejectedError, type RuntimePort } from "./runtime-port.js";
+import { ApprovalRejectedError, ConversationError, type RuntimePort } from "./runtime-port.js";
 import { FilesError, type FilesPort } from "./space-files.js";
 
 /** Транспорт одного соединения: отправить сообщение и закрыть. Под ним — WebSocket. */
@@ -130,6 +129,37 @@ export class ClientConnection {
       case "files.upload.confirm":
       case "files.download":
         return this.onFiles(m);
+      case "conversations.list":
+      case "conversations.read":
+      case "conversations.switch":
+        return this.onConversations(m);
+    }
+  }
+
+  /** Диалоги harness'а владельца (спека «Список и переключение диалогов»): ответ с тем же `requestId`. */
+  private async onConversations(m: Extract<ClientMessage, { type: `conversations.${string}` }>): Promise<void> {
+    try {
+      if (m.type === "conversations.list") {
+        const snap = await this.snapshotWhenReady();
+        if (!snap) {
+          this.error("unavailable", "personal agent is not provisioned yet", m.requestId);
+          return;
+        }
+        const currentId = snap.conversationId ?? "current";
+        const conversations = snap.conversations ?? [{ id: currentId, title: "", updatedAt: new Date().toISOString(), messageCount: toShownMessages(snap.messages).length }];
+        this.socket.send({ type: "conversations.listing", requestId: m.requestId, currentId, conversations: conversations.slice(0, 500) });
+        return;
+      }
+      if (m.type === "conversations.read") {
+        const r = await this.deps.runtime.conversation(this.tenant, this.userId, { kind: "read", conversationId: m.conversationId });
+        this.socket.send({ type: "conversations.transcript", requestId: m.requestId, conversationId: r.conversationId, messages: [...r.messages] });
+        return;
+      }
+      const r = await this.deps.runtime.conversation(this.tenant, this.userId, { kind: "switch", ...(m.conversationId ? { conversationId: m.conversationId } : {}) });
+      this.socket.send({ type: "conversations.switched", requestId: m.requestId, conversationId: r.conversationId, messages: [...r.messages] });
+    } catch (e) {
+      if (e instanceof ConversationError) this.error(e.code, e.message, m.requestId);
+      else this.error("internal", e instanceof Error ? e.message : "internal error", m.requestId);
     }
   }
 
@@ -227,13 +257,7 @@ export class ClientConnection {
       this.socket.send({
         type: "stream.snapshot",
         cursor: last ?? "0-0",
-        messages: (snap?.messages ?? []).flatMap((m, i): StreamSnapshot["messages"] => {
-          if (m.role === "user") {
-            const { text, attachments } = splitAttachments(m.content);
-            return [{ role: m.role, id: `${i}`, text, ...(attachments ? { attachments } : {}) }];
-          }
-          return m.role === "assistant" && m.content ? [{ role: m.role, id: `${i}`, text: m.content }] : [];
-        }),
+        messages: toShownMessages(snap?.messages ?? []),
         pendingApprovals: (snap?.pendingApprovals ?? []).map((p) => ({ requestId: p.requestId, tool: p.tool, args: p.args, runId: this.harnessId, scope: p.scope })),
         tasks: [],
       });

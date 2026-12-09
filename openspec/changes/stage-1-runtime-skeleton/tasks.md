@@ -167,3 +167,10 @@
 - [x] 15.3 Harness: вложения в тексте реплики для модели, карточка артефакта; проверка: тест workflow в `agent-lifecycle.test.ts`
 - [x] 15.4 Space: `space.read` двоичного файла отдаёт `.derived/{путь}.txt`; dev-stack подключает файлы к шлюзу
 - [ ] 15.5 Сквозной прогон на стенде с клиентом: загрузка PDF, вопрос по нему, скачивание артефакта
+
+## 16. Несколько диалогов
+
+- [x] 16.1 Протокол: `conversations.list`, `conversations.read`, `conversations.switch` и ответы, событие потока `conversation.switched`; проверка: `protocol.test.ts`
+- [x] 16.2 Harness: текущий диалог и архив, Update `switchConversation` и `readConversation`, перенос через Continue-As-New; проверка: `agent-conversations.test.ts`
+- [x] 16.3 Шлюз: обработка `conversations.*` через Temporal; проверка: `gateway/src/conversations.test.ts`
+- [ ] 16.4 Сквозной прогон на стенде с клиентом: новый диалог, возврат к прежнему, второе устройство

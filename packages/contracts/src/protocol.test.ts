@@ -508,3 +508,42 @@ describe("client-gateway: Файлы пространства в клиенте 
     expect(ok.success).toBe(true);
   });
 });
+
+describe("client-gateway: Список и переключение диалогов — сообщения", () => {
+  it("conversations.* и conversation.switched проходят схему", async () => {
+    const { parseClientMessage, ServerMessage, StreamEvent } = await import("./protocol.js");
+    for (const m of [
+      { type: "conversations.list", requestId: "r1" },
+      { type: "conversations.read", requestId: "r2", conversationId: "c-1" },
+      { type: "conversations.switch", requestId: "r3", conversationId: "c-1" },
+      { type: "conversations.switch", requestId: "r4" },
+    ]) {
+      expect(parseClientMessage(JSON.stringify(m))).toMatchObject({ ok: true });
+    }
+    for (const m of [
+      { type: "conversations.listing", requestId: "r1", currentId: "c-2", conversations: [{ id: "c-1", title: "Остаток", updatedAt: "2026-12-09T10:00:00.000Z", messageCount: 2 }] },
+      { type: "conversations.transcript", requestId: "r2", conversationId: "c-1", messages: [{ role: "user", id: "0", text: "Остаток" }] },
+      { type: "conversations.switched", requestId: "r3", conversationId: "c-1", messages: [] },
+    ]) {
+      expect(ServerMessage.safeParse(m).success, m.type).toBe(true);
+    }
+    expect(StreamEvent.safeParse({ type: "conversation.switched", cursor: "1-0", conversationId: "c-1" }).success).toBe(true);
+  });
+
+  it("toShownMessages и conversationTitle — текст без вложений и служебных сообщений", async () => {
+    const { conversationTitle, toShownMessages, withAttachments } = await import("./protocol.js");
+    const messages = [
+      { role: "user", content: withAttachments("Что в   договоре?", ["inbox/a.pdf"]) },
+      { role: "assistant", content: "", toolCalls: [] },
+      { role: "tool", toolCallId: "c", tool: "space.read", output: {} },
+      { role: "assistant", content: "Срок — 30 дней." },
+    ];
+    expect(toShownMessages(messages)).toEqual([
+      { role: "user", id: "0", text: "Что в   договоре?", attachments: ["inbox/a.pdf"] },
+      { role: "assistant", id: "3", text: "Срок — 30 дней." },
+    ]);
+    expect(conversationTitle(messages)).toBe("Что в договоре?");
+    expect(conversationTitle([{ role: "user", content: "x".repeat(100) }])).toHaveLength(80);
+    expect(conversationTitle([])).toBe("");
+  });
+});

@@ -3,13 +3,16 @@ import {
   cancelSignal,
   decideApprovalUpdate,
   harnessWorkflowId,
+  readConversationUpdate,
   snapshotQuery,
+  switchConversationUpdate,
   userMessageSignal,
   type ApprovalDecisionAck,
   type ApprovalDecisionInput,
+  type ConversationResult,
   type RunSnapshot,
 } from "@megabrain/workflows";
-import { ApprovalRejectedError, type RuntimePort } from "./runtime-port.js";
+import { ApprovalRejectedError, ConversationError, type RuntimePort } from "./runtime-port.js";
 
 export const pauseSignalName = "pause";
 
@@ -39,6 +42,32 @@ export class TemporalRuntime implements RuntimePort {
     } catch (e) {
       if (e instanceof WorkflowUpdateFailedError || e instanceof WorkflowNotFoundError) throw new ApprovalRejectedError((e as Error).message);
       throw e;
+    }
+  }
+
+  async conversation(
+    tenant: string,
+    userId: string,
+    action: { kind: "switch"; conversationId?: string } | { kind: "read"; conversationId: string },
+  ): Promise<ConversationResult> {
+    const handle = this.client.workflow.getHandle(harnessWorkflowId(tenant, userId));
+    try {
+      // Переключение пишет диалог в хранилище: ждём дольше, чем решение по согласованию.
+      return await this.client.connection.withDeadline(Date.now() + this.updateTimeoutMs * 3, () =>
+        action.kind === "switch"
+          ? handle.executeUpdate(switchConversationUpdate, { args: [{ userId, ...(action.conversationId ? { conversationId: action.conversationId } : {}) }] })
+          : handle.executeUpdate(readConversationUpdate, { args: [{ userId, conversationId: action.conversationId }] }),
+      );
+    } catch (e) {
+      if (e instanceof WorkflowNotFoundError) throw new ConversationError("unavailable", "personal agent is not provisioned yet");
+      if (e instanceof WorkflowUpdateFailedError) {
+        // Валидатор workflow начинает отказ с кода: «conflict: …», «not_found: …», «forbidden: …».
+        const msg = (e.cause as Error | undefined)?.message ?? e.message;
+        const m = /^(conflict|not_found|forbidden): (.*)$/s.exec(msg);
+        if (m) throw new ConversationError(m[1] as "conflict" | "not_found" | "forbidden", m[2] as string);
+        throw new ConversationError("unavailable", "conversation storage is unavailable, retry");
+      }
+      throw new ConversationError("timeout", "the personal agent did not answer in time, retry");
     }
   }
 

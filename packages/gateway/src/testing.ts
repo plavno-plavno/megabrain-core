@@ -5,8 +5,8 @@ import { TokenVerifier } from "@megabrain/auth";
 import type { ServerMessage } from "@megabrain/contracts";
 import { startStub, type RunningStub, type StubConfig } from "@megabrain/cortex-stub";
 import { DeviceBridge, DeviceRevocations, PresenceRegistry, RedisStreamPort, StreamHub } from "@megabrain/stream";
-import type { ApprovalDecisionAck, ApprovalDecisionInput, RunSnapshot } from "@megabrain/workflows";
-import { ApprovalRejectedError, type RuntimePort } from "./runtime-port.js";
+import type { ApprovalDecisionAck, ApprovalDecisionInput, ConversationResult, RunSnapshot } from "@megabrain/workflows";
+import { ApprovalRejectedError, ConversationError, type RuntimePort } from "./runtime-port.js";
 import { startGateway, type Gateway } from "./server.js";
 
 /** Поддельный исполняющий контур: запоминает вызовы, ответы задаются в тесте. */
@@ -41,6 +41,15 @@ export class FakeRuntime implements RuntimePort {
   }
   async snapshot() {
     return this.snapshotValue;
+  }
+  readonly conversationCalls: { userId: string; action: unknown }[] = [];
+  /** Ответ на операцию с диалогом; без него — `not_found`. */
+  conversationResult: ConversationResult | ConversationError | undefined;
+  async conversation(_tenant: string, userId: string, action: { kind: "switch"; conversationId?: string } | { kind: "read"; conversationId: string }) {
+    this.conversationCalls.push({ userId, action });
+    const r = this.conversationResult ?? new ConversationError("not_found", "unknown conversation");
+    if (r instanceof ConversationError) throw r;
+    return r;
   }
   async completeDeviceCall(workflowId: string, activityId: string, result: unknown) {
     this.completed.push({ workflowId, activityId, result });

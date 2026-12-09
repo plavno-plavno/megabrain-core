@@ -125,6 +125,18 @@ export interface CarriedState {
   readonly agentVersion: number;
   /** Версия, в переходе на которую cortex отказал (не повторять, пока действующая не сменится). */
   readonly versionRefused?: number;
+  /** Текущий диалог harness'а и архив прежних (спека `harness`, «Несколько диалогов пользователя»). */
+  readonly conversation?: { readonly id: string; readonly updatedMs: number };
+  readonly archive?: readonly ArchivedConversation[];
+}
+
+/** Диалог в архиве harness'а: текст лежит в хранилище по ссылке. */
+export interface ArchivedConversation {
+  readonly id: string;
+  readonly title: string;
+  readonly updatedAt: string;
+  readonly messageCount: number;
+  readonly ref: string;
 }
 
 export interface AgentRunInput {

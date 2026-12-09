@@ -1,4 +1,5 @@
 import { defineQuery, defineSignal, defineUpdate } from "@temporalio/workflow";
+import type { ShownMessage } from "@megabrain/contracts";
 import type { ApprovalScope, ChatMessageData, PendingApproval, RunStatus, UsageData } from "./types.js";
 
 /** Реплика пользователя в harness (спека `client-gateway`, «Маршрутизация только в свой harness»). */
@@ -26,6 +27,25 @@ export const permissionsChangedSignal = defineSignal<[{ eventId: string }]>("per
 /** «Будильник» при выводе старой версии воркеров (design, решение 13). */
 export const wakeSignal = defineSignal("wake");
 
+/** Диалог в списке (спека `harness`, «Несколько диалогов пользователя»). */
+export interface ConversationInfo {
+  readonly id: string;
+  readonly title: string;
+  readonly updatedAt: string;
+  readonly messageCount: number;
+}
+export interface ConversationResult {
+  readonly conversationId: string;
+  readonly messages: readonly ShownMessage[];
+}
+/**
+ * Сделать диалог текущим; без `conversationId` — начать новый. Только в простое harness'а.
+ * Отказ валидатора начинается с кода: `forbidden:`, `conflict:`, `not_found:`.
+ */
+export const switchConversationUpdate = defineUpdate<ConversationResult, [{ userId: string; conversationId?: string }]>("switchConversation");
+/** Текст диалога (текущего или архивного) без переключения. */
+export const readConversationUpdate = defineUpdate<ConversationResult, [{ userId: string; conversationId: string }]>("readConversation");
+
 export interface RunSnapshot {
   /** `false`, пока новый отрезок загружает диалог и готовится: снимок ещё неполный, его нужно запросить позже. */
   readonly ready: boolean;
@@ -34,6 +54,9 @@ export interface RunSnapshot {
   readonly messages: readonly ChatMessageData[];
   readonly pendingApprovals: readonly PendingApproval[];
   readonly usage: UsageData;
+  /** Текущий диалог harness'а и список: текущий и архив, новые сверху. */
+  readonly conversationId?: string;
+  readonly conversations?: readonly ConversationInfo[];
 }
 /** Итог запуска агента фермы, отправленный harness'у владельца (спека `harness`, «Результат фермы возвращается в harness»). */
 export interface TaskResult {

@@ -17,17 +17,20 @@ import {
   proxyActivities,
   setHandler,
   TimeoutFailure,
+  uuid4,
   workflowInfo,
   type ActivityOptions,
 } from "@temporalio/workflow";
 import type { AgentEvent, StreamEventDraft } from "@megabrain/contracts";
-import { routeTool, withAttachments } from "@megabrain/contracts";
+import { conversationTitle, routeTool, toShownMessages, withAttachments } from "@megabrain/contracts";
 import { QUEUE_ACTIVITY_OPTIONS, toolActivity, toolTaskQueue } from "./dispatch.js";
 import {
   cancelSignal,
   decideApprovalUpdate,
   permissionsChangedSignal,
+  readConversationUpdate,
   snapshotQuery,
+  switchConversationUpdate,
   taskResultSignal,
   userMessageSignal,
   wakeSignal,
@@ -38,6 +41,7 @@ import {
 import { onceSessionExpired, planApproval } from "./policy.js";
 import type {
   AgentRunInput,
+  ArchivedConversation,
   AgentRunResult,
   CallState,
   CarriedState,
@@ -83,6 +87,8 @@ const notifier = proxyActivities<{
 
 /** Диалог больше этого размера переносится через Continue-As-New ссылкой (лимит payload — 2 МБ). */
 const INLINE_TRANSCRIPT_BYTES = 256 * 1024;
+/** Сколько прежних диалогов хранит архив harness'а. */
+const MAX_ARCHIVED_CONVERSATIONS = 200;
 const ZERO: UsageData = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
 
 const AUTO_CLASSIFIER_SCHEMA = {
@@ -126,6 +132,11 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   const agentVersion = c?.agentVersion ?? input.agentVersion;
   /** Версия, в переходе на которую cortex отказал: к ней не возвращаемся до новой публикации (иначе перенос на каждом ходу). */
   const versionRefused = c?.versionRefused;
+  // Текущий диалог и архив прежних (спека `harness`, «Несколько диалогов пользователя»).
+  let conversationId = c?.conversation?.id ?? `c-${info.runId.slice(0, 8)}`;
+  let conversationUpdatedMs = c?.conversation?.updatedMs ?? Date.now();
+  let archive: ArchivedConversation[] = [...(c?.archive ?? [])];
+  let switching = false;
 
   let cancelled: string | undefined;
   let scope: CancellationScope | undefined;
@@ -142,6 +153,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     seenMessageIds.add(m.clientMessageId);
     queue.push(m);
     lastUserActivityMs = Date.now();
+    conversationUpdatedMs = lastUserActivityMs;
   });
   setHandler(cancelSignal, ({ reason }) => {
     cancelled = reason ?? "cancelled";
@@ -182,7 +194,67 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     messages,
     pendingApprovals: [...pending.values()],
     usage,
+    conversationId,
+    conversations: [
+      { id: conversationId, title: conversationTitle(messages), updatedAt: new Date(conversationUpdatedMs).toISOString(), messageCount: toShownMessages(messages).length },
+      ...archive.map(({ ref: _ref, ...a }) => a),
+    ],
   }));
+  const checkOwner = (userId: string): void => {
+    if (userId !== input.userId) throw new Error("forbidden: conversations are available only to their owner");
+  };
+  setHandler(
+    switchConversationUpdate,
+    async ({ conversationId: target }) => {
+      switching = true;
+      try {
+        const shown = toShownMessages(messages).length;
+        if (target === conversationId || (target === undefined && shown === 0)) return { conversationId, messages: toShownMessages(messages) };
+        const entry = target === undefined ? undefined : archive.find((a) => a.id === target);
+        // Сначала читается выбранный диалог: сбой хранилища не трогает текущий.
+        const loaded = entry ? await run.loadTranscript({ ref: entry.ref }) : [];
+        const rest = archive.filter((a) => a.id !== target && a.id !== conversationId);
+        if (shown > 0) {
+          const ref = await run.storeTranscript({ runId: `${input.runId}/conversations/${conversationId}`, messages });
+          const left: ArchivedConversation = { id: conversationId, title: conversationTitle(messages), updatedAt: new Date(conversationUpdatedMs).toISOString(), messageCount: shown, ref };
+          archive = [left, ...rest].slice(0, MAX_ARCHIVED_CONVERSATIONS);
+        } else {
+          archive = rest;
+        }
+        messages = loaded;
+        conversationId = entry ? entry.id : `c-${uuid4()}`;
+        conversationUpdatedMs = entry ? Date.parse(entry.updatedAt) || Date.now() : Date.now();
+        await publish([{ type: "conversation.switched", conversationId }]);
+        return { conversationId, messages: toShownMessages(messages) };
+      } finally {
+        switching = false;
+      }
+    },
+    {
+      validator: ({ userId, conversationId: target }) => {
+        checkOwner(userId);
+        if (!isHarness) throw new Error("conflict: only the personal agent has conversations");
+        if (!ready || switching || turn !== undefined || queue.length > 0 || pending.size > 0 || taskResults.length > 0) {
+          throw new Error("conflict: the assistant is busy, wait for the answer");
+        }
+        if (target !== undefined && target !== conversationId && !archive.some((a) => a.id === target)) throw new Error("not_found: unknown conversation");
+      },
+    },
+  );
+  setHandler(
+    readConversationUpdate,
+    async ({ conversationId: target }) => {
+      if (target === conversationId) return { conversationId, messages: toShownMessages(messages) };
+      const entry = archive.find((a) => a.id === target) as ArchivedConversation;
+      return { conversationId: target, messages: toShownMessages(await run.loadTranscript({ ref: entry.ref })) };
+    },
+    {
+      validator: ({ userId, conversationId: target }) => {
+        checkOwner(userId);
+        if (target !== conversationId && !archive.some((a) => a.id === target)) throw new Error("not_found: unknown conversation");
+      },
+    },
+  );
 
   // Обработчики уже зарегистрированы: загрузку диалога из хранилища можно ждать.
   if (c?.transcriptRef) messages = [...(await run.loadTranscript({ ref: c.transcriptRef })), ...messages];
@@ -241,7 +313,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     if (!turn) {
       if (isHarness) {
         status = "idle";
-        await condition(() => queue.length > 0 || taskResults.length > 0 || cancelled !== undefined || needsContinueAsNew());
+        await condition(() => !switching && (queue.length > 0 || taskResults.length > 0 || cancelled !== undefined || needsContinueAsNew()));
         if (cancelled) continue;
         if (taskResults.length > 0) {
           await deliverTaskResults();
@@ -649,6 +721,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       pending: [...pending.values()],
       agentVersion: nextVersion,
       ...(nextRefused !== undefined ? { versionRefused: nextRefused } : {}),
+      conversation: { id: conversationId, updatedMs: conversationUpdatedMs },
+      ...(archive.length > 0 ? { archive } : {}),
     };
     const next = makeContinueAsNewFunc<typeof agentWorkflow>(
       workflowInfo().targetWorkerDeploymentVersionChanged ? { initialVersioningBehavior: "AUTO_UPGRADE" } : {},

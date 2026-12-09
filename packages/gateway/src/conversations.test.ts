@@ -1,0 +1,63 @@
+import { describe, expect, it } from "vitest";
+import type { ServerMessage } from "@megabrain/contracts";
+import type { SessionTokenClaims } from "@megabrain/contracts/cortex";
+import type { RunSnapshot } from "@megabrain/workflows";
+import { ClientConnection, type ConnectionDeps } from "./connection.js";
+import { ConversationError } from "./runtime-port.js";
+import { FakeRuntime } from "./testing.js";
+
+const claims = { tenant: "acme", sub: "user:2", exp: Math.floor(Date.now() / 1000) + 3600 } as unknown as SessionTokenClaims;
+
+function connect(runtime: FakeRuntime) {
+  const sent: ServerMessage[] = [];
+  const conn = new ClientConnection({ send: (m) => sent.push(m), close: () => undefined }, claims, { runtime, gatewayId: "gw" } as unknown as ConnectionDeps);
+  return { conn, sent };
+}
+
+const snapshot = (over: Partial<RunSnapshot> = {}): RunSnapshot => ({
+  ready: true,
+  status: "idle",
+  agent: { id: "harness", version: 1 },
+  messages: [],
+  pendingApprovals: [],
+  usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+  ...over,
+});
+
+describe("client-gateway: Список и переключение диалогов", () => {
+  it("client-gateway: Список диалогов — текущий и архив из harness'а пользователя", async () => {
+    const runtime = new FakeRuntime();
+    const conversations = [
+      { id: "c-2", title: "Курс евро", updatedAt: "2026-12-09T10:00:00.000Z", messageCount: 2 },
+      { id: "c-1", title: "Остаток болтов", updatedAt: "2026-12-08T10:00:00.000Z", messageCount: 4 },
+    ];
+    runtime.snapshotValue = snapshot({ conversationId: "c-2", conversations });
+    const { conn, sent } = connect(runtime);
+    await conn.onMessage(JSON.stringify({ type: "conversations.list", requestId: "r1" }));
+    expect(sent).toEqual([{ type: "conversations.listing", requestId: "r1", currentId: "c-2", conversations }]);
+    await conn.dispose();
+  });
+
+  it("client-gateway: Переключение видят все устройства — ответ с текстом диалога, адресат из токена", async () => {
+    const runtime = new FakeRuntime();
+    runtime.conversationResult = { conversationId: "c-1", messages: [{ role: "user", id: "0", text: "Остаток болтов" }] };
+    const { conn, sent } = connect(runtime);
+    await conn.onMessage(JSON.stringify({ type: "conversations.switch", requestId: "r2", conversationId: "c-1" }));
+    expect(runtime.conversationCalls).toEqual([{ userId: "user:2", action: { kind: "switch", conversationId: "c-1" } }]);
+    expect(sent).toEqual([{ type: "conversations.switched", requestId: "r2", conversationId: "c-1", messages: [{ role: "user", id: "0", text: "Остаток болтов" }] }]);
+    await conn.onMessage(JSON.stringify({ type: "conversations.read", requestId: "r3", conversationId: "c-1" }));
+    expect(sent[1]).toMatchObject({ type: "conversations.transcript", requestId: "r3", conversationId: "c-1" });
+    await conn.dispose();
+  });
+
+  it("client-gateway: Неизвестный диалог — error not_found с ref = requestId; занятый harness — conflict", async () => {
+    const runtime = new FakeRuntime();
+    const { conn, sent } = connect(runtime);
+    await conn.onMessage(JSON.stringify({ type: "conversations.switch", requestId: "r4", conversationId: "c-none" }));
+    expect(sent[0]).toEqual({ type: "error", code: "not_found", message: "unknown conversation", ref: "r4" });
+    runtime.conversationResult = new ConversationError("conflict", "the assistant is busy, wait for the answer");
+    await conn.onMessage(JSON.stringify({ type: "conversations.switch", requestId: "r5" }));
+    expect(sent[1]).toMatchObject({ type: "error", code: "conflict", ref: "r5" });
+    await conn.dispose();
+  });
+});
