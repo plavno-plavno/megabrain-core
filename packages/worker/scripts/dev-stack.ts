@@ -21,6 +21,7 @@ import { TokenVerifier } from "@megabrain/auth";
 import { startStub } from "@megabrain/cortex-stub";
 import { startGateway, TemporalRuntime } from "@megabrain/gateway";
 import { DEVICE_REVOKED_CHANNEL, DeviceRevocations, StreamHub } from "@megabrain/stream";
+import { buildSpaceServer, migrate as migrateSpace, ObjectStore, SpaceDb } from "@megabrain/space";
 import { startCortexEventsConsumer } from "../dist/cortex-events.js";
 import { createRuntime } from "../dist/runtime.js";
 
@@ -54,6 +55,19 @@ if (!real) await blobs.putText("blob://specs/harness/1/instructions.md", HARNESS
 const mcpConnections = real ? await cortexConnections() : [];
 if (real) console.log(`cortex: mcp connections ${mcpConnections.join(", ") || "none"}`);
 
+// Пространство пользователя (Space-сервис): без него space.read, space.save_artifact и вложения недоступны агентам.
+// Учётные записи базы — стендовые (infra/stand), те же, что в интеграционных тестах.
+await migrateSpace(process.env.MB_SPACE_ADMIN_DB ?? "postgres://temporal:temporal@127.0.0.1:15432/megabrain");
+const space = buildSpaceServer({
+  db: new SpaceDb(process.env.MB_SPACE_DB ?? "postgres://megabrain_space:megabrain_space@127.0.0.1:15432/megabrain"),
+  objects: new ObjectStore({ bucket: s3.bucket, config: { endpoint: s3.endpoint, credentials: { accessKeyId: s3.accessKeyId, secretAccessKey: s3.secretAccessKey } } }),
+  verifier: new TokenVerifier({ cortexUrl: stub ? stub.baseUrl : cortexUrl }),
+  technicalTokens: [stub ? stub.technicalToken : runtimeToken!],
+});
+await space.listen({ port: Number(process.env.MB_SPACE_PORT ?? 18480), host: "127.0.0.1" });
+const spaceUrl = `http://127.0.0.1:${Number(process.env.MB_SPACE_PORT ?? 18480)}`;
+console.log(`space: ${spaceUrl}`);
+
 const rt = await createRuntime({
   temporalAddress: "127.0.0.1:7233",
   namespace: "acme",
@@ -70,6 +84,7 @@ const rt = await createRuntime({
   farmTaskQueue: "farm-dev",
   unversioned: true,
   smtp: { host: "127.0.0.1", port: 11025, from: "megabrain@example.com" },
+  spaceUrl,
 });
 void rt.run();
 

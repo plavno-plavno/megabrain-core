@@ -111,12 +111,17 @@
   "name": "create_order",
   "type": "postgres-sql",
   "source": "erp-write",
-  "description": "Создать новый заказ клиента на один товар по текущей цене. Возвращает номер заказа и сумму.",
+  "description": "Создать новый заказ клиента на один товар по текущей цене. Клиент задаётся ИНН и названием: заказ создаётся, только если они относятся к одному клиенту. Возвращает номер заказа, клиента и сумму; пустой результат — клиент или товар не найдены.",
   "parameters": [
     {
-      "name": "customer_id",
-      "type": "integer",
-      "description": "Идентификатор клиента (customers.id)."
+      "name": "customer_inn",
+      "type": "string",
+      "description": "ИНН клиента (customers.inn)."
+    },
+    {
+      "name": "customer_name",
+      "type": "string",
+      "description": "Название клиента, как в базе (например, ООО «Ромашка»); достаточно части названия."
     },
     {
       "name": "sku",
@@ -129,7 +134,7 @@
       "description": "Количество, больше нуля."
     }
   ],
-  "statement": "WITH p AS (SELECT sku, price FROM erp.products WHERE sku = $2), o AS (INSERT INTO erp.orders (customer_id, status, total) SELECT $1, 'new', p.price * $3 FROM p RETURNING id, total) INSERT INTO erp.order_lines (order_id, sku, qty, price) SELECT o.id, p.sku, $3, p.price FROM o, p RETURNING order_id, sku, qty, price, qty * price AS amount;"
+  "statement": "WITH c AS (SELECT id, name, inn FROM erp.customers WHERE inn = $1 AND position(lower($2) in lower(name)) > 0), p AS (SELECT sku, price FROM erp.products WHERE sku = $3), o AS (INSERT INTO erp.orders (customer_id, status, total) SELECT c.id, 'new', p.price * $4 FROM c, p WHERE $4 > 0 RETURNING id, customer_id, total), l AS (INSERT INTO erp.order_lines (order_id, sku, qty, price) SELECT o.id, p.sku, $4, p.price FROM o, p RETURNING order_id, sku, qty, price) SELECT l.order_id, c.name AS customer, c.inn, l.sku, l.qty, l.price, l.qty * l.price AS amount FROM l, c;"
 }
 ---
 {
