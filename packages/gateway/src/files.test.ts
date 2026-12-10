@@ -24,6 +24,7 @@ function fakeFiles(): FilesPort & { calls: unknown[][] } {
     confirmUpload: async (...a) => (calls.push(["confirm", ...a]), file),
     downloadUrl: async (...a) => (calls.push(["download", ...a]), { url: "http://s3/get", expiresAt: "2026-12-09T10:05:00.000Z" }),
     deleteFile: async (...a) => void calls.push(["delete", ...a]),
+    writeFile: async (...a) => (calls.push(["write", ...a]), file),
   };
 }
 
@@ -234,18 +235,22 @@ describe("SpaceFiles", () => {
     const conn = new ClientConnection({ send: (m) => sent.push(m), close: () => undefined }, claims, deps);
 
     await conn.onMessage(JSON.stringify({ type: "files.upload", requestId: "r-up", spaceId: "spc_1", name: "a.txt", size: 2 }));
+    await conn.onMessage(JSON.stringify({ type: "files.write", requestId: "r-wr", spaceId: "spc_1", path: "docs/a.md", content: "hi" }));
     await conn.onMessage(JSON.stringify({ type: "artifacts.pin", requestId: "r-pin", spaceId: "spc_1", artifactId: "art-1", pinned: true }));
     expect(sent).toEqual([
       { type: "error", code: "forbidden", message: "viewer role is read-only", ref: "r-up" },
+      { type: "error", code: "forbidden", message: "viewer role is read-only", ref: "r-wr" },
       { type: "error", code: "forbidden", message: "viewer role is read-only", ref: "r-pin" },
     ]);
 
     await conn.onMessage(JSON.stringify({ type: "files.list", requestId: "r-list", spaceId: "spc_1" }));
-    expect(sent[2]).toEqual({ type: "files.listing", requestId: "r-list", files: [file] });
+    expect(sent[3]).toEqual({ type: "files.listing", requestId: "r-list", files: [file] });
 
     role = "editor";
+    await conn.onMessage(JSON.stringify({ type: "files.write", requestId: "r-wr-ok", spaceId: "spc_1", path: "docs/a.md", content: "hi", mediaType: "text/markdown" }));
+    expect(sent[4]).toEqual({ type: "files.written", requestId: "r-wr-ok", file });
     await conn.onMessage(JSON.stringify({ type: "artifacts.pin", requestId: "r-pin-ok", spaceId: "spc_1", artifactId: "art-1", pinned: true, tags: ["q4"] }));
-    expect(sent[3]).toEqual({
+    expect(sent[5]).toEqual({
       type: "artifact.pinned",
       requestId: "r-pin-ok",
       spaceId: "spc_1",
@@ -256,5 +261,27 @@ describe("SpaceFiles", () => {
       tags: ["q4"],
     });
     await conn.dispose();
+  });
+
+  it("SpaceFiles.writeFile отправляет POST /v1/files/write со spaceToken и проверяет раздел", async () => {
+    const calls: { url: string; auth: string; body?: unknown }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      const headers = init?.headers as Record<string, string>;
+      calls.push({ url: String(url), auth: headers.authorization ?? "", body: init?.body ? JSON.parse(init.body as string) : undefined });
+      return ok(file);
+    });
+    const sf = new SpaceFiles("http://space", async () => "harness-tok", {
+      spaceToken: async (_tenant, spaceId, userId) => `space-tok:${spaceId}:${userId}`,
+    });
+    await expect(sf.writeFile("acme", "user:2", { path: ".derived/bad.txt", content: "x", spaceId: "spc_1" })).rejects.toMatchObject({ code: "invalid_message" });
+    const written = await sf.writeFile("acme", "user:2", { path: "docs/plan.md", content: "# План", mediaType: "text/markdown", spaceId: "spc_1" });
+    expect(written).toEqual(file);
+    expect(calls).toEqual([
+      {
+        url: "http://space/v1/files/write",
+        auth: "Bearer space-tok:spc_1:user:2",
+        body: { path: "docs/plan.md", content: "# План", mediaType: "text/markdown", sources: [] },
+      },
+    ]);
   });
 });

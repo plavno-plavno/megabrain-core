@@ -480,6 +480,7 @@ describe("client-gateway: Файлы пространства в клиенте 
       { type: "files.upload", requestId: "r2", name: "a.pdf", size: 10, mediaType: "application/pdf" },
       { type: "files.upload.confirm", requestId: "r3", uploadId: "u", size: 10, sha256: "a".repeat(64), text: "x" },
       { type: "files.download", requestId: "r4", path: "artifacts/x/y/report.md" },
+      { type: "files.write", requestId: "r4w", path: "docs/plan.md", content: "# План", mediaType: "text/markdown", spaceId: "spc_1" },
       { type: "files.delete", requestId: "r5", path: "inbox/a.pdf" },
       { type: "user.message", clientMessageId: "m", text: "см. файл", attachments: ["inbox/a.pdf"] },
     ]) {
@@ -503,10 +504,16 @@ describe("client-gateway: Файлы пространства в клиенте 
     expect(splitAttachments("просто текст")).toEqual({ text: "просто текст" });
   });
 
-  it("tool.finished несёт карточку артефакта", async () => {
+  it("tool.finished несёт карточку артефакта и files.written проходит ServerMessage", async () => {
     const { ServerMessage } = await import("./protocol.js");
     const ok = ServerMessage.safeParse({ type: "tool.finished", cursor: "1-0", toolCallId: "c", tool: "space.save_artifact", outcome: "ok", artifact: { path: "artifacts/harness/r/report.md", title: "Отчёт", mediaType: "text/markdown" } });
     expect(ok.success).toBe(true);
+    const written = ServerMessage.safeParse({
+      type: "files.written",
+      requestId: "r4w",
+      file: { path: "docs/plan.md", size: 8, mediaType: "text/markdown", createdAt: "2026-12-10T10:00:00.000Z", author: { user: "user:2" } },
+    });
+    expect(written.success).toBe(true);
   });
 });
 

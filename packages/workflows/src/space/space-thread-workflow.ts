@@ -135,7 +135,8 @@ function formatThreadPrompt(history: readonly ShownMessage[], latest: ThreadMess
   const recent = history.slice(-20);
   const contextLines = recent.slice(0, -1).map((m) => {
     const who = m.author?.name ?? m.author?.id ?? m.role;
-    return `[${who}]: ${m.text}`;
+    const files = m.attachments?.length ? ` [вложения: ${m.attachments.join(", ")}]` : "";
+    return `[${who}]: ${m.text}${files}`;
   });
   const current = withAttachments(latest.text, latest.attachments);
   if (contextLines.length === 0) return current;

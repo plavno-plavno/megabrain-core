@@ -23,8 +23,25 @@ export const SpacePath = z
   .refine((p) => !p.startsWith("/") && !p.split("/").some((s) => s === ".." || s === "."), "relative path without . or ..")
   .refine((p) => SPACE_SECTIONS.some((s) => p.startsWith(s)), "path must start with inbox/, docs/, artifacts/ or .derived/");
 
+const hasControlChar = (s: string): boolean => {
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+};
+
 /** Ресурс гранта: `files:{префикс или путь}`. */
-export const GrantResource = z.string().regex(/^files:(inbox|docs|artifacts)\/\S*$/, "files:{prefix}");
+export const GrantResource = z
+  .string()
+  .min(1)
+  .max(1030)
+  .refine((r) => /^files:(inbox|docs|artifacts)\//.test(r), "files:{prefix}")
+  .refine((r) => !hasControlChar(r), "files:{prefix} must not contain control characters")
+  .refine((r) => {
+    const path = r.slice("files:".length);
+    return !path.startsWith("/") && !path.split("/").some((s) => s === ".." || s === ".");
+  }, "relative path without . or ..");
 
 export const Author = z.object({
   user: z.string(),

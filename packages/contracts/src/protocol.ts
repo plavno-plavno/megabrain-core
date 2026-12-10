@@ -128,6 +128,16 @@ export const ConversationsRead = z.object({ type: z.literal("conversations.read"
 /** Сделать диалог текущим; без `conversationId` — начать новый. */
 export const ConversationsSwitch = z.object({ type: z.literal("conversations.switch"), requestId, conversationId: conversationId.optional() });
 
+/** Запись текстового файла пространства из редактора клиента; создаёт новую версию. */
+export const FilesWrite = z.object({
+  type: z.literal("files.write"),
+  requestId,
+  path: z.string().min(1).max(1024),
+  content: z.string().max(2_000_000),
+  mediaType: z.string().max(200).optional(),
+  spaceId: id.optional(),
+});
+
 /** Удаление файла владельца; прежние версии остаются в хранилище. */
 export const FilesDelete = z.object({
   type: z.literal("files.delete"),
@@ -218,6 +228,7 @@ export const ClientMessage = z.union([
   FilesUpload,
   FilesUploadConfirm,
   FilesDownload,
+  FilesWrite,
   FilesDelete,
   ConversationsList,
   ConversationsRead,
@@ -243,6 +254,7 @@ export const CLIENT_MESSAGE_TYPES = [
   "files.upload",
   "files.upload.confirm",
   "files.download",
+  "files.write",
   "files.delete",
   "conversations.list",
   "conversations.read",
@@ -434,6 +446,7 @@ export const FilesUploadReady = z.object({
   maxBytes: z.number().int().positive(),
 });
 export const FilesUploaded = z.object({ type: z.literal("files.uploaded"), requestId, file: SpaceFile });
+export const FilesWritten = z.object({ type: z.literal("files.written"), requestId, file: SpaceFile });
 export const FilesDeleted = z.object({ type: z.literal("files.deleted"), requestId, path: z.string().max(1024) });
 export const FilesDownloadReady = z.object({ type: z.literal("files.download.ready"), requestId, url: z.string().max(4096), expiresAt: z.string().max(40) });
 
@@ -514,6 +527,7 @@ export const ServerMessage = z.discriminatedUnion("type", [
   FilesListing,
   FilesUploadReady,
   FilesUploaded,
+  FilesWritten,
   FilesDownloadReady,
   FilesDeleted,
   ConversationSwitched,
@@ -627,6 +641,7 @@ const CLIENT_SCHEMAS: Record<ClientMessageType, z.ZodType<ClientMessage>> = {
   "files.upload": FilesUpload,
   "files.upload.confirm": FilesUploadConfirm,
   "files.download": FilesDownload,
+  "files.write": FilesWrite,
   "files.delete": FilesDelete,
   "conversations.list": ConversationsList,
   "conversations.read": ConversationsRead,

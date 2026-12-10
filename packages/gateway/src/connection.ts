@@ -169,6 +169,7 @@ export class ClientConnection {
       case "files.upload":
       case "files.upload.confirm":
       case "files.download":
+      case "files.write":
       case "files.delete":
         return this.onFiles(m);
       case "conversations.list":
@@ -355,7 +356,7 @@ export class ClientConnection {
       return;
     }
     if (m.spaceId) {
-      const isWrite = m.type === "files.upload" || m.type === "files.upload.confirm" || m.type === "files.delete";
+      const isWrite = m.type === "files.upload" || m.type === "files.upload.confirm" || m.type === "files.write" || m.type === "files.delete";
       const member = await this.requireSpaceMember(m.spaceId, m.requestId, isWrite);
       if (!member) return;
     }
@@ -396,6 +397,20 @@ export class ClientConnection {
             ...(m.spaceId ? await files.downloadUrl(this.tenant, this.userId, m.path, m.spaceId) : await files.downloadUrl(this.tenant, this.userId, m.path)),
           });
           return;
+        case "files.write": {
+          if (!files.writeFile) {
+            this.error("unavailable", "file writing is not configured", m.requestId);
+            return;
+          }
+          const file = await files.writeFile(this.tenant, this.userId, {
+            path: m.path,
+            content: m.content,
+            ...(m.mediaType ? { mediaType: m.mediaType } : {}),
+            ...(m.spaceId ? { spaceId: m.spaceId } : {}),
+          });
+          this.socket.send({ type: "files.written", requestId: m.requestId, file });
+          return;
+        }
         case "files.delete":
           if (m.spaceId) await files.deleteFile(this.tenant, this.userId, m.path, m.spaceId);
           else await files.deleteFile(this.tenant, this.userId, m.path);

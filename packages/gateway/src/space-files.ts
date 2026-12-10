@@ -30,6 +30,8 @@ export interface FilesPort {
   downloadUrl(tenant: string, userId: string, path: string, spaceId?: string): Promise<{ url: string; expiresAt: string }>;
   /** Удалить файл вместе с извлечённым текстом; прежние версии остаются в хранилище. */
   deleteFile(tenant: string, userId: string, path: string, spaceId?: string): Promise<void>;
+  /** Записать текстовый файл пространства (создаёт новую версию). */
+  writeFile?(tenant: string, userId: string, req: { path: string; content: string; mediaType?: string; spaceId?: string }): Promise<SpaceFile>;
   /** Закрепить или открепить артефакт в пространстве. */
   pinArtifact?(tenant: string, userId: string, req: { spaceId: string; artifactId: string; pinned: boolean; tags?: string[] }): Promise<PinArtifactResult>;
 }
@@ -155,6 +157,25 @@ export class SpaceFiles implements FilesPort {
     await this.call(tenant, userId, "DELETE", `/v1/files?path=${encodeURIComponent(`.derived/${path}.txt`)}`, undefined, spaceId).catch((e: unknown) => {
       if (!(e instanceof FilesError && e.code === "not_found")) throw e;
     });
+  }
+
+  async writeFile(
+    tenant: string,
+    userId: string,
+    req: { path: string; content: string; mediaType?: string; spaceId?: string },
+  ): Promise<SpaceFile> {
+    if (!USER_SECTIONS.some((s) => req.path.startsWith(s))) {
+      throw new FilesError("invalid_message", "path must start with inbox/, docs/ or artifacts/");
+    }
+    const e = await this.call<SpaceFile>(
+      tenant,
+      userId,
+      "POST",
+      "/v1/files/write",
+      { path: req.path, content: req.content, ...(req.mediaType ? { mediaType: req.mediaType } : {}), sources: [] },
+      req.spaceId,
+    );
+    return { path: e.path, size: e.size, mediaType: e.mediaType, createdAt: e.createdAt, author: e.author };
   }
 
   async pinArtifact(tenant: string, userId: string, req: { spaceId: string; artifactId: string; pinned: boolean; tags?: string[] }): Promise<PinArtifactResult> {
