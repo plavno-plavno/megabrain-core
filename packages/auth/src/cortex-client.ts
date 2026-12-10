@@ -9,6 +9,9 @@ import {
   UserContacts,
   MailboxToken,
   PhoneVerification,
+  InternalSpaceInfo,
+  InternalSpaceMember,
+  InternalUserSpaces,
   type AuthorizeRunRequest,
   type CortexErrorCode,
 } from "@megabrain/contracts/cortex";
@@ -91,6 +94,18 @@ export class CortexClient {
 
   getPermissions(runId: string, hash: string): Promise<PermissionsResponse> {
     return this.call("GET", `/runs/${encodeURIComponent(runId)}/permissions?hash=${encodeURIComponent(hash)}`, PermissionsResponse);
+  }
+
+  getSpace(spaceId: string): Promise<InternalSpaceInfo> {
+    return this.call("GET", `/spaces/${encodeURIComponent(spaceId)}`, InternalSpaceInfo);
+  }
+
+  getSpaceMember(spaceId: string, userId: string): Promise<InternalSpaceMember> {
+    return this.call("GET", `/spaces/${encodeURIComponent(spaceId)}/members/${encodeURIComponent(userId)}`, InternalSpaceMember);
+  }
+
+  listUserSpaces(userId: string): Promise<InternalUserSpaces> {
+    return this.call("GET", `/users/${encodeURIComponent(userId)}/spaces`, InternalUserSpaces);
   }
 
   private async call<S extends z.ZodType>(method: "GET" | "POST", path: string, schema: S, body?: unknown): Promise<z.infer<S>> {

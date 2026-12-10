@@ -26,18 +26,26 @@ export async function migrate(adminUrl: string): Promise<void> {
   }
 }
 
-/** База каталога: каждая операция — транзакция с `mb.tenant` и `mb.owner`, по ним работает защита строк. */
+/** Преобразует идентификатор владельца (`user:42`) или `spaceId` (`personal:*`/`shared:*`) в канонический `space_id`. */
+export function toSpaceId(ownerOrSpaceId: string): string {
+  if (!ownerOrSpaceId) throw new Error("spaceId is required");
+  if (ownerOrSpaceId.startsWith("personal:") || ownerOrSpaceId.startsWith("shared:")) return ownerOrSpaceId;
+  return `personal:${ownerOrSpaceId}`;
+}
+
+/** База каталога: каждая операция — транзакция с `mb.tenant` и `mb.space`, по ним работает защита строк. */
 export class SpaceDb {
   readonly pool: pg.Pool;
   constructor(url: string) {
     this.pool = new pg.Pool({ connectionString: url, max: 10 });
   }
 
-  async as<T>(tenant: string, owner: string, fn: (q: pg.PoolClient) => Promise<T>): Promise<T> {
+  async as<T>(tenant: string, spaceIdOrOwner: string, fn: (q: pg.PoolClient) => Promise<T>): Promise<T> {
+    const spaceId = toSpaceId(spaceIdOrOwner);
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
-      await client.query("SELECT set_config('mb.tenant', $1, true), set_config('mb.owner', $2, true)", [tenant, owner]);
+      await client.query("SELECT set_config('mb.tenant', $1, true), set_config('mb.space', $2, true)", [tenant, spaceId]);
       const result = await fn(client);
       await client.query("COMMIT");
       return result;
@@ -72,11 +80,22 @@ export class ObjectStore {
     this.signer = opts.publicEndpoint ? new S3Client({ ...base, ...opts.config, endpoint: opts.publicEndpoint }) : this.s3;
   }
 
-  key(tenant: string, owner: string, path: string): string {
-    for (const part of [tenant, owner]) {
-      if (!part || part.includes("/") || part === "." || part === "..") throw new Error(`invalid space key part ${part}`);
+  key(tenant: string, spaceIdOrOwner: string, path: string): string {
+    const checkPart = (part: string) => {
+      if (!part || part.includes("/") || part === "." || part === "..") {
+        throw new Error(`invalid space key part ${part}`);
+      }
+    };
+    checkPart(tenant);
+    const spaceId = toSpaceId(spaceIdOrOwner);
+    if (spaceId.startsWith("shared:")) {
+      const id = spaceId.slice("shared:".length);
+      checkPart(id);
+      return `space/${tenant}/spaces/${id}/${path}`;
     }
-    return `space/${tenant}/${owner}/${path}`;
+    const user = spaceId.slice("personal:".length);
+    checkPart(user);
+    return `space/${tenant}/${user}/${path}`;
   }
 
   async put(key: string, body: string | Uint8Array, mediaType: string): Promise<{ versionId: string; size: number; sha256: string }> {

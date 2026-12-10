@@ -27,6 +27,7 @@ interface RunRecord {
   readonly agentId: string;
   version: number;
   readonly parentRunId?: string;
+  readonly spaceId?: string;
   /** Набор прав последнего выданного токена — по нему отвечает `GET /permissions`. */
   tools: GrantedTool[];
 }
@@ -64,13 +65,32 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
     }
   };
 
+  const filterSpaceTools = (spaceId: string | undefined, tools: GrantedTool[]): GrantedTool[] => {
+    if (!spaceId) return tools;
+    const sp = config.spaces[spaceId];
+    if (!sp) return [];
+    const byConn = new Map(sp.connections.map((c) => [c.id, c.allowedTools]));
+    return tools.filter((t) => {
+      if (t.key.startsWith("fs.")) return false;
+      const mcp = /^mcp:([^/]+)\/(.+)$/.exec(t.key);
+      if (!mcp) return true;
+      const [, connId, toolName] = mcp;
+      if (!connId || !toolName) return false;
+      const matched = byConn.has(`mcp:${connId}`) ? `mcp:${connId}` : byConn.has(connId) ? connId : undefined;
+      if (!matched) return false;
+      const allow = byConn.get(matched);
+      return !allow || allow.includes(toolName) || allow.includes(t.key);
+    });
+  };
+
   const issueCapability = async (run: RunRecord): Promise<{ token: string; expiresAt: string }> => {
     const agent = config.agents[run.agentId];
     const spec = agent?.versions[String(run.version)] as AgentSpec | undefined;
     if (!spec) throw new Error(`no spec ${run.agentId}@${run.version}`);
     const parent = run.parentRunId ? state.runs.get(run.parentRunId)?.tools : undefined;
-    const tools = narrowToParent(grantedTools(config, run.userId, spec), parent);
+    const tools = filterSpaceTools(run.spaceId, narrowToParent(grantedTools(config, run.userId, spec), parent));
     run.tools = tools;
+    const spaceRole = run.spaceId ? config.spaces[run.spaceId]?.members[run.userId] : undefined;
     const iat = now();
     const exp = iat + config.capabilityTtlSec;
     const inline = tools.length <= config.toolsHashThreshold;
@@ -87,12 +107,13 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
       ...(inline ? { tools } : { tools_hash: toolsHash(tools) }),
       limits: spec.limits,
       pv: state.pv,
+      ...(run.spaceId && spaceRole ? { space_id: `shared:${run.spaceId}`, space_role: spaceRole } : {}),
     });
     return { token, expiresAt: new Date(exp * 1000).toISOString() };
   };
 
   /** Причина, по которой запуск пользователя U агента A больше не разрешён, или `undefined`. */
-  const refusal = (userId: string, agentId: string): { status: number; code: CortexErrorCode } | undefined => {
+  const refusal = (userId: string, agentId: string, spaceId?: string): { status: number; code: CortexErrorCode } | undefined => {
     const user = config.users[userId];
     if (!user) return { status: 404, code: "not_found" };
     if (user.status !== "active") return { status: 403, code: "user_disabled" };
@@ -100,6 +121,14 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
     if (!agent) return { status: 404, code: "not_found" };
     if (agent.status !== "active") return { status: 403, code: "agent_stopped" };
     if (!user.canRun.includes(agentId)) return { status: 403, code: "forbidden" };
+    if (spaceId) {
+      const sp = config.spaces[spaceId];
+      if (!sp) return { status: 404, code: "not_found" };
+      if (sp.status !== "active") return { status: 409, code: "conflict" };
+      const role = sp.members[userId];
+      if (!role || role === "viewer") return { status: 403, code: "forbidden" };
+      if (!sp.agents.includes(agentId)) return { status: 403, code: "forbidden" };
+    }
     return undefined;
   };
 
@@ -168,14 +197,74 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
         return { id: req.params.connectionId, ...c, status };
       });
 
+      api.get<{ Params: { spaceId: string } }>("/spaces/:spaceId", async (req, reply) => {
+        const sp = config.spaces[req.params.spaceId];
+        if (!sp) return fail(reply, 404, "not_found", "space not found");
+        return {
+          id: req.params.spaceId,
+          tenant: config.tenant,
+          title: sp.title,
+          status: sp.status,
+          quotaBytes: sp.quotaBytes,
+          agents: sp.agents,
+          connections: sp.connections,
+        };
+      });
+
+      api.get<{ Params: { spaceId: string; userId: string } }>("/spaces/:spaceId/members/:userId", async (req, reply) => {
+        const sp = config.spaces[req.params.spaceId];
+        if (!sp) return fail(reply, 404, "not_found", "space not found");
+        if (sp.status !== "active") return fail(reply, 403, "forbidden", "space is archived");
+        const user = config.users[req.params.userId];
+        if (!user || user.status !== "active") return fail(reply, 403, "forbidden", "user is disabled or missing");
+        const role = sp.members[req.params.userId];
+        if (!role) return fail(reply, 403, "forbidden", "not a space member");
+        const iat = now();
+        const exp = iat + config.capabilityTtlSec;
+        const spaceToken = await signToken(key, {
+          iss: config.issuer,
+          aud: CAPABILITY_TOKEN_AUDIENCE,
+          sub: req.params.userId,
+          iat,
+          exp,
+          jti: randomUUID(),
+          tenant: config.tenant,
+          space_id: `shared:${req.params.spaceId}`,
+          space_role: role,
+          pv: state.pv,
+        });
+        return { spaceId: req.params.spaceId, userId: req.params.userId, role, spaceToken };
+      });
+
+      api.get<{ Params: { userId: string } }>("/users/:userId/spaces", async (req, reply) => {
+        if (!config.users[req.params.userId]) return fail(reply, 404, "not_found", "user not found");
+        const spaces = Object.entries(config.spaces)
+          .filter(([, sp]) => Boolean(sp.members[req.params.userId]))
+          .map(([id, sp]) => ({
+            id,
+            title: sp.title,
+            role: sp.members[req.params.userId] as "owner" | "editor" | "viewer",
+            status: sp.status,
+          }));
+        return { spaces };
+      });
+
       api.post("/runs", async (req, reply) => {
         const body = AuthorizeRunRequest.safeParse(req.body);
         if (!body.success) return fail(reply, 400, "invalid_request", body.error.message);
-        const { runId, userId, agentId, version, parentRunId } = body.data;
-        const refused = refusal(userId, agentId);
+        const { runId, userId, agentId, version, parentRunId, spaceId } = body.data;
+        const refused = refusal(userId, agentId, spaceId);
         if (refused) return fail(reply, refused.status, refused.code, `run is not allowed: ${refused.code}`);
         if (!config.agents[agentId]?.versions[String(version)]) return fail(reply, 404, "version_not_found", "agent version not found");
-        const run: RunRecord = { runId, userId, agentId, version, ...(parentRunId ? { parentRunId } : {}), tools: [] };
+        const run: RunRecord = {
+          runId,
+          userId,
+          agentId,
+          version,
+          ...(parentRunId ? { parentRunId } : {}),
+          ...(spaceId ? { spaceId } : {}),
+          tools: [],
+        };
         state.runs.set(runId, run);
         return issueCapability(run);
       });
@@ -185,7 +274,7 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
         if (!body.success) return fail(reply, 400, "invalid_request", body.error.message);
         const run = state.runs.get(req.params.runId);
         if (!run || !tokenBelongsTo(body.data.token, run.runId)) return fail(reply, 404, "not_found", "run not found");
-        const refused = refusal(run.userId, run.agentId);
+        const refused = refusal(run.userId, run.agentId, run.spaceId);
         if (refused) return fail(reply, refused.status, refused.code, `renewal refused: ${refused.code}`);
         return issueCapability(run);
       });
@@ -195,7 +284,7 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
         if (!body.success) return fail(reply, 400, "invalid_request", body.error.message);
         const run = state.runs.get(req.params.runId);
         if (!run || !tokenBelongsTo(body.data.token, run.runId)) return fail(reply, 404, "not_found", "run not found");
-        const refused = refusal(run.userId, run.agentId);
+        const refused = refusal(run.userId, run.agentId, run.spaceId);
         if (refused) return fail(reply, refused.status, refused.code, `upgrade refused: ${refused.code}`);
         const agent = config.agents[run.agentId];
         if (!agent?.versions[String(body.data.version)]) return fail(reply, 404, "version_not_found", "agent version not found");
@@ -278,7 +367,23 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
         break;
       case "user.roles_changed":
       case "device.revoked":
+      case "space.roster_changed":
         break;
+      case "space.member_removed": {
+        const sp = config.spaces[event.spaceId];
+        if (sp) delete sp.members[event.userId];
+        break;
+      }
+      case "space.member_role_changed": {
+        const sp = config.spaces[event.spaceId];
+        if (sp) sp.members[event.userId] = event.role;
+        break;
+      }
+      case "space.archived": {
+        const sp = config.spaces[event.spaceId];
+        if (sp) sp.status = "archived";
+        break;
+      }
     }
     await events.publish(event);
     return event;

@@ -68,13 +68,20 @@ export type SpaceError = z.infer<typeof SpaceError>;
 
 // --- Пространство ----------------------------------------------------------------------------
 
-/** `POST /v1/spaces` (техническая учётка) — идемпотентное создание пространства. */
-export const CreateSpaceRequest = z.object({
-  tenant: z.string().min(1),
-  user: z.string().min(1),
-  /** Квота объёма по ролям пользователя (cortex, `user-provisioning`); без неё — значение по умолчанию сервиса. */
-  quotaBytes: z.number().int().positive().optional(),
-});
+export const SpaceRole = z.enum(["owner", "editor", "viewer", "agent"]);
+export type SpaceRole = z.infer<typeof SpaceRole>;
+
+/** `POST /v1/spaces` (техническая учётка) — идемпотентное создание личного или общего пространства. */
+export const CreateSpaceRequest = z
+  .object({
+    tenant: z.string().min(1),
+    user: z.string().min(1).optional(),
+    spaceId: z.string().min(1).optional(),
+    kind: z.enum(["personal", "shared"]).optional(),
+    /** Квота объёма по ролям пользователя (cortex, `user-provisioning`); без неё — значение по умолчанию сервиса. */
+    quotaBytes: z.number().int().positive().optional(),
+  })
+  .refine((v) => Boolean(v.user || v.spaceId), { message: "user or spaceId is required" });
 export const CreateSpaceResponse = z.object({ created: z.boolean() });
 
 /** `GET /v1/quota` — использование и квоты пространства владельца. */
@@ -158,6 +165,8 @@ export const SaveArtifactRequest = z.object({
   mediaType: z.string().default("text/markdown; charset=utf-8"),
   content: z.string().max(10_000_000),
   sources: z.array(z.string()).max(100).default([]),
+  threadId: z.string().min(1).max(200).optional(),
+  tags: z.array(z.string().min(1).max(100)).max(50).optional(),
 });
 export const ArtifactCard = z.object({
   id: z.string(),
@@ -167,8 +176,31 @@ export const ArtifactCard = z.object({
   author: Author,
   sources: z.array(z.string()),
   createdAt: z.iso.datetime(),
+  pinned: z.boolean().optional(),
+  pinnedBy: z.string().nullable().optional(),
+  pinnedAt: z.iso.datetime().nullable().optional(),
+  threadId: z.string().nullable().optional(),
+  tags: z.array(z.string()).optional(),
 });
 export type ArtifactCard = z.infer<typeof ArtifactCard>;
+
+/** `POST /v1/artifacts/:artifactId/pin` — закрепление/открепление курируемого артефакта участником (`owner`/`editor`). */
+export const PinArtifactRequest = z.object({
+  pinned: z.boolean(),
+  tags: z.array(z.string().min(1).max(100)).max(50).optional(),
+});
+export type PinArtifactRequest = z.infer<typeof PinArtifactRequest>;
+
+export const PinArtifactResponse = z.object({
+  id: z.string(),
+  path: SpacePath,
+  pinned: z.boolean(),
+  pinnedBy: z.string().nullable(),
+  pinnedAt: z.iso.datetime().nullable(),
+  threadId: z.string().nullable(),
+  tags: z.array(z.string()),
+});
+export type PinArtifactResponse = z.infer<typeof PinArtifactResponse>;
 
 /** `POST /v1/grants` — harness владельца открывает ресурс дочернему запуску на чтение. */
 export const CreateGrantRequest = z.object({
@@ -191,3 +223,16 @@ export const RevokeGrantResponse = Grant;
 
 /** `POST /v1/runs/{runId}/close` (техническая учётка) — запуск завершён, его гранты гаснут. */
 export const CloseRunResponse = z.object({ runId: z.string(), revokedGrants: z.number().int().nonnegative() });
+
+/** `GET /v1/internal/spaces/{tenant}/{spaceId}/summary` (техническая учётка) — агрегаты без имён и содержимого файлов. */
+export const SpaceSummaryResponse = z
+  .object({
+    spaceId: z.string().min(1),
+    usedBytes: z.number().int().nonnegative(),
+    maxBytes: z.number().int().positive(),
+    fileCount: z.number().int().nonnegative(),
+    artifactCount: z.number().int().nonnegative(),
+    activeGrantCount: z.number().int().nonnegative(),
+  })
+  .strict();
+export type SpaceSummaryResponse = z.infer<typeof SpaceSummaryResponse>;

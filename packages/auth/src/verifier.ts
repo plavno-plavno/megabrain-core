@@ -5,6 +5,7 @@ import {
   JWKS_PATH,
   SESSION_TOKEN_AUDIENCE,
   SessionTokenClaims,
+  SpaceTokenClaims,
   TOKEN_ALG,
 } from "@megabrain/contracts/cortex";
 
@@ -65,6 +66,21 @@ export class TokenVerifier {
     const claims = CapabilityTokenClaims.safeParse(await this.verify(token, CAPABILITY_TOKEN_AUDIENCE));
     if (!claims.success) throw new TokenError("malformed", `capability token claims: ${claims.error.message}`);
     return claims.data;
+  }
+
+  async verifySpaceToken(token: string): Promise<SpaceTokenClaims> {
+    const claims = SpaceTokenClaims.safeParse(await this.verify(token, CAPABILITY_TOKEN_AUDIENCE));
+    if (!claims.success) throw new TokenError("malformed", `space token claims: ${claims.error.message}`);
+    return claims.data;
+  }
+
+  async verifySpaceCaller(token: string): Promise<CapabilityTokenClaims | SpaceTokenClaims> {
+    const payload = await this.verify(token, CAPABILITY_TOKEN_AUDIENCE);
+    const cap = CapabilityTokenClaims.safeParse(payload);
+    if (cap.success) return cap.data;
+    const sp = SpaceTokenClaims.safeParse(payload);
+    if (sp.success) return sp.data;
+    throw new TokenError("malformed", `space caller claims: ${cap.error.message}`);
   }
 
   private async verify(token: string, audience: string): Promise<unknown> {

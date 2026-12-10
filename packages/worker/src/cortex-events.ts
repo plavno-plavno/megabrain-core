@@ -2,10 +2,10 @@ import { Consumer, stringDeserializers } from "@platformatic/kafka";
 import type { Client } from "@temporalio/client";
 import type { Redis } from "ioredis";
 import { CORTEX_EVENTS_TOPIC, CortexEvent } from "@megabrain/contracts/cortex";
-import { DEVICE_REVOKED_CHANNEL, type DeviceRevocations } from "@megabrain/stream";
+import { DEVICE_REVOKED_CHANNEL, SPACE_REVOKED_CHANNEL, type DeviceRevocations, type SpaceRevocationMessage } from "@megabrain/stream";
 import { cancelSignal, permissionsChangedSignal } from "@megabrain/workflows";
 
-export { DEVICE_REVOKED_CHANNEL };
+export { DEVICE_REVOKED_CHANNEL, SPACE_REVOKED_CHANNEL };
 
 export interface CortexEventDeps {
   readonly client: Client;
@@ -86,6 +86,46 @@ export async function handleCortexEvent(raw: unknown, deps: CortexEventDeps): Pr
     case "user.test_notification_requested":
       await deps.notifications?.sendTest(e.tenant, e.userId, e.id);
       return { handled: deps.notifications !== undefined, affected: 0 };
+    case "space.member_removed": {
+      const affected = await signalAll(
+        client,
+        `${tenant} AND space = ${quote(e.spaceId)} AND owner = ${quote(e.userId)} AND kind = 'agent_run'`,
+        (id) => client.workflow.getHandle(id).signal(cancelSignal, { reason: "space member removed" }),
+      );
+      const msg: SpaceRevocationMessage = { kind: "member_removed", tenant: e.tenant, spaceId: e.spaceId, userId: e.userId };
+      await deps.redis.publish(SPACE_REVOKED_CHANNEL, JSON.stringify(msg));
+      return { handled: true, affected };
+    }
+    case "space.member_role_changed": {
+      const query = `${tenant} AND space = ${quote(e.spaceId)} AND owner = ${quote(e.userId)} AND kind = 'agent_run'`;
+      const affected =
+        e.role === "viewer"
+          ? await signalAll(client, query, (id) => client.workflow.getHandle(id).signal(cancelSignal, { reason: "space role changed to viewer" }))
+          : await signalAll(client, query, (id) => client.workflow.getHandle(id).signal(permissionsChangedSignal, { eventId: e.id }));
+      const msg: SpaceRevocationMessage = { kind: "member_role_changed", tenant: e.tenant, spaceId: e.spaceId, userId: e.userId, role: e.role };
+      await deps.redis.publish(SPACE_REVOKED_CHANNEL, JSON.stringify(msg));
+      return { handled: true, affected };
+    }
+    case "space.roster_changed": {
+      const affected = await signalAll(
+        client,
+        `${tenant} AND space = ${quote(e.spaceId)} AND kind = 'agent_run'`,
+        (id) => client.workflow.getHandle(id).signal(permissionsChangedSignal, { eventId: e.id }),
+      );
+      const msg: SpaceRevocationMessage = { kind: "roster_changed", tenant: e.tenant, spaceId: e.spaceId };
+      await deps.redis.publish(SPACE_REVOKED_CHANNEL, JSON.stringify(msg));
+      return { handled: true, affected };
+    }
+    case "space.archived": {
+      const affected = await signalAll(
+        client,
+        `${tenant} AND space = ${quote(e.spaceId)}`,
+        (id) => client.workflow.getHandle(id).signal(cancelSignal, { reason: "space archived" }),
+      );
+      const msg: SpaceRevocationMessage = { kind: "archived", tenant: e.tenant, spaceId: e.spaceId };
+      await deps.redis.publish(SPACE_REVOKED_CHANNEL, JSON.stringify(msg));
+      return { handled: true, affected };
+    }
   }
 }
 

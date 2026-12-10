@@ -153,4 +153,108 @@ describe("SpaceFiles", () => {
     expect(() => safeFileName("dir/")).toThrow(FilesError);
     expect(() => safeFileName("..")).toThrow(FilesError);
   });
+
+  it("collaborative-spaces: SpaceFiles с spaceId использует spaceToken, отдельный idempotencyKey и pinArtifact", async () => {
+    const calls: { url: string; auth: string; body?: unknown }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      const headers = init?.headers as Record<string, string>;
+      const body = init?.body ? JSON.parse(init.body as string) : undefined;
+      calls.push({ url: String(url), auth: headers.authorization ?? "", body });
+      if (String(url).endsWith("/v1/uploads")) {
+        return ok({ uploadId: "u-spc", url: "http://s3/spc-put", expiresAt: "x", maxBytes: 100 });
+      }
+      return ok({
+        id: "art-1",
+        path: "artifacts/summary.md",
+        pinned: true,
+        pinnedBy: "user:2",
+        pinnedAt: "2026-12-10T10:00:00.000Z",
+        threadId: "thr_1",
+        tags: ["final"],
+      });
+    });
+
+    const sf = new SpaceFiles("http://space", token, {
+      spaceToken: async (_tenant, spaceId, userId) => `space-tok:${spaceId}:${userId}`,
+    });
+    await sf.beginUpload("acme", "user:2", { requestId: "req-1", name: "brief.pdf", size: 5, spaceId: "spc_1" });
+    expect(calls[0]).toMatchObject({
+      url: "http://space/v1/uploads",
+      auth: "Bearer space-tok:spc_1:user:2",
+      body: { targetPath: "inbox/brief.pdf", idempotencyKey: "client/acme/spc_1/user:2/req-1" },
+    });
+
+    const pinned = await sf.pinArtifact("acme", "user:2", {
+      spaceId: "spc_1",
+      artifactId: "art-1",
+      pinned: true,
+      tags: ["final"],
+    });
+    expect(calls[1]).toMatchObject({
+      url: "http://space/v1/artifacts/art-1/pin",
+      auth: "Bearer space-tok:spc_1:user:2",
+      body: { pinned: true, tags: ["final"] },
+    });
+    expect(pinned).toEqual({
+      artifactId: "art-1",
+      pinned: true,
+      pinnedBy: "user:2",
+      pinnedAt: "2026-12-10T10:00:00.000Z",
+      tags: ["final"],
+    });
+  });
+
+  it("collaborative-spaces: ClientConnection блокирует запись в Space для viewer и разрешает для editor", async () => {
+    const files = {
+      ...fakeFiles(),
+      pinArtifact: vi.fn(async () => ({
+        artifactId: "art-1",
+        pinned: true,
+        pinnedBy: "user:2",
+        pinnedAt: "2026-12-10T10:00:00.000Z",
+        tags: ["q4"],
+      })),
+    };
+    let role: "viewer" | "editor" = "viewer";
+    const sent: ServerMessage[] = [];
+    const deps = {
+      runtime: { sendUserMessage: vi.fn(async () => true) },
+      gatewayId: "gw",
+      files,
+      spaceAccess: {
+        getMember: vi.fn(async (_t: string, spaceId: string, userId: string) => ({
+          spaceId,
+          userId,
+          role,
+          spaceToken: "tok",
+        })),
+        invalidate: vi.fn(async () => undefined),
+      },
+    } as unknown as ConnectionDeps;
+    const conn = new ClientConnection({ send: (m) => sent.push(m), close: () => undefined }, claims, deps);
+
+    await conn.onMessage(JSON.stringify({ type: "files.upload", requestId: "r-up", spaceId: "spc_1", name: "a.txt", size: 2 }));
+    await conn.onMessage(JSON.stringify({ type: "artifacts.pin", requestId: "r-pin", spaceId: "spc_1", artifactId: "art-1", pinned: true }));
+    expect(sent).toEqual([
+      { type: "error", code: "forbidden", message: "viewer role is read-only", ref: "r-up" },
+      { type: "error", code: "forbidden", message: "viewer role is read-only", ref: "r-pin" },
+    ]);
+
+    await conn.onMessage(JSON.stringify({ type: "files.list", requestId: "r-list", spaceId: "spc_1" }));
+    expect(sent[2]).toEqual({ type: "files.listing", requestId: "r-list", files: [file] });
+
+    role = "editor";
+    await conn.onMessage(JSON.stringify({ type: "artifacts.pin", requestId: "r-pin-ok", spaceId: "spc_1", artifactId: "art-1", pinned: true, tags: ["q4"] }));
+    expect(sent[3]).toEqual({
+      type: "artifact.pinned",
+      requestId: "r-pin-ok",
+      spaceId: "spc_1",
+      artifactId: "art-1",
+      pinned: true,
+      pinnedBy: "user:2",
+      pinnedAt: "2026-12-10T10:00:00.000Z",
+      tags: ["q4"],
+    });
+    await conn.dispose();
+  });
 });

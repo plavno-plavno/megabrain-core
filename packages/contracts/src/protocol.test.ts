@@ -548,3 +548,109 @@ describe("client-gateway: Список и переключение диалог�
     expect(conversationTitle([])).toBe("");
   });
 });
+
+describe("collaborative-spaces: Сообщения Space, тредов и атрибуции", () => {
+  it("клиентские сообщения space.*, threads.*, artifacts.pin и расширенные user.message/files.* проходят разбор", async () => {
+    const { parseClientMessage } = await import("./protocol.js");
+    for (const m of [
+      { type: "space.subscribe", spaceId: "spc_01", threadId: "thr_01", cursor: "10-0" },
+      { type: "space.subscribe", spaceId: "spc_01", threadId: "thr_01" },
+      { type: "space.unsubscribe", spaceId: "spc_01", threadId: "thr_01" },
+      { type: "threads.list", requestId: "r1", spaceId: "spc_01" },
+      { type: "threads.create", requestId: "r2", spaceId: "spc_01", title: "Разбор отчёта" },
+      { type: "threads.read", requestId: "r3", spaceId: "spc_01", threadId: "thr_01" },
+      { type: "artifacts.pin", requestId: "r4", spaceId: "spc_01", artifactId: "art-1", pinned: true, tags: ["q4", "finance"] },
+      {
+        type: "user.message",
+        clientMessageId: "cm-1",
+        text: "@sales-report проверь остатки",
+        spaceId: "spc_01",
+        threadId: "thr_01",
+        mentions: ["agent:sales-report"],
+        attachments: ["docs/q4.pdf"],
+      },
+      { type: "files.list", requestId: "r5", spaceId: "spc_01", prefix: "docs/" },
+      { type: "files.upload", requestId: "r6", spaceId: "spc_01", name: "plan.md", size: 120 },
+      { type: "files.upload.confirm", requestId: "r7", spaceId: "spc_01", uploadId: "up-1", size: 120, sha256: "b".repeat(64) },
+      { type: "files.download", requestId: "r8", spaceId: "spc_01", path: "docs/plan.md" },
+      { type: "files.delete", requestId: "r9", spaceId: "spc_01", path: "inbox/tmp.txt" },
+    ]) {
+      expect(parseClientMessage(JSON.stringify(m)), m.type).toMatchObject({ ok: true });
+    }
+
+    expect(parseClientMessage(JSON.stringify({ type: "threads.create", requestId: "r10", spaceId: "spc_01", title: "   " }))).toMatchObject({
+      ok: false,
+      error: { code: "invalid_message" },
+    });
+  });
+
+  it("серверные ответы, thread.message, ShownMessage и StreamEvent с author и контекстом валидны", () => {
+    const userAuthor = { kind: "user" as const, id: "user:42", name: "Alice" };
+    const agentAuthor = { kind: "agent" as const, id: "sales-report", name: "Sales Report", agentVersion: 3 };
+    const msgs = [
+      {
+        type: "thread.message",
+        cursor: "2-0",
+        messageId: "m-1",
+        spaceId: "spc_01",
+        threadId: "thr_01",
+        author: userAuthor,
+        text: "Коллеги, проверьте файл",
+        attachments: ["inbox/data.csv"],
+      },
+      {
+        type: "assistant.message",
+        cursor: "2-1",
+        responseId: "resp-1",
+        spaceId: "spc_01",
+        threadId: "thr_01",
+        runId: "run-1",
+        author: agentAuthor,
+        text: "Готово",
+      },
+      {
+        type: "stream.snapshot",
+        cursor: "2-1",
+        spaceId: "spc_01",
+        threadId: "thr_01",
+        messages: [
+          { role: "user", id: "m-1", text: "Привет", spaceId: "spc_01", threadId: "thr_01", author: userAuthor },
+          { role: "assistant", id: "resp-1", text: "Готово", spaceId: "spc_01", threadId: "thr_01", runId: "run-1", author: agentAuthor },
+        ],
+        pendingApprovals: [],
+        tasks: [],
+      },
+      {
+        type: "threads.listing",
+        requestId: "r1",
+        spaceId: "spc_01",
+        threads: [{ id: "thr_01", spaceId: "spc_01", title: "Финансы", updatedAt: "2026-12-10T10:00:00.000Z", messageCount: 2 }],
+      },
+      {
+        type: "thread.created",
+        requestId: "r2",
+        thread: { id: "thr_02", spaceId: "spc_01", title: "План", updatedAt: "2026-12-10T10:01:00.000Z", messageCount: 0 },
+      },
+      {
+        type: "thread.transcript",
+        requestId: "r3",
+        spaceId: "spc_01",
+        threadId: "thr_01",
+        messages: [{ role: "user", id: "m-1", text: "Привет", author: userAuthor }],
+      },
+      {
+        type: "artifact.pinned",
+        requestId: "r4",
+        spaceId: "spc_01",
+        artifactId: "art-1",
+        pinned: true,
+        pinnedBy: "user:42",
+        pinnedAt: "2026-12-10T10:02:00.000Z",
+        tags: ["final"],
+      },
+    ];
+    for (const m of msgs) expect(ServerMessage.safeParse(m).success, m.type).toBe(true);
+    expect(StreamEvent.safeParse(msgs[0]).success).toBe(true);
+    expect(StreamEvent.safeParse(msgs[1]).success).toBe(true);
+  });
+});

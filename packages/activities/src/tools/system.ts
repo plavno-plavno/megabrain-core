@@ -15,6 +15,7 @@ export const SA_OWNER = defineSearchAttributeKey("owner", SearchAttributeType.KE
 export const SA_KIND = defineSearchAttributeKey("kind", SearchAttributeType.KEYWORD);
 export const SA_STATUS = defineSearchAttributeKey("status", SearchAttributeType.KEYWORD);
 export const SA_AGENT = defineSearchAttributeKey("agent", SearchAttributeType.KEYWORD);
+export const SA_SPACE = defineSearchAttributeKey("space", SearchAttributeType.KEYWORD);
 
 /** `skill.load`: текст скилла по запросу модели (спека `agent-spec`, «Модель запрашивает скилл»). */
 export function skillLoadTool(deps: { specs: SpecRepository; blobs: BlobStore; permissions: PermissionCache }): ToolHandler {

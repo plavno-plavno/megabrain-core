@@ -115,11 +115,24 @@ describe("agent-events: события агентов", () => {
       await delay(200);
     }
     expect(req).toBeDefined();
+    let harnessStatus: unknown;
+    for (let i = 0; i < 40; i += 1) {
+      harnessStatus = (await h.describe()).searchAttributes.status;
+      if (Array.isArray(harnessStatus) && harnessStatus[0] === "waiting_approval") break;
+      await delay(100);
+    }
+    expect(harnessStatus).toEqual(["waiting_approval"]);
     await h.executeUpdate(decideApprovalUpdate, { args: [{ requestId: req?.requestId as string, decisionId: `d-${tag}`, decision: "approve", userId: user }] });
     for (let i = 0; i < 100; i += 1) {
       if ((await events()).some((e) => e.type === "assistant.message")) break;
       await delay(200);
     }
+    for (let i = 0; i < 40; i += 1) {
+      harnessStatus = (await h.describe()).searchAttributes.status;
+      if (Array.isArray(harnessStatus) && harnessStatus[0] === "idle") break;
+      await delay(100);
+    }
+    expect(harnessStatus).toEqual(["idle"]);
     // Ход завершён, хотя шина недоступна; события ждут в исходящей очереди.
     expect((await events()).some((e) => e.type === "assistant.message")).toBe(true);
     await delay(1_000);
@@ -136,6 +149,15 @@ describe("agent-events: события агентов", () => {
     await up.close();
     await live.close();
     expect(await rt.redis.xlen(outbox)).toBe(0);
+
+    // Поисковые атрибуты: SA_AGENT="watch" на наблюдении и SA_SPACE в namespace.
+    const watches: unknown[] = [];
+    for await (const wf of rt.client.workflow.list({ query: `tenant = 'acme' AND owner = '${user}' AND kind = 'watch' AND ExecutionStatus = 'Running'` })) {
+      watches.push(wf.searchAttributes.agent);
+    }
+    expect(watches).toContainEqual(["watch"]);
+    const saList = await rt.client.connection.operatorService.listSearchAttributes({ namespace: "acme" });
+    expect(saList.customAttributes.space).toBeDefined();
   }, 120_000);
 
   it("agent-events: Вызов инструмента с согласованием (watches: Подтверждено — наблюдение стартует после одобрения) — запрос, решение, вызов и завершение хода с расходом", () => {

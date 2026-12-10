@@ -13,7 +13,7 @@ until existing=$(temporal operator search-attribute list -n "$NS" -o json 2>/dev
   i=$((i + 1)); [ "$i" -ge 30 ] && { echo "namespace $NS is not visible"; exit 1; }
   sleep 2
 done
-for sa in tenant owner kind status agent; do
+for sa in tenant owner kind status agent space; do
   if echo "$existing" | grep -q "\"$sa\""; then
     echo "search attribute $sa exists"
   else

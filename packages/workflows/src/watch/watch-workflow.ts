@@ -9,12 +9,15 @@ import {
   log,
   defineSignal,
   makeContinueAsNewFunc,
+  patched,
   proxyActivities,
   setHandler,
+  upsertSearchAttributes,
   workflowInfo,
 } from "@temporalio/workflow";
+import { defineSearchAttributeKey, SearchAttributeType } from "@temporalio/common";
 import type { AgentEvent, WatchSpec, WatchState, WatchStatus, StreamEventDraft } from "@megabrain/contracts";
-import { durationToMs } from "@megabrain/contracts";
+import { agentEventId, durationToMs } from "@megabrain/contracts";
 import { QUEUE_ACTIVITY_OPTIONS, toolTaskQueue } from "../agent/dispatch.js";
 import { cancelSignal, wakeSignal } from "../agent/messages.js";
 
@@ -57,6 +60,8 @@ export interface WatchInput {
 
 /** Проверок в одном отрезке исполнения; дальше — Continue-As-New (концепт: `checks % 500`). */
 const CHECKS_PER_RUN = 500;
+const SA_STATUS_PATCH = "observability-sa-status";
+const SA_STATUS_KEY = defineSearchAttributeKey("status", SearchAttributeType.KEYWORD);
 
 export async function watchWorkflow(input: WatchInput): Promise<WatchState> {
   const { spec } = input;
@@ -71,6 +76,14 @@ export async function watchWorkflow(input: WatchInput): Promise<WatchState> {
   let cooldownUntil = c?.cooldownUntil ?? null;
   let cancelled = false;
   let status: WatchStatus = paused ? "paused" : "active";
+  let lastSearchStatus: string | undefined;
+  const setStatus = (next: WatchStatus): void => {
+    status = next;
+    if (patched(SA_STATUS_PATCH) && lastSearchStatus !== next) {
+      lastSearchStatus = next;
+      upsertSearchAttributes([{ key: SA_STATUS_KEY, value: next }]);
+    }
+  };
   const checksAtStart = checks;
   const harness = `harness/${spec.owner.tenant}/${spec.owner.userId}`;
 
@@ -91,11 +104,11 @@ export async function watchWorkflow(input: WatchInput): Promise<WatchState> {
   });
   setHandler(pauseWatchSignal, () => {
     paused = true;
-    status = "paused";
+    setStatus("paused");
   });
   setHandler(resumeWatchSignal, () => {
     paused = false;
-    status = "active";
+    setStatus("active");
   });
   setHandler(wakeSignal, () => undefined);
 
@@ -107,7 +120,7 @@ export async function watchWorkflow(input: WatchInput): Promise<WatchState> {
     eventSeq += 1;
     agentEvents.push({
       schema: 1,
-      id: `${spec.id}@${workflowInfo().runId}#${eventSeq}`,
+      id: agentEventId(spec.id, workflowInfo().runId, eventSeq),
       time: new Date(Date.now()).toISOString(),
       tenant: spec.owner.tenant,
       user: spec.owner.userId,
@@ -135,7 +148,7 @@ export async function watchWorkflow(input: WatchInput): Promise<WatchState> {
   };
   const REASON: Record<string, "fired" | "expired" | "max_checks" | "errors" | "cancelled"> = { matched: "fired", expired: "expired", limit: "max_checks", failed: "errors", cancelled: "cancelled" };
   const finish = async (s: WatchStatus, message?: string): Promise<WatchState> => {
-    status = s;
+    setStatus(s);
     emit({ type: "watch.completed", reason: REASON[s] ?? "cancelled", checks });
     if (message) await sendNotification(`${spec.id}#${s}`, message);
     await update(s, message);

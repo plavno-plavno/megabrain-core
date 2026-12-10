@@ -1,0 +1,368 @@
+/**
+ * Долгоживущий workflow треда общего пространства (collaborative-spaces).
+ *
+ * Идентификатор: `thread/{tenant}/{spaceId}/{threadId}`.
+ * Сообщения без `@agent` сохраняются в историю и публикуются в поток треда без вызова LLM.
+ * Упоминание `@agent` авторизует и запускает дочерний `AgentWorkflow` на очереди фермы со стримом в тред.
+ */
+import {
+  allHandlersFinished,
+  CancellationScope,
+  condition,
+  defineQuery,
+  defineSignal,
+  getExternalWorkflowHandle,
+  isCancellation,
+  makeContinueAsNewFunc,
+  proxyActivities,
+  setHandler,
+  upsertSearchAttributes,
+  workflowInfo,
+} from "@temporalio/workflow";
+import { defineSearchAttributeKey, SearchAttributeType } from "@temporalio/common";
+import { withAttachments, type AuthorAttribution, type ShownMessage } from "@megabrain/contracts";
+import { QUEUE_ACTIVITY_OPTIONS, toolTaskQueue } from "../agent/dispatch.js";
+import { cancelSignal, taskResultSignal, wakeSignal, type TaskResult } from "../agent/messages.js";
+import type { StreamPublish } from "../agent/types.js";
+
+export interface ThreadMessageInput {
+  readonly clientMessageId: string;
+  readonly userId: string;
+  readonly userName: string;
+  readonly text: string;
+  readonly attachments?: readonly string[];
+  readonly mentions?: readonly string[];
+}
+
+export interface ActiveSpaceRun {
+  readonly runId: string;
+  readonly userId: string;
+  readonly agentId: string;
+  readonly agentVersion: number;
+  readonly agentTitle: string;
+  othersJoinedTurn: boolean;
+}
+
+export interface SpaceThreadCarried {
+  readonly format: 1;
+  readonly title: string;
+  readonly updatedAt: string;
+  readonly messages?: readonly ShownMessage[];
+  readonly transcriptRef?: string;
+  readonly seenMessageIds: readonly string[];
+  readonly activeRuns: readonly ActiveSpaceRun[];
+  readonly archived?: boolean;
+}
+
+export interface SpaceThreadInput {
+  readonly tenant: string;
+  readonly spaceId: string;
+  readonly threadId: string;
+  readonly title: string;
+  readonly createdBy: string;
+  readonly carried?: SpaceThreadCarried;
+}
+
+export interface SpaceThreadSnapshot {
+  readonly ready: boolean;
+  readonly archived: boolean;
+  readonly spaceId: string;
+  readonly threadId: string;
+  readonly title: string;
+  readonly updatedAt: string;
+  readonly messageCount: number;
+  readonly messages: readonly ShownMessage[];
+  readonly activeRuns: readonly ActiveSpaceRun[];
+}
+
+export interface SpaceThreadResult {
+  readonly archived: boolean;
+  readonly messageCount: number;
+}
+
+export interface SpaceThreadActivities {
+  dispatchSpaceAgentRun(input: {
+    tenant: string;
+    spaceId: string;
+    threadId: string;
+    threadWorkflowId: string;
+    userId: string;
+    agentId: string;
+    prompt: string;
+    attachments?: readonly string[];
+    clientMessageId: string;
+  }): Promise<{ runId: string; agentId: string; agentVersion: number; agentTitle: string }>;
+  publishStream(input: StreamPublish): Promise<void>;
+  storeTranscript(input: { runId: string; messages: readonly ShownMessage[] }): Promise<string>;
+  loadTranscript(input: { ref: string }): Promise<ShownMessage[]>;
+}
+
+export const threadMessageSignal = defineSignal<[ThreadMessageInput]>("threadMessage");
+export const threadSnapshotQuery = defineQuery<SpaceThreadSnapshot>("threadSnapshot");
+
+const SA_TENANT_KEY = defineSearchAttributeKey("tenant", SearchAttributeType.KEYWORD);
+const SA_OWNER_KEY = defineSearchAttributeKey("owner", SearchAttributeType.KEYWORD);
+const SA_KIND_KEY = defineSearchAttributeKey("kind", SearchAttributeType.KEYWORD);
+const SA_SPACE_KEY = defineSearchAttributeKey("space", SearchAttributeType.KEYWORD);
+const SA_STATUS_KEY = defineSearchAttributeKey("status", SearchAttributeType.KEYWORD);
+const INLINE_TRANSCRIPT_BYTES = 256 * 1024;
+
+/** Типизированные поисковые атрибуты Temporal для старта `spaceThreadWorkflow`. */
+export function spaceThreadSearchAttributes(tenant: string, spaceId: string, owner: string) {
+  return [
+    { key: SA_TENANT_KEY, value: tenant },
+    { key: SA_OWNER_KEY, value: owner },
+    { key: SA_KIND_KEY, value: "space_thread" },
+    { key: SA_SPACE_KEY, value: spaceId },
+    { key: SA_STATUS_KEY, value: "running" },
+  ];
+}
+
+const activities = proxyActivities<SpaceThreadActivities>({
+  ...QUEUE_ACTIVITY_OPTIONS.system,
+  taskQueue: toolTaskQueue("system"),
+});
+
+export function spaceThreadWorkflowId(tenant: string, spaceId: string, threadId: string): string {
+  return `thread/${tenant}/${spaceId}/${threadId}`;
+}
+
+function sizeOf(value: unknown): number {
+  return JSON.stringify(value).length;
+}
+
+function formatThreadPrompt(history: readonly ShownMessage[], latest: ThreadMessageInput): string {
+  const recent = history.slice(-20);
+  const contextLines = recent.slice(0, -1).map((m) => {
+    const who = m.author?.name ?? m.author?.id ?? m.role;
+    return `[${who}]: ${m.text}`;
+  });
+  const current = withAttachments(latest.text, latest.attachments);
+  if (contextLines.length === 0) return current;
+  return `Контекст переписки в треде:\n${contextLines.join("\n")}\n\nТекущий запрос (${latest.userName}):\n${current}`;
+}
+
+export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<SpaceThreadResult> {
+  const workflowId = workflowInfo().workflowId;
+  const c = input.carried;
+
+  let messages: ShownMessage[] = c?.messages ? [...c.messages] : [];
+  let updatedAt = c?.updatedAt ?? new Date(Date.now()).toISOString();
+  const seenMessageIds = new Set(c?.seenMessageIds ?? []);
+  const activeRuns = new Map<string, ActiveSpaceRun>((c?.activeRuns ?? []).map((r) => [r.runId, { ...r }]));
+  let archived = c?.archived ?? false;
+  let ready = !c?.transcriptRef;
+
+  const queue: ThreadMessageInput[] = [];
+  const results: TaskResult[] = [];
+  let cancelled: string | undefined;
+
+  setHandler(threadMessageSignal, (m) => {
+    if (archived || cancelled) return;
+    if (seenMessageIds.has(m.clientMessageId)) return;
+    seenMessageIds.add(m.clientMessageId);
+    for (const active of activeRuns.values()) {
+      if (active.userId !== m.userId) active.othersJoinedTurn = true;
+    }
+    queue.push(m);
+  });
+
+  setHandler(taskResultSignal, (r) => {
+    results.push(r);
+  });
+
+  setHandler(cancelSignal, ({ reason }) => {
+    cancelled = reason ?? "archived";
+    archived = true;
+  });
+
+  setHandler(wakeSignal, () => undefined);
+
+  setHandler(threadSnapshotQuery, (): SpaceThreadSnapshot => ({
+    ready,
+    archived,
+    spaceId: input.spaceId,
+    threadId: input.threadId,
+    title: input.title,
+    updatedAt,
+    messageCount: messages.length,
+    messages,
+    activeRuns: [...activeRuns.values()],
+  }));
+
+  if (c?.transcriptRef) {
+    messages = [...(await activities.loadTranscript({ ref: c.transcriptRef })), ...messages];
+    ready = true;
+  }
+
+  const needsContinueAsNew = () => {
+    const info = workflowInfo();
+    return info.continueAsNewSuggested || info.targetWorkerDeploymentVersionChanged;
+  };
+
+  for (;;) {
+    await condition(() => queue.length > 0 || results.length > 0 || cancelled !== undefined || needsContinueAsNew());
+
+    while (queue.length > 0) {
+      const msg = queue.shift() as ThreadMessageInput;
+      const ts = new Date(Date.now()).toISOString();
+      updatedAt = ts;
+      const author: AuthorAttribution = { kind: "user", id: msg.userId, name: msg.userName };
+      const shown: ShownMessage = {
+        role: "user",
+        id: msg.clientMessageId,
+        text: msg.text,
+        ...(msg.attachments?.length ? { attachments: [...msg.attachments] } : {}),
+        spaceId: input.spaceId,
+        threadId: input.threadId,
+        author,
+        ts,
+      };
+      messages.push(shown);
+
+      await activities.publishStream({
+        streamKey: workflowId,
+        events: [
+          {
+            type: "thread.message",
+            messageId: msg.clientMessageId,
+            spaceId: input.spaceId,
+            threadId: input.threadId,
+            author,
+            text: msg.text,
+            ...(msg.attachments?.length ? { attachments: [...msg.attachments] } : {}),
+          },
+        ],
+      });
+
+      const agentMention = msg.mentions?.find((m) => m.startsWith("agent:"));
+      if (agentMention) {
+        const agentId = agentMention.slice("agent:".length);
+        try {
+          const started = await activities.dispatchSpaceAgentRun({
+            tenant: input.tenant,
+            spaceId: input.spaceId,
+            threadId: input.threadId,
+            threadWorkflowId: workflowId,
+            userId: msg.userId,
+            agentId,
+            prompt: formatThreadPrompt(messages, msg),
+            ...(msg.attachments?.length ? { attachments: msg.attachments } : {}),
+            clientMessageId: msg.clientMessageId,
+          });
+          activeRuns.set(started.runId, {
+            runId: started.runId,
+            userId: msg.userId,
+            agentId: started.agentId,
+            agentVersion: started.agentVersion,
+            agentTitle: started.agentTitle,
+            othersJoinedTurn: false,
+          });
+        } catch (e) {
+          if (isCancellation(e)) throw e;
+          const errText = `Не удалось запустить агента ${agentId}: ${e instanceof Error ? e.message : String(e)}`;
+          const errAuthor: AuthorAttribution = { kind: "agent", id: agentId, name: agentId };
+          const errTs = new Date(Date.now()).toISOString();
+          updatedAt = errTs;
+          messages.push({
+            role: "assistant",
+            id: `${msg.clientMessageId}#err`,
+            text: errText,
+            spaceId: input.spaceId,
+            threadId: input.threadId,
+            author: errAuthor,
+            ts: errTs,
+          });
+          await activities.publishStream({
+            streamKey: workflowId,
+            events: [
+              {
+                type: "assistant.message",
+                responseId: `${workflowId}#err:${msg.clientMessageId}`,
+                spaceId: input.spaceId,
+                threadId: input.threadId,
+                author: errAuthor,
+                text: errText,
+              },
+            ],
+          });
+        }
+      }
+    }
+
+    while (results.length > 0) {
+      const r = results.shift() as TaskResult;
+      const runInfo = activeRuns.get(r.taskId);
+      activeRuns.delete(r.taskId);
+
+      const author: AuthorAttribution = {
+        kind: "agent",
+        id: r.agentId,
+        name: runInfo?.agentTitle ?? r.agentId,
+        ...(runInfo ? { agentVersion: runInfo.agentVersion } : {}),
+      };
+      const text = r.text || (r.status === "cancelled" ? "Запуск отменён." : r.status === "failed" ? "Не удалось получить ответ модели." : "");
+      if (text) {
+        const ts = new Date(Date.now()).toISOString();
+        updatedAt = ts;
+        messages.push({
+          role: "assistant",
+          id: r.taskId,
+          text,
+          spaceId: input.spaceId,
+          threadId: input.threadId,
+          runId: r.taskId,
+          author,
+          ts,
+        });
+        await activities.publishStream({
+          streamKey: workflowId,
+          events: [
+            {
+              type: "assistant.message",
+              responseId: `${workflowId}#task:${r.taskId}`,
+              spaceId: input.spaceId,
+              threadId: input.threadId,
+              runId: r.taskId,
+              author,
+              text,
+            },
+          ],
+        });
+      }
+    }
+
+    if (cancelled !== undefined) {
+      archived = true;
+      upsertSearchAttributes([{ key: SA_STATUS_KEY, value: "archived" }]);
+      await CancellationScope.nonCancellable(async () => {
+        for (const runId of activeRuns.keys()) {
+          await getExternalWorkflowHandle(runId)
+            .signal(cancelSignal, { reason: cancelled ?? "space archived" })
+            .catch(() => undefined);
+        }
+      });
+      await condition(allHandlersFinished);
+      return { archived: true, messageCount: messages.length };
+    }
+
+    if (queue.length === 0 && results.length === 0 && needsContinueAsNew()) {
+      await condition(allHandlersFinished);
+      const inline = sizeOf(messages) <= INLINE_TRANSCRIPT_BYTES;
+      const transcriptRef = inline ? undefined : await activities.storeTranscript({ runId: `${input.spaceId}/${input.threadId}`, messages });
+      const carried: SpaceThreadCarried = {
+        format: 1,
+        title: input.title,
+        updatedAt,
+        ...(inline ? { messages } : { transcriptRef: transcriptRef as string }),
+        seenMessageIds: [...seenMessageIds].slice(-500),
+        activeRuns: [...activeRuns.values()],
+        archived,
+      };
+      const next = makeContinueAsNewFunc<typeof spaceThreadWorkflow>(
+        workflowInfo().targetWorkerDeploymentVersionChanged ? { initialVersioningBehavior: "AUTO_UPGRADE" } : {},
+      );
+      return next({ ...input, carried });
+    }
+  }
+}

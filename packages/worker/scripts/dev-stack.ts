@@ -19,9 +19,9 @@
 import { BUILTIN_DESCRIPTORS, S3BlobStore } from "@megabrain/activities";
 import { TokenVerifier } from "@megabrain/auth";
 import { startStub } from "@megabrain/cortex-stub";
-import { SpaceFiles, startGateway, TemporalRuntime } from "@megabrain/gateway";
+import { CortexSpaceAccess, followDeviceRevocations, SpaceFiles, startGateway, TemporalRuntime } from "@megabrain/gateway";
 import { harnessWorkflowId } from "@megabrain/workflows";
-import { DEVICE_REVOKED_CHANNEL, DeviceRevocations, StreamHub } from "@megabrain/stream";
+import { DeviceRevocations, SpacePresenceRegistry, StreamHub } from "@megabrain/stream";
 import { buildSpaceServer, migrate as migrateSpace, ObjectStore, SpaceDb } from "@megabrain/space";
 import { startCortexEventsConsumer } from "../dist/cortex-events.js";
 import { createRuntime } from "../dist/runtime.js";
@@ -106,16 +106,27 @@ const events = await startCortexEventsConsumer(brokers, { client: rt.client, red
   return undefined;
 });
 
+const spaceAccess = new CortexSpaceAccess(rt.cortex, rt.redis);
+const spacePresence = new SpacePresenceRegistry(rt.redis);
+
 const gw = await startGateway({
-  runtime: new TemporalRuntime(rt.client),
+  runtime: new TemporalRuntime(rt.client, { spaceTaskQueue: "harness-dev" }),
   hub: new StreamHub(rt.stream, 200),
   presence: rt.presence,
+  spacePresence,
+  spaceAccess,
   bridge: rt.bridge,
   revocations,
   verifier: new TokenVerifier({ cortexUrl }),
   gatewayId: "gw-dev",
-  // Файлы пространства в клиенте: вызовы Space с токеном harness'а владельца.
-  files: new SpaceFiles(spaceUrl, async (tenant, userId) => (await rt.permissions.get(harnessWorkflowId(tenant, userId))).token),
+  // Файлы пространства в клиенте: вызовы Space с токеном harness'а владельца или spaceToken участника.
+  files: new SpaceFiles(spaceUrl, async (tenant, userId) => (await rt.permissions.get(harnessWorkflowId(tenant, userId))).token, {
+    spaceToken: async (tenant, spaceId, userId) => {
+      const m = await spaceAccess.getMember(tenant, spaceId, userId);
+      if (!m) throw new Error("forbidden");
+      return m.spaceToken;
+    },
+  }),
   port,
   path: "/v1/connect",
   async subscribeDeviceCalls(deviceId, onCall) {
@@ -126,13 +137,9 @@ const gw = await startGateway({
   },
 });
 
-// Отзыв устройства в cortex: потребитель событий публикует в Redis, шлюз закрывает соединения устройства.
+// Отзыв устройств и доступа к Space в cortex: потребитель событий публикует в Redis, шлюз реагирует.
 const revokedSub = rt.redis.duplicate();
-await revokedSub.subscribe(DEVICE_REVOKED_CHANNEL);
-revokedSub.on("message", (_c: string, m: string) => {
-  const { deviceId, revokedAt } = JSON.parse(m) as { deviceId: string; revokedAt: number };
-  void gw.revokeDevice(deviceId, revokedAt).then((n) => console.log(`device ${deviceId} revoked: closed ${n} connection(s)`));
-});
+await followDeviceRevocations(gw, revokedSub);
 
 console.log(`gateway: ${gw.url}`);
 console.log(

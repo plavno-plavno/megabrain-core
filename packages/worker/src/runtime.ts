@@ -7,6 +7,7 @@ import {
   createModelActivities,
   createProvisioningActivities,
   createRunActivities,
+  createSpaceThreadActivities,
   createStreamActivities,
   createToolActivities,
   deviceTools,
@@ -130,6 +131,7 @@ export interface Runtime {
   readonly presence: PresenceRegistry;
   readonly bridge: DeviceBridge;
   readonly redis: Redis;
+  readonly cortex: CortexClient;
   /** Токены полномочий запусков (общий кэш в Redis): шлюз берёт токен harness'а для файлов владельца. */
   readonly permissions: PermissionCache;
   /** Код подтверждения номера и пробное уведомление — по событиям cortex. */
@@ -231,6 +233,14 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     }),
     ...createStreamActivities(stream, { redis, ...(cfg.agentEventsOutbox ? { key: cfg.agentEventsOutbox } : {}) }),
     ...createProvisioningActivities({ client, cortex, permissions, harnessTaskQueue, createSpace }),
+    ...createSpaceThreadActivities({
+      client,
+      cortex,
+      permissions,
+      farmTaskQueue,
+      ...(cfg.spaceUrl ? { spaceUrl: cfg.spaceUrl } : {}),
+      ...(cfg.technicalToken ? { technicalToken: cfg.technicalToken } : {}),
+    }),
     ...tools,
     async confirmUpload(input: { runId: string; workflowId: string; toolCallId: string; result: unknown }) {
       if (!uploads) throw new Error("space service is not configured");
@@ -303,6 +313,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     presence,
     bridge,
     redis,
+    cortex,
     permissions,
     /** Обработчики событий cortex о настройке уведомлений: код подтверждения номера и пробное уведомление. */
     notifications: {

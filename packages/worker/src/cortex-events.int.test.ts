@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { LanguageModelV4CallOptions } from "@ai-sdk/provider";
-import { S3BlobStore, ScriptedLanguageModel, SA_AGENT, SA_KIND, SA_OWNER, SA_TENANT, type ScriptedReply } from "@megabrain/activities";
+import { S3BlobStore, ScriptedLanguageModel, SA_AGENT, SA_KIND, SA_OWNER, SA_SPACE, SA_TENANT, type ScriptedReply } from "@megabrain/activities";
+import { TokenVerifier } from "@megabrain/auth";
 import { startStub, KafkaEventPublisher, type RunningStub } from "@megabrain/cortex-stub";
-import { DEVICE_REVOKED_CHANNEL, DeviceRevocations } from "@megabrain/stream";
+import { CortexSpaceAccess, FakeRuntime, followSpaceRevocations, openClient, startGateway } from "@megabrain/gateway";
+import { DEVICE_REVOKED_CHANNEL, DeviceBridge, DeviceRevocations, PresenceRegistry, SpacePresenceRegistry, StreamHub } from "@megabrain/stream";
+import { spaceThreadSearchAttributes, spaceThreadWorkflowId } from "@megabrain/workflows";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startCortexEventsConsumer } from "./cortex-events.js";
 import { createRuntime, type Runtime } from "./runtime.js";
@@ -38,7 +41,19 @@ describe("run-authorization: Реакция на события отзыва (с
     (await rt.client.workflow.getHandle(id).fetchHistory()).events?.flatMap((e) => (e.workflowExecutionSignaledEventAttributes?.signalName ? [e.workflowExecutionSignaledEventAttributes.signalName] : [])) ?? [];
 
   beforeAll(async () => {
-    stub = await startStub();
+    stub = await startStub((c) => {
+      c.spaces["spc-events"] = {
+        title: "Events Space",
+        status: "active",
+        quotaBytes: 1024 * 1024 * 1024,
+        members: { "user:42": "owner", "user:7": "editor" },
+        agents: ["supplier-monitor"],
+        connections: [{ id: "mcp:erp" }],
+      };
+      if (c.users["user:7"] && !c.users["user:7"].canRun.includes("supplier-monitor")) {
+        c.users["user:7"].canRun.push("supplier-monitor");
+      }
+    });
     const blobs = new S3BlobStore({ bucket: s3.bucket, prefix: s3.prefix, config: { endpoint: s3.endpoint, credentials: { accessKeyId: s3.accessKeyId, secretAccessKey: s3.secretAccessKey } } });
     for (const [a, v] of [["harness", 1], ["supplier-monitor", 8]] as const) await blobs.putText(`blob://specs/${a}/${v}/instructions.md`, "test");
     rt = await createRuntime(
@@ -174,4 +189,119 @@ describe("run-authorization: Реакция на события отзыва (с
     await until(async () => calls.includes(`code user:42 ${vid}`) && calls.includes("test user:42"));
     await pub.close();
   }, 60_000);
+
+  it("collaborative-spaces: 4 события space.* отменяют/сигналят workflow по SA_SPACE и отзывают доступ на шлюзе", async () => {
+    const spaceAccess = new CortexSpaceAccess(rt.cortex, rt.redis, 60, `test-sa-${tag}:`);
+    const spacePresence = new SpacePresenceRegistry(rt.redis, 60, `test-sp-${tag}:`);
+    const gw = await startGateway({
+      runtime: new FakeRuntime(),
+      hub: new StreamHub(rt.stream, 200),
+      presence: new PresenceRegistry(rt.redis),
+      spacePresence,
+      spaceAccess,
+      bridge: new DeviceBridge(rt.redis),
+      revocations: new DeviceRevocations(rt.redis),
+      verifier: new TokenVerifier({ cortexUrl: stub.baseUrl }),
+      gatewayId: `gw-ev-${tag}`,
+      subscribeDeviceCalls: async () => () => undefined,
+    });
+    const revSub = rt.redis.duplicate();
+    const stopFeed = await followSpaceRevocations(gw, revSub);
+
+    const tokenFor = async (userId: string) => {
+      const res = await fetch(`${stub.baseUrl}/stub/session`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ userId }),
+      });
+      return ((await res.json()) as { token: string }).token;
+    };
+
+    const pub = publisher();
+    const publishBoth = async (body: Record<string, unknown>) => {
+      const ev = event(body);
+      await fetch(`${stub.baseUrl}/stub/events`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(ev),
+      });
+      await pub.publish(ev as never);
+    };
+
+    const startBlockedSpaceRun = async (runId: string, userId: string, spaceId: string) => {
+      const res = await fetch(`${stub.baseUrl}/internal/v1/runs`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${stub.technicalToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ runId, userId, agentId: "supplier-monitor", version: 8, spaceId, threadId: `thr-${tag}` }),
+      });
+      await rt.redis.set(`mb:run-token:${runId}`, ((await res.json()) as { token: string }).token, "EX", 3600);
+      await rt.client.workflow.start("agentWorkflow", {
+        taskQueue: `farm-${tag}`,
+        workflowId: runId,
+        args: [{ runId, kind: "farm", tenant: "acme", userId, agentId: "supplier-monitor", agentVersion: 8, task: "создай заказ", spaceId, threadId: `thr-${tag}` }],
+        typedSearchAttributes: [
+          { key: SA_TENANT, value: "acme" },
+          { key: SA_OWNER, value: userId },
+          { key: SA_KIND, value: "agent_run" },
+          { key: SA_AGENT, value: "supplier-monitor" },
+          { key: SA_SPACE, value: spaceId },
+        ],
+      });
+    };
+
+    const client7 = await openClient(gw.url, await tokenFor("user:7"));
+    const client42 = await openClient(gw.url, await tokenFor("user:42"));
+    try {
+      // Прогреваем кэш ролей и подписку user:7 в spc-events.
+      client7.send({ type: "space.subscribe", spaceId: "spc-events", threadId: `thr-${tag}` });
+      client42.send({ type: "space.subscribe", spaceId: "spc-events", threadId: `thr-${tag}` });
+      await until(async () => (await spacePresence.list("acme", "spc-events")).length === 2);
+
+      // 1. space.member_removed → отменяет запуск user:7, чистит кэш и отписывает поток на шлюзе.
+      const runRm = `run/acme/spc-rm-${tag}`;
+      await startBlockedSpaceRun(runRm, "user:7", "spc-events");
+      await delay(1_500);
+      await publishBoth({ type: "space.member_removed", spaceId: "spc-events", userId: "user:7" });
+      await until(async () => (await statusOf(runRm)) === "COMPLETED");
+      expect(((await rt.client.workflow.getHandle(runRm).result()) as { status: string }).status).toBe("cancelled");
+      await client7.waitFor((m) => m.type === "error" && m.code === "forbidden" && m.ref === "space.subscribe");
+      await until(async () => !(await spacePresence.list("acme", "spc-events")).some((p) => p.userId === "user:7"));
+      client7.send({ type: "threads.list", requestId: "after-rm", spaceId: "spc-events" });
+      await client7.waitFor((m) => m.type === "error" && m.code === "forbidden" && m.ref === "after-rm");
+
+      // 2. space.member_role_changed (на не-viewer) + 3. space.roster_changed → сигнал permissionsChanged в agentWorkflow.
+      const runKeep = `run/acme/spc-keep-${tag}`;
+      await startBlockedSpaceRun(runKeep, "user:42", "spc-events");
+      await delay(1_500);
+      await publishBoth({ type: "space.member_role_changed", spaceId: "spc-events", userId: "user:42", role: "editor" });
+      await until(async () => (await signals(runKeep)).filter((s) => s === "permissionsChanged").length >= 1);
+
+      await publishBoth({ type: "space.roster_changed", spaceId: "spc-events" });
+      await until(async () => (await signals(runKeep)).filter((s) => s === "permissionsChanged").length >= 2);
+
+      // 4. space.archived → останавливает и agentWorkflow, и SpaceThreadWorkflow треда, и отписывает оставшегося участника.
+      const threadId = `thr-arch-${tag}`;
+      const threadWfId = spaceThreadWorkflowId("acme", "spc-events", threadId);
+      await rt.client.workflow.start("spaceThreadWorkflow", {
+        taskQueue: `harness-${tag}`,
+        workflowId: threadWfId,
+        args: [{ tenant: "acme", spaceId: "spc-events", threadId, title: "Архивный", createdBy: "user:42" }],
+        typedSearchAttributes: spaceThreadSearchAttributes("acme", "spc-events", "user:42"),
+      });
+      await delay(1_500);
+
+      await publishBoth({ type: "space.archived", spaceId: "spc-events" });
+      await until(async () => (await statusOf(runKeep)) === "COMPLETED" && (await statusOf(threadWfId)) === "COMPLETED");
+      expect(((await rt.client.workflow.getHandle(runKeep).result()) as { status: string }).status).toBe("cancelled");
+      expect(((await rt.client.workflow.getHandle(threadWfId).result()) as { archived: boolean }).archived).toBe(true);
+      await client42.waitFor((m) => m.type === "error" && m.code === "forbidden" && m.ref === "space.subscribe");
+    } finally {
+      await pub.close();
+      await client7.close();
+      await client42.close();
+      await stopFeed();
+      revSub.disconnect();
+      await gw.close();
+    }
+  }, 90_000);
 });

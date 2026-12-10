@@ -17,12 +17,14 @@ import {
   proxyActivities,
   setHandler,
   TimeoutFailure,
+  upsertSearchAttributes,
   uuid4,
   workflowInfo,
   type ActivityOptions,
 } from "@temporalio/workflow";
+import { defineSearchAttributeKey, SearchAttributeType } from "@temporalio/common";
 import type { AgentEvent, StreamEventDraft } from "@megabrain/contracts";
-import { conversationTitle, routeTool, toShownMessages, withAttachments } from "@megabrain/contracts";
+import { agentEventId, conversationTitle, routeTool, toShownMessages, withAttachments } from "@megabrain/contracts";
 import { QUEUE_ACTIVITY_OPTIONS, toolActivity, toolTaskQueue } from "./dispatch.js";
 import {
   cancelSignal,
@@ -60,8 +62,8 @@ import type {
 
 /** Activity служебной очереди `system`, нужные циклу. */
 export interface RunActivities {
-  prepareRun(input: { runId: string; kind: "harness" | "farm"; tenant: string; userId: string; agentId: string; version: number; upgrade?: boolean; refresh?: boolean }): Promise<RunSetup>;
-  turnTools(input: { runId: string; kind: "harness" | "farm"; tenant: string; userId: string; deviceId?: string }): Promise<RunTool[]>;
+  prepareRun(input: { runId: string; kind: "harness" | "farm"; tenant: string; userId: string; agentId: string; version: number; spaceId?: string; upgrade?: boolean; refresh?: boolean }): Promise<RunSetup>;
+  turnTools(input: { runId: string; kind: "harness" | "farm"; tenant: string; userId: string; deviceId?: string; spaceId?: string }): Promise<RunTool[]>;
   publishStream(input: StreamPublish): Promise<void>;
   storeTranscript(input: { runId: string; messages: readonly ChatMessageData[] }): Promise<string>;
   loadTranscript(input: { ref: string }): Promise<ChatMessageData[]>;
@@ -74,7 +76,11 @@ export interface RunActivities {
 export interface ModelActivities {
   callModel(input: {
     request: { model: RunSetup["model"]; system?: string; messages: readonly ChatMessageData[]; tools: readonly { key: string; description: string; inputSchema: Record<string, unknown> }[]; responseSchema?: Record<string, unknown> };
-    stream?: { key: string; responseId: string };
+    stream?: {
+      key: string;
+      responseId: string;
+      meta?: { spaceId?: string; threadId?: string; runId?: string; author?: { kind: "user" | "agent"; id: string; name: string; agentVersion?: number } };
+    };
   }): Promise<ModelResponseData & { object?: unknown }>;
 }
 
@@ -108,6 +114,9 @@ function sizeOf(value: unknown): number {
 
 /** Маркер версии кода: проверка версии агента перед ходом harness'а и переход на меньшую (откат). */
 const VERSION_SWITCH_PATCH = "harness-agent-version-switch";
+const SA_STATUS_PATCH = "observability-sa-status";
+const FARM_TURN_FLUSH_PATCH = "observability-farm-turn-flush";
+const SA_STATUS_KEY = defineSearchAttributeKey("status", SearchAttributeType.KEYWORD);
 
 export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResult> {
   const info = workflowInfo();
@@ -129,6 +138,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   let turn: TurnState | undefined = c?.turn;
   const pending = new Map<string, PendingApproval>((c?.pending ?? []).map((p) => [p.requestId, p]));
   const decisions = new Map<string, "approved" | "rejected">();
+  const decisionUsers = new Map<string, string>();
   const agentVersion = c?.agentVersion ?? input.agentVersion;
   /** Версия, в переходе на которую cortex отказал: к ней не возвращаемся до новой публикации (иначе перенос на каждом ходу). */
   const versionRefused = c?.versionRefused;
@@ -145,6 +155,14 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   let permissionsDirty = false;
   let finalStatus: RunStatus | undefined;
   let status: RunSnapshot["status"] = "running";
+  let lastSearchStatus: string | undefined;
+  const setStatus = (next: RunSnapshot["status"] | RunStatus): void => {
+    status = next as RunSnapshot["status"];
+    if (patched(SA_STATUS_PATCH) && lastSearchStatus !== next) {
+      lastSearchStatus = next;
+      upsertSearchAttributes([{ key: SA_STATUS_KEY, value: next }]);
+    }
+  };
   let ready = false;
 
   // --- Обработчики сообщений ---
@@ -175,6 +193,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       const p = pending.get(d.requestId) as PendingApproval;
       const outcome = d.decision === "approve" ? "approved" : "rejected";
       decisions.set(d.requestId, outcome);
+      decisionUsers.set(d.requestId, d.userId);
       decidedRequests.add(d.requestId);
       pending.delete(d.requestId);
       return { requestId: d.requestId, outcome, scope: p.scope };
@@ -260,7 +279,15 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   if (c?.transcriptRef) messages = [...(await run.loadTranscript({ ref: c.transcriptRef })), ...messages];
 
   // --- Подготовка: спека, контекст, права (токен уже получен до старта workflow) ---
-  let setup = await run.prepareRun({ runId: input.runId, kind: input.kind, tenant: input.tenant, userId: input.userId, agentId: input.agentId, version: agentVersion });
+  let setup = await run.prepareRun({
+    runId: input.runId,
+    kind: input.kind,
+    tenant: input.tenant,
+    userId: input.userId,
+    agentId: input.agentId,
+    version: agentVersion,
+    ...(input.spaceId ? { spaceId: input.spaceId } : {}),
+  });
   const limits = (): RunSetup["limits"] => setup.limits;
   ready = true;
 
@@ -269,25 +296,46 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   // Идентификатор детерминирован (workflow, отрезок исполнения, номер), повтор публикации даёт тот же id.
   let eventSeq = 0;
   let agentEvents: AgentEvent[] = [];
+  const modelRef = () => ({ provider: setup.model.provider, id: setup.model.id });
+  const spaceAuthor = input.spaceId
+    ? { kind: "agent" as const, id: input.agentId, name: input.agentTitle ?? input.agentId, agentVersion }
+    : undefined;
   type EventBody<T> = T extends unknown ? Omit<T, "schema" | "id" | "time" | "tenant" | "user" | "agent" | "runId"> : never;
   const emit = (e: EventBody<Exclude<AgentEvent, { watchId: string }>>): void => {
     eventSeq += 1;
     agentEvents.push({
       schema: 1,
-      id: `${workflowId}@${info.runId}#${eventSeq}`,
+      id: agentEventId(workflowId, info.runId, eventSeq),
       time: new Date(Date.now()).toISOString(),
       tenant: input.tenant,
       user: input.userId,
       agent: { id: input.agentId, version: agentVersion },
+      kind: input.kind,
+      ...(isHarness ? { conversationId } : {}),
+      ...(input.spaceId ? { spaceId: input.spaceId } : {}),
+      ...(input.threadId ? { threadId: input.threadId } : {}),
       runId: input.runId,
       ...e,
     } as AgentEvent);
   };
   const publish = async (events: StreamEventDraft[]): Promise<void> => {
     if (!streamKey || (events.length === 0 && agentEvents.length === 0)) return;
+    const decorated: StreamEventDraft[] = input.spaceId
+      ? events.map((ev) =>
+          ev.type === "notification" || ev.type === "conversation.switched" || ev.type === "thread.message"
+            ? ev
+            : ({
+                spaceId: input.spaceId,
+                ...(input.threadId ? { threadId: input.threadId } : {}),
+                runId: input.runId,
+                ...(spaceAuthor ? { author: spaceAuthor } : {}),
+                ...ev,
+              } as StreamEventDraft),
+        )
+      : events;
     const batch = agentEvents;
     agentEvents = [];
-    await run.publishStream({ streamKey, events, ...(batch.length > 0 ? { agentEvents: batch } : {}) });
+    await run.publishStream({ streamKey, events: decorated, ...(batch.length > 0 ? { agentEvents: batch } : {}) });
   };
   const emitTurnCompleted = (t: TurnState): void => {
     const start = t.usageStart ?? ZERO;
@@ -296,9 +344,10 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       turn: t.responseSeq,
       steps: t.steps,
       usage: { inputTokens: usage.inputTokens - start.inputTokens, outputTokens: usage.outputTokens - start.outputTokens, totalTokens: usage.totalTokens - start.totalTokens },
+      model: modelRef(),
     });
   };
-  if (!c) emit({ type: "run.started", ...(input.parent ? { parentRunId: input.parent.workflowId } : {}) });
+  if (!c) emit({ type: "run.started", ...(input.parent ? { parentRunId: input.parent.workflowId } : {}), model: modelRef() });
 
   if (!isHarness && input.task && messages.length === 0 && !turn) queue.push({ clientMessageId: "task", text: input.task });
   const taskTitle = (input.task ?? "").slice(0, 120);
@@ -312,7 +361,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     }
     if (!turn) {
       if (isHarness) {
-        status = "idle";
+        setStatus("idle");
         await condition(() => !switching && (queue.length > 0 || taskResults.length > 0 || cancelled !== undefined || needsContinueAsNew()));
         if (cancelled) continue;
         if (taskResults.length > 0) {
@@ -333,13 +382,22 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       turn = { steps: 0, tokens: 0, activeMs: 0, responseSeq: messages.length, localRead: false, calls: [], usageStart: usage };
       currentDevice = next.deviceId;
     }
-    status = "running";
+    setStatus("running");
     if (onceSessionExpired(input.kind, lastUserActivityMs, Date.now())) onceApproved = new Set();
     if (permissionsDirty) {
       permissionsDirty = false;
       // Права изменились: пересчитать у cortex сейчас, не дожидаясь продления токена.
       try {
-        setup = await run.prepareRun({ runId: input.runId, kind: input.kind, tenant: input.tenant, userId: input.userId, agentId: input.agentId, version: agentVersion, refresh: true });
+        setup = await run.prepareRun({
+          runId: input.runId,
+          kind: input.kind,
+          tenant: input.tenant,
+          userId: input.userId,
+          agentId: input.agentId,
+          version: agentVersion,
+          ...(input.spaceId ? { spaceId: input.spaceId } : {}),
+          refresh: true,
+        });
       } catch (e) {
         // Cortex отказал в правах (агент остановлен, пользователь отключён): запуск завершается как отменённый.
         if (!isRunRevoked(e)) throw e;
@@ -363,7 +421,10 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     }
 
     if (outcome.kind === "continue_as_new") await continueAsNew();
-    if (outcome.kind !== "done") emitTurnCompleted(turn as TurnState);
+    if (outcome.kind !== "done") {
+      emitTurnCompleted(turn as TurnState);
+      if (!isHarness && outcome.kind !== "cancelled" && patched(FARM_TURN_FLUSH_PATCH)) await publish([]);
+    }
     turn = undefined;
     if (outcome.kind === "cancelled") {
       await withdrawPending("withdrawn");
@@ -392,9 +453,16 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     if (isHarness && needsContinueAsNew()) await continueAsNew();
   }
 
-  status = finalStatus as RunStatus;
+  setStatus(finalStatus as RunStatus);
   await run.finishRun({ runId: input.runId, status: finalStatus as RunStatus });
-  emit({ type: "run.completed", status: finalStatus as RunStatus, usage, durationMs: Math.max(0, Date.now() - runStartedMs) });
+  emit({
+    type: "run.completed",
+    status: finalStatus as RunStatus,
+    usage,
+    durationMs: Math.max(0, Date.now() - runStartedMs),
+    model: modelRef(),
+    ...(cancelled ? { reason: cancelled.slice(0, 100) } : {}),
+  });
   // У harness'а при отмене публикаций больше нет — события уходят отдельной публикацией.
   if (isHarness) await publish([]);
   const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant");
@@ -423,7 +491,14 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
 
   async function runTurn(t: TurnState): Promise<TurnOutcome> {
     const turnTools = isHarness
-      ? await run.turnTools({ runId: input.runId, kind: input.kind, tenant: input.tenant, userId: input.userId, ...(currentDevice ? { deviceId: currentDevice } : {}) })
+      ? await run.turnTools({
+          runId: input.runId,
+          kind: input.kind,
+          tenant: input.tenant,
+          userId: input.userId,
+          ...(currentDevice ? { deviceId: currentDevice } : {}),
+          ...(input.spaceId ? { spaceId: input.spaceId } : {}),
+        })
       : [];
     const tools = new Map<string, RunTool>([...setup.tools, ...turnTools].map((x) => [x.key, x]));
 
@@ -450,7 +525,24 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
             messages,
             tools: [...tools.values()].map((x) => ({ key: x.key, description: x.description, inputSchema: x.inputSchema })),
           },
-          ...(isHarness && streamKey ? { stream: { key: streamKey, responseId } } : {}),
+          ...((isHarness || Boolean(input.spaceId)) && streamKey
+            ? {
+                stream: {
+                  key: streamKey,
+                  responseId,
+                  ...(input.spaceId
+                    ? {
+                        meta: {
+                          spaceId: input.spaceId,
+                          ...(input.threadId ? { threadId: input.threadId } : {}),
+                          runId: input.runId,
+                          ...(spaceAuthor ? { author: spaceAuthor } : {}),
+                        },
+                      }
+                    : {}),
+                },
+              }
+            : {}),
         });
       } catch (e) {
         if (isCancellation(e)) throw e;
@@ -466,6 +558,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         // Ответ агента фермы в диалог не пишется: пользователь получает итог через task.update и harness.
         emitTurnCompleted(t);
         if (isHarness) await publish([{ type: "assistant.message", responseId, text: resp.text }]);
+        else if (patched(FARM_TURN_FLUSH_PATCH)) await publish([]);
         return { kind: "done" };
       }
       messages.push({ role: "assistant", content: resp.text, toolCalls: resp.toolCalls });
@@ -500,8 +593,12 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       const attach = call.tool === "run_agent" ? (call.input as { attach?: unknown[] } | undefined)?.attach : undefined;
       if (Array.isArray(attach) && attach.length > 0) ask = { kind: "ask", scope: "call", reason: "policy" };
       if (plan.kind === "classify") {
-        const verdict = await classify(tool, call);
-        if (verdict !== "clear") ask = { kind: "ask", scope: "call", reason: "policy" };
+        const verdict = await classify(t, tool, call);
+        if (verdict === "clear") {
+          emit({ type: "approval.decided", requestId: `${workflowId}|${call.id}`, tool: call.tool, decision: "approved", decidedBy: "auto" });
+        } else {
+          ask = { kind: "ask", scope: "call", reason: "policy" };
+        }
       }
       if (ask) {
         const requestId = `${workflowId}|${call.id}`;
@@ -515,6 +612,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         };
         pending.set(requestId, req);
         cs.status = "waiting";
+        setStatus("waiting_approval");
         emit({ type: "approval.requested", requestId, tool: call.tool, policy: tool.approval });
         await publish([{ type: "approval.request", requestId, tool: call.tool, args: req.args, runId: input.runId, agent: { id: input.agentId, version: agentVersion }, scope: ask.scope }]);
       } else {
@@ -523,16 +621,18 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     }
     if (cs.status === "waiting") {
       const requestId = `${workflowId}|${call.id}`;
-      status = "waiting_approval";
+      setStatus("waiting_approval");
       await condition(() => decisions.has(requestId) || cancelled !== undefined || needsContinueAsNew());
       if (!decisions.has(requestId)) {
         if (cancelled) throw new CancelledDuringWait();
         return "continue_as_new";
       }
-      status = "running";
+      setStatus("running");
       const outcome = decisions.get(requestId) as "approved" | "rejected";
+      const decider = decisionUsers.get(requestId);
       decisions.delete(requestId);
-      emit({ type: "approval.decided", requestId, tool: call.tool, decision: outcome, decidedBy: "user" });
+      decisionUsers.delete(requestId);
+      emit({ type: "approval.decided", requestId, tool: call.tool, decision: outcome, decidedBy: "user", ...(decider ? { decidedByUserId: decider } : {}) });
       if (outcome === "rejected") emit({ type: "tool.called", toolCallId: call.id, tool: call.tool, outcome: "rejected", durationMs: 0 });
       await publish([{ type: "approval.resolved", requestId, outcome }]);
       if (outcome === "rejected") {
@@ -546,6 +646,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     // Исполнение.
     const acts = toolActivity(call.tool, input.userId);
     if (!acts) {
+      emit({ type: "tool.called", toolCallId: call.id, tool: call.tool, outcome: "failed", errorCode: "tool_unavailable", durationMs: 0 });
+      await publish([{ type: "tool.finished", toolCallId: call.id, tool: call.tool, outcome: "failed" }]);
       cs.status = "done";
       cs.result = toolError(call, "tool_unavailable", `tool ${call.tool} is not available`);
       return "ok";
@@ -584,9 +686,18 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     }
     if (tool.source === "local" && (call.tool === "fs.read" || call.tool === "fs.search")) t.localRead = true;
     const toolOutcome = out.ok ? "ok" : out.error.code === "denied" ? "denied" : "failed";
-    // Только имя инструмента и идентификатор вызова: ни аргументов, ни результата (спека «Без содержимого и секретов»).
-    emit({ type: "tool.called", toolCallId: call.id, tool: call.tool, outcome: toolOutcome, durationMs: Math.max(0, Date.now() - started) });
     const saved = out.ok && "output" in out && routeTool(call.tool)?.name === "space.save_artifact" ? artifactOf(out.output) : undefined;
+    const errorCode = !out.ok && out.error.code ? out.error.code.slice(0, 100) : undefined;
+    // Только имя инструмента и идентификатор вызова: ни аргументов, ни результата (спека «Без содержимого и секретов»).
+    emit({
+      type: "tool.called",
+      toolCallId: call.id,
+      tool: call.tool,
+      outcome: toolOutcome,
+      durationMs: Math.max(0, Date.now() - started),
+      ...(errorCode ? { errorCode } : {}),
+      ...(saved ? { artifactPath: saved.path } : {}),
+    });
     await publish([{ type: "tool.finished", toolCallId: call.id, tool: call.tool, outcome: toolOutcome, ...(saved ? { artifact: saved } : {}) }]);
     cs.status = "done";
     cs.result = out.ok
@@ -601,7 +712,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     return "ok";
   }
 
-  async function classify(tool: RunTool, call: { tool: string; input: unknown }): Promise<"clear" | "caution"> {
+  async function classify(t: TurnState, tool: RunTool, call: { tool: string; input: unknown }): Promise<"clear" | "caution"> {
     try {
       const r = await model.callModel({
         request: {
@@ -614,6 +725,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
           responseSchema: AUTO_CLASSIFIER_SCHEMA,
         },
       });
+      t.tokens += r.usage.totalTokens;
+      usage = addUsage(usage, r.usage);
       const v = (r.object as { verdict?: string } | undefined)?.verdict;
       return v === "clear" ? "clear" : "caution";
     } catch (e) {
@@ -697,7 +810,16 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       current = await run.currentAgentVersion({ agentId: input.agentId });
       const switchTo = isHarness && patched(VERSION_SWITCH_PATCH) ? current !== null && current !== agentVersion && current !== versionRefused : current !== null && current > agentVersion;
       if (switchTo && current !== null) {
-        await run.prepareRun({ runId: input.runId, kind: input.kind, tenant: input.tenant, userId: input.userId, agentId: input.agentId, version: current, upgrade: true });
+        await run.prepareRun({
+          runId: input.runId,
+          kind: input.kind,
+          tenant: input.tenant,
+          userId: input.userId,
+          agentId: input.agentId,
+          version: current,
+          ...(input.spaceId ? { spaceId: input.spaceId } : {}),
+          upgrade: true,
+        });
         nextVersion = current;
         nextRefused = undefined;
       }

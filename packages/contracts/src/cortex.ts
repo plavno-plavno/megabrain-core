@@ -104,6 +104,12 @@ export const RunLimits = z.object({
   timeout: z.string().min(2),
 });
 
+export const CortexSpaceRole = z.enum(["owner", "editor", "viewer"]);
+export type CortexSpaceRole = z.infer<typeof CortexSpaceRole>;
+
+export const CapabilitySpaceRole = z.enum(["owner", "editor", "viewer", "agent"]);
+export type CapabilitySpaceRole = z.infer<typeof CapabilitySpaceRole>;
+
 /**
  * Токен полномочий запуска (спека `run-authorization`). Набор прав — перечнем (`tools`) или,
  * если он больше порога, хэшем (`tools_hash`); полный набор тогда отдаёт `GET /runs/{id}/permissions`.
@@ -120,12 +126,26 @@ export const CapabilityTokenClaims = z
     tools_hash: z.string().regex(/^sha256:[0-9a-f]{64}$/).optional(),
     limits: RunLimits,
     pv: z.number().int().nonnegative(),
+    space_id: z.string().min(1).optional(),
+    space_role: CapabilitySpaceRole.optional(),
   })
   .refine((c) => (c.tools === undefined) !== (c.tools_hash === undefined), {
     message: "exactly one of tools or tools_hash is required",
     path: ["tools"],
   });
 export type CapabilityTokenClaims = z.infer<typeof CapabilityTokenClaims>;
+
+/** Короткоживущий ES256-токен участника Space для HTTP-операций с файлами/артефактами. */
+export const SpaceTokenClaims = z.object({
+  ...jwtTimes,
+  aud: z.literal(CAPABILITY_TOKEN_AUDIENCE),
+  sub: z.string().min(1),
+  tenant: z.string().min(1),
+  space_id: z.string().min(1),
+  space_role: CortexSpaceRole,
+  pv: z.number().int().nonnegative(),
+});
+export type SpaceTokenClaims = z.infer<typeof SpaceTokenClaims>;
 
 /**
  * Хэш набора прав по каноническому виду: инструменты по возрастанию ключа, поля в порядке key, approval, risk.
@@ -200,6 +220,8 @@ export const AuthorizeRunRequest = z.object({
   version: z.number().int().positive(),
   /** Запуск-инициатор: права дочернего запуска не шире его прав. */
   parentRunId: z.string().min(1).optional(),
+  spaceId: z.string().min(1).max(64).optional(),
+  threadId: z.string().min(1).max(200).optional(),
 });
 export type AuthorizeRunRequest = z.infer<typeof AuthorizeRunRequest>;
 
@@ -295,6 +317,46 @@ export type MailboxToken = z.infer<typeof MailboxToken>;
 export const PhoneVerification = z.object({ phone: z.string().regex(/^\+[1-9]\d{6,14}$/), code: z.string().regex(/^\d{6}$/) });
 export type PhoneVerification = z.infer<typeof PhoneVerification>;
 
+export const SpaceConnectionRef = z.object({
+  id: z.string().min(1),
+  allowedTools: z.array(z.string().min(1)).optional(),
+});
+export type SpaceConnectionRef = z.infer<typeof SpaceConnectionRef>;
+
+/** `GET /internal/v1/spaces/{spaceId}` — метаданные и ростер общего пространства. */
+export const InternalSpaceInfo = z.object({
+  id: z.string().min(1),
+  tenant: z.string().min(1),
+  title: z.string(),
+  status: z.enum(["active", "archived"]),
+  quotaBytes: z.number().int().positive(),
+  agents: z.array(z.string()),
+  connections: z.array(SpaceConnectionRef),
+});
+export type InternalSpaceInfo = z.infer<typeof InternalSpaceInfo>;
+
+/** `GET /internal/v1/spaces/{spaceId}/members/{userId}` — членство, роль и ES256 `spaceToken`. */
+export const InternalSpaceMember = z.object({
+  spaceId: z.string().min(1),
+  userId: z.string().min(1),
+  role: CortexSpaceRole,
+  spaceToken: z.string().min(1),
+});
+export type InternalSpaceMember = z.infer<typeof InternalSpaceMember>;
+
+/** `GET /internal/v1/users/{userId}/spaces` — список Space пользователя. */
+export const InternalUserSpaces = z.object({
+  spaces: z.array(
+    z.object({
+      id: z.string().min(1),
+      title: z.string(),
+      role: CortexSpaceRole,
+      status: z.enum(["active", "archived"]),
+    }),
+  ),
+});
+export type InternalUserSpaces = z.infer<typeof InternalUserSpaces>;
+
 // ---------------------------------------------------------------------------------------------
 // События mb.cortex.events
 // ---------------------------------------------------------------------------------------------
@@ -330,6 +392,11 @@ export const CortexEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("user.phone_verification_requested"), ...eventBase, userId: z.string().min(1), verificationId: z.uuid() }),
   /** Пользователь попросил пробное уведомление из мастера настройки. */
   z.object({ type: z.literal("user.test_notification_requested"), ...eventBase, userId: z.string().min(1) }),
+  /** События совместных пространств (collaborative-spaces). */
+  z.object({ type: z.literal("space.member_removed"), ...eventBase, spaceId: z.string().min(1), userId: z.string().min(1) }),
+  z.object({ type: z.literal("space.member_role_changed"), ...eventBase, spaceId: z.string().min(1), userId: z.string().min(1), role: CortexSpaceRole }),
+  z.object({ type: z.literal("space.roster_changed"), ...eventBase, spaceId: z.string().min(1) }),
+  z.object({ type: z.literal("space.archived"), ...eventBase, spaceId: z.string().min(1) }),
 ]);
 export type CortexEvent = z.infer<typeof CortexEvent>;
 

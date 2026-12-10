@@ -66,7 +66,7 @@ export function createRunActivities(deps: RunActivityDeps) {
   }
 
   return {
-    async prepareRun(input: { runId: string; kind: RunKind; tenant: string; userId: string; agentId: string; version: number; upgrade?: boolean; refresh?: boolean }): Promise<RunSetupData> {
+    async prepareRun(input: { runId: string; kind: RunKind; tenant: string; userId: string; agentId: string; version: number; spaceId?: string; upgrade?: boolean; refresh?: boolean }): Promise<RunSetupData> {
       let grant;
       try {
         grant = input.upgrade
@@ -83,7 +83,9 @@ export function createRunActivities(deps: RunActivityDeps) {
       const ctx = await buildAgentContext(spec, deps.blobs);
       const tools: RunToolData[] = [];
       const mcpCache = new Map<string, Record<string, ToolDescriptor>>();
+      const inSpace = Boolean(input.spaceId || grant.claims.space_id);
       for (const t of specTools(spec)) {
+        if (inSpace && t.key.startsWith("fs.")) continue; // строгая изоляция устройств в Space
         const granted = grant.tool(t.key);
         if (!granted) continue; // спека шире прав пользователя — инструмент недоступен
         let descriptor: ToolDescriptor | undefined;
@@ -107,9 +109,9 @@ export function createRunActivities(deps: RunActivityDeps) {
       };
     },
 
-    /** Локальные инструменты устройства текущей реплики (только harness владельца, спека `device-tools-bridge`). */
-    async turnTools(input: { runId: string; kind: RunKind; tenant: string; userId: string; deviceId?: string }): Promise<RunToolData[]> {
-      if (input.kind !== "harness" || !input.deviceId) return [];
+    /** Локальные инструменты устройства текущей реплики (только личный harness, запрещено в Space). */
+    async turnTools(input: { runId: string; kind: RunKind; tenant: string; userId: string; deviceId?: string; spaceId?: string }): Promise<RunToolData[]> {
+      if (input.kind !== "harness" || !input.deviceId || input.spaceId) return [];
       const device = await deps.presence.get(input.tenant, input.userId, input.deviceId);
       if (!device) return [];
       return device.capabilities.map((key: LocalToolName) => ({

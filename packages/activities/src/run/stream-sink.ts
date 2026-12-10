@@ -1,7 +1,7 @@
 import { AgentEvent, type StreamEventDraft } from "@megabrain/contracts";
 import type { Redis } from "ioredis";
 import type { RedisStreamPort } from "@megabrain/stream";
-import type { DeltaSink } from "../model/activity.js";
+import type { DeltaSink, StreamMeta } from "../model/activity.js";
 
 /**
  * Поток диалога для activity (design, решение 3): фрагменты ответа модели и события workflow пишутся
@@ -9,11 +9,11 @@ import type { DeltaSink } from "../model/activity.js";
  */
 export function streamDeltaSink(port: RedisStreamPort): DeltaSink {
   return {
-    async reset(streamKey, responseId) {
-      await port.publish(streamKey, { type: "assistant.reset", responseId });
+    async reset(streamKey, responseId, meta?: StreamMeta) {
+      await port.publish(streamKey, { type: "assistant.reset", responseId, ...(meta ?? {}) });
     },
-    async delta(streamKey, responseId, text) {
-      await port.publish(streamKey, { type: "assistant.delta", responseId, text });
+    async delta(streamKey, responseId, text, meta?: StreamMeta) {
+      await port.publish(streamKey, { type: "assistant.delta", responseId, text, ...(meta ?? {}) });
     },
   };
 }

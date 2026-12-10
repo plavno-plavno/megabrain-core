@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { APPROVAL_POLICIES } from "./approval.js";
 import {
+  AuthorizeRunRequest,
   CAPABILITY_TOKEN_AUDIENCE,
   CORTEX_EVENTS_TOPIC,
   CORTEX_INTERNAL_PREFIX,
@@ -10,9 +11,13 @@ import {
   EXAMPLE_CAPABILITY_CLAIMS_LIST,
   EXAMPLE_GRANTED_TOOLS,
   GrantedTool,
+  InternalSpaceInfo,
+  InternalSpaceMember,
+  InternalUserSpaces,
   JWKS_PATH,
   SESSION_TOKEN_AUDIENCE,
   SessionTokenClaims,
+  SpaceTokenClaims,
   TOKEN_ALG,
   toolsHash,
   UserContacts,
@@ -248,5 +253,83 @@ describe("cortex: Общие константы", () => {
 
   it("JWKS_PATH === '/.well-known/jwks.json'", () => {
     expect(JWKS_PATH).toBe("/.well-known/jwks.json");
+  });
+});
+
+describe("collaborative-spaces: Схемы Space токенов, API и событий", () => {
+  it("CapabilityTokenClaims и SpaceTokenClaims принимают space_id и space_role", () => {
+    expect(
+      CapabilityTokenClaims.safeParse({
+        ...EXAMPLE_CAPABILITY_CLAIMS_LIST,
+        space_id: "shared:spc_01",
+        space_role: "editor",
+      }).success,
+    ).toBe(true);
+
+    expect(
+      SpaceTokenClaims.safeParse({
+        iss: "megabrain-cortex",
+        iat: 100,
+        exp: 400,
+        jti: "jti-sp-1",
+        aud: CAPABILITY_TOKEN_AUDIENCE,
+        sub: "user:42",
+        tenant: "acme",
+        space_id: "shared:spc_01",
+        space_role: "viewer",
+        pv: 7,
+      }).success,
+    ).toBe(true);
+
+    expect(
+      AuthorizeRunRequest.safeParse({
+        runId: "run-sp-1",
+        userId: "user:42",
+        agentId: "sales-report",
+        version: 1,
+        spaceId: "spc_01",
+        threadId: "thr_01",
+      }).success,
+    ).toBe(true);
+  });
+
+  it("внутренние схемы /internal/v1/spaces/* и /users/:id/spaces валидируют ответы Cortex", () => {
+    expect(
+      InternalSpaceInfo.safeParse({
+        id: "spc_01",
+        tenant: "acme",
+        title: "Финансы",
+        status: "active",
+        quotaBytes: 1024 * 1024,
+        agents: ["sales-report"],
+        connections: [{ id: "erp", allowedTools: ["orders.read"] }],
+      }).success,
+    ).toBe(true);
+
+    expect(
+      InternalSpaceMember.safeParse({
+        spaceId: "spc_01",
+        userId: "user:42",
+        role: "editor",
+        spaceToken: "eyJ.abc.sig",
+      }).success,
+    ).toBe(true);
+
+    expect(
+      InternalUserSpaces.safeParse({
+        spaces: [{ id: "spc_01", title: "Финансы", role: "owner", status: "active" }],
+      }).success,
+    ).toBe(true);
+  });
+
+  it("CortexEvent парсит все 4 события space.*", () => {
+    for (const ev of [
+      { type: "space.member_removed", ...eventBase, spaceId: "spc_01", userId: "user:7" },
+      { type: "space.member_role_changed", ...eventBase, spaceId: "spc_01", userId: "user:7", role: "viewer" },
+      { type: "space.roster_changed", ...eventBase, spaceId: "spc_01" },
+      { type: "space.archived", ...eventBase, spaceId: "spc_01" },
+    ]) {
+      expect(CortexEvent.safeParse(ev).success, ev.type).toBe(true);
+    }
   });
 });

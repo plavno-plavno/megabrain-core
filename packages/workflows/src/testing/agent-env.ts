@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { AgentEvent, StreamEventDraft } from "@megabrain/contracts";
+import { defineSearchAttributeKey, SearchAttributeType } from "@temporalio/common";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { Worker } from "@temporalio/worker";
 import { toolTaskQueue } from "../agent/dispatch.js";
@@ -79,13 +80,18 @@ const workflowsPath = fileURLToPath(
   new URL(existsSync(fileURLToPath(new URL("../workflows/index.ts", import.meta.url))) ? "../workflows/index.ts" : "../workflows/index.js", import.meta.url),
 );
 
+const TEST_SEARCH_ATTRIBUTES = ["tenant", "owner", "kind", "status", "agent", "space"].map((name) =>
+  defineSearchAttributeKey(name, SearchAttributeType.KEYWORD),
+);
+
 /** Окружение для тестов цикла агента: локальный сервер Temporal, подменённые модель и инструменты. */
 export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentTestEnv> {
-  const env = await TestWorkflowEnvironment.createLocal(
-    opts.dynamicConfig?.length
-      ? { server: { extraArgs: opts.dynamicConfig.flatMap((v) => ["--dynamic-config-value", v]) } }
-      : undefined,
-  );
+  const env = await TestWorkflowEnvironment.createLocal({
+    server: {
+      searchAttributes: TEST_SEARCH_ATTRIBUTES,
+      ...(opts.dynamicConfig?.length ? { extraArgs: opts.dynamicConfig.flatMap((v) => ["--dynamic-config-value", v]) } : {}),
+    },
+  });
   const published: StreamEventDraft[] = [];
   const modelCalls: AgentTestEnv["modelCalls"] = [];
   const toolCalls: AgentTestEnv["toolCalls"] = [];

@@ -1,0 +1,132 @@
+import { createHash } from "node:crypto";
+import { WorkflowExecutionAlreadyStartedError, type Client } from "@temporalio/client";
+import { ApplicationFailure } from "@temporalio/activity";
+import { CortexRefusedError, type CortexClient, type PermissionCache } from "@megabrain/auth";
+import { SA_AGENT, SA_KIND, SA_OWNER, SA_SPACE, SA_STATUS, SA_TENANT } from "../tools/system.js";
+
+export interface SpaceThreadActivityDeps {
+  readonly client: Client;
+  readonly cortex: CortexClient;
+  readonly permissions: PermissionCache;
+  readonly farmTaskQueue: string;
+  readonly spaceUrl?: string;
+  readonly technicalToken?: string;
+}
+
+export function createSpaceThreadActivities(deps: SpaceThreadActivityDeps) {
+  return {
+    async dispatchSpaceAgentRun(input: {
+      tenant: string;
+      spaceId: string;
+      threadId: string;
+      threadWorkflowId: string;
+      userId: string;
+      agentId: string;
+      prompt: string;
+      attachments?: readonly string[];
+      clientMessageId: string;
+    }): Promise<{ runId: string; agentId: string; agentVersion: number; agentTitle: string }> {
+      let agent;
+      try {
+        agent = await deps.cortex.getAgent(input.agentId);
+      } catch (e) {
+        if (e instanceof CortexRefusedError) {
+          throw ApplicationFailure.nonRetryable(`agent ${input.agentId} is not available: ${e.code}`, "AgentUnavailable");
+        }
+        throw e;
+      }
+      if (agent.status !== "active" || agent.currentVersion === null) {
+        throw ApplicationFailure.nonRetryable(`agent ${input.agentId} is not available`, "AgentUnavailable");
+      }
+
+      const suffix = createHash("sha256")
+        .update(`${input.threadWorkflowId}:${input.clientMessageId}:${input.agentId}`)
+        .digest("hex")
+        .slice(0, 16);
+      const runId = `run/${input.tenant}/${suffix}`;
+
+      try {
+        await deps.permissions.authorize({
+          runId,
+          userId: input.userId,
+          agentId: input.agentId,
+          version: agent.currentVersion,
+          spaceId: input.spaceId,
+          threadId: input.threadId,
+        });
+      } catch (e) {
+        if (e instanceof CortexRefusedError) {
+          throw ApplicationFailure.nonRetryable(`cortex refused the run: ${e.code}`, "RunRefused");
+        }
+        throw e;
+      }
+
+      if (input.attachments?.length) {
+        if (!deps.spaceUrl || !deps.technicalToken) {
+          throw ApplicationFailure.nonRetryable("space service is not configured for attachments", "SpaceUnavailable");
+        }
+        const expiresAt = new Date(Date.now() + 7 * 86_400_000).toISOString();
+        for (const att of input.attachments) {
+          const resource = att.startsWith("files:") ? att : `files:${att}`;
+          const res = await fetch(`${deps.spaceUrl}/v1/grants`, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${deps.technicalToken}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              tenant: input.tenant,
+              spaceId: `shared:${input.spaceId}`,
+              owner: input.userId,
+              runId,
+              resource,
+              expiresAt,
+            }),
+            signal: AbortSignal.timeout(10_000),
+          });
+          if (!res.ok) {
+            throw new Error(`space grant failed (${res.status})`);
+          }
+        }
+      }
+
+      const available = await deps.cortex.listAvailableAgents(input.userId).catch(() => ({ agents: [] }));
+      const agentTitle = available.agents.find((a) => a.id === input.agentId)?.title ?? input.agentId;
+
+      try {
+        await deps.client.workflow.start("agentWorkflow", {
+          taskQueue: deps.farmTaskQueue,
+          workflowId: runId,
+          args: [
+            {
+              runId,
+              kind: "farm",
+              tenant: input.tenant,
+              userId: input.userId,
+              agentId: input.agentId,
+              agentVersion: agent.currentVersion,
+              agentTitle,
+              spaceId: input.spaceId,
+              threadId: input.threadId,
+              task: input.prompt,
+              streamKey: input.threadWorkflowId,
+              parent: { workflowId: input.threadWorkflowId, taskId: runId },
+            },
+          ],
+          typedSearchAttributes: [
+            { key: SA_TENANT, value: input.tenant },
+            { key: SA_OWNER, value: input.userId },
+            { key: SA_KIND, value: "agent_run" },
+            { key: SA_AGENT, value: input.agentId },
+            { key: SA_SPACE, value: input.spaceId },
+            { key: SA_STATUS, value: "running" },
+          ],
+        });
+      } catch (e) {
+        if (!(e instanceof WorkflowExecutionAlreadyStartedError)) throw e;
+      }
+
+      return { runId, agentId: input.agentId, agentVersion: agent.currentVersion, agentTitle };
+    },
+  };
+}

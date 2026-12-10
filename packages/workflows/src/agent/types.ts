@@ -146,11 +146,16 @@ export interface AgentRunInput {
   readonly userId: string;
   readonly agentId: string;
   readonly agentVersion: number;
+  /** Человекочитаемое имя агента для атрибуции в общем пространстве. */
+  readonly agentTitle?: string;
+  /** Идентификатор общего пространства (`spc_...`) и треда при запуске из Space. */
+  readonly spaceId?: string;
+  readonly threadId?: string;
   /** Задача агента фермы — первое сообщение. */
   readonly task?: string;
-  /** Поток, куда идут события запуска: для harness'а — его собственный, для фермы — поток harness'а владельца. */
+  /** Поток, куда идут события запуска: для harness'а — его собственный, для фермы — поток harness'а или треда. */
   readonly streamKey?: string;
-  /** Запуск-родитель (harness), которому сообщить итог. */
+  /** Запуск-родитель (harness или SpaceThreadWorkflow), которому сообщить итог. */
   readonly parent?: { readonly workflowId: string; readonly taskId: string };
   readonly carried?: CarriedState;
 }

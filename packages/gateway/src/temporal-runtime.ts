@@ -1,31 +1,63 @@
+import { randomUUID } from "node:crypto";
 import { ActivityNotFoundError, type Client, WorkflowNotFoundError, WorkflowUpdateFailedError } from "@temporalio/client";
+import type { ThreadSummary } from "@megabrain/contracts";
+import type { CortexSpaceRole } from "@megabrain/contracts/cortex";
 import {
   cancelSignal,
   decideApprovalUpdate,
   harnessWorkflowId,
   readConversationUpdate,
   snapshotQuery,
+  spaceThreadSearchAttributes,
+  spaceThreadWorkflowId,
   switchConversationUpdate,
+  threadMessageSignal,
+  threadSnapshotQuery,
   userMessageSignal,
   type ApprovalDecisionAck,
   type ApprovalDecisionInput,
   type ConversationResult,
   type RunSnapshot,
+  type SpaceThreadSnapshot,
+  type ThreadMessageInput,
 } from "@megabrain/workflows";
 import { ApprovalRejectedError, ConversationError, type RuntimePort } from "./runtime-port.js";
 
 export const pauseSignalName = "pause";
 
+const quote = (v: string) => `'${v.replace(/'/g, "\\'")}'`;
+
 /** `RuntimePort` на клиенте Temporal. */
 export class TemporalRuntime implements RuntimePort {
+  private readonly updateTimeoutMs: number;
+  private readonly spaceTaskQueue: string;
+
   constructor(
     private readonly client: Client,
-    private readonly updateTimeoutMs = 10_000,
-  ) {}
+    opts: number | { updateTimeoutMs?: number; spaceTaskQueue?: string } = 10_000,
+  ) {
+    if (typeof opts === "number") {
+      this.updateTimeoutMs = opts;
+      this.spaceTaskQueue = "harness";
+    } else {
+      this.updateTimeoutMs = opts.updateTimeoutMs ?? 10_000;
+      this.spaceTaskQueue = opts.spaceTaskQueue ?? "harness";
+    }
+  }
 
   async sendUserMessage(tenant: string, userId: string, msg: { clientMessageId: string; text: string; attachments?: string[]; deviceId?: string }): Promise<boolean> {
     try {
       await this.client.workflow.getHandle(harnessWorkflowId(tenant, userId)).signal(userMessageSignal, msg);
+      return true;
+    } catch (e) {
+      if (e instanceof WorkflowNotFoundError) return false;
+      throw e;
+    }
+  }
+
+  async sendSpaceMessage(tenant: string, spaceId: string, threadId: string, msg: ThreadMessageInput): Promise<boolean> {
+    try {
+      await this.client.workflow.getHandle(spaceThreadWorkflowId(tenant, spaceId, threadId)).signal(threadMessageSignal, msg);
       return true;
     } catch (e) {
       if (e instanceof WorkflowNotFoundError) return false;
@@ -71,20 +103,32 @@ export class TemporalRuntime implements RuntimePort {
     }
   }
 
-  async controlTask(tenant: string, userId: string, taskId: string, command: "cancel" | "pause"): Promise<"ok" | "forbidden" | "not_found"> {
+  async controlTask(
+    tenant: string,
+    userId: string,
+    taskId: string,
+    command: "cancel" | "pause",
+    spaceRoleOf?: (spaceId: string) => Promise<CortexSpaceRole | undefined>,
+  ): Promise<"ok" | "forbidden" | "not_found"> {
     const handle = this.client.workflow.getHandle(taskId);
     let owner: unknown;
     let taskTenant: unknown;
+    let taskSpace: unknown;
     try {
       const d = await handle.describe();
       owner = d.searchAttributes.owner?.[0];
       taskTenant = d.searchAttributes.tenant?.[0];
+      taskSpace = d.searchAttributes.space?.[0];
     } catch (e) {
       if (e instanceof WorkflowNotFoundError) return "not_found";
       throw e;
     }
-    // Чужую задачу не трогаем и не раскрываем лишнего (спека `client-gateway`, «Отмена чужой задачи»).
-    if (owner !== userId || taskTenant !== tenant) return "forbidden";
+    if (taskTenant !== tenant) return "forbidden";
+    if (owner !== userId) {
+      if (typeof taskSpace !== "string" || !spaceRoleOf) return "forbidden";
+      const role = await spaceRoleOf(taskSpace);
+      if (role !== "owner" && role !== "editor") return "forbidden";
+    }
     if (command === "cancel") await handle.signal(cancelSignal, { reason: "cancelled by user" });
     else await handle.signal(pauseSignalName);
     return "ok";
@@ -97,6 +141,56 @@ export class TemporalRuntime implements RuntimePort {
       if (e instanceof WorkflowNotFoundError) return undefined;
       throw e;
     }
+  }
+
+  async spaceThreadSnapshot(tenant: string, spaceId: string, threadId: string): Promise<SpaceThreadSnapshot | undefined> {
+    try {
+      return await this.client.workflow.getHandle(spaceThreadWorkflowId(tenant, spaceId, threadId)).query(threadSnapshotQuery);
+    } catch (e) {
+      if (e instanceof WorkflowNotFoundError) return undefined;
+      throw e;
+    }
+  }
+
+  async listSpaceThreads(tenant: string, spaceId: string): Promise<ThreadSummary[]> {
+    const items: ThreadSummary[] = [];
+    const query = `tenant = ${quote(tenant)} AND space = ${quote(spaceId)} AND kind = 'space_thread' AND ExecutionStatus = 'Running'`;
+    for await (const wf of this.client.workflow.list({ query })) {
+      try {
+        const snap = await this.client.workflow.getHandle(wf.workflowId).query(threadSnapshotQuery);
+        if (!snap.archived) {
+          items.push({
+            id: snap.threadId,
+            spaceId: snap.spaceId,
+            title: snap.title,
+            updatedAt: snap.updatedAt,
+            messageCount: snap.messageCount,
+          });
+        }
+      } catch {
+        // workflow мог завершиться между списком и запросом
+      }
+      if (items.length >= 500) break;
+    }
+    return items.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  }
+
+  async createSpaceThread(tenant: string, spaceId: string, userId: string, title: string): Promise<ThreadSummary> {
+    const threadId = `thr_${randomUUID().slice(0, 12)}`;
+    const workflowId = spaceThreadWorkflowId(tenant, spaceId, threadId);
+    await this.client.workflow.start("spaceThreadWorkflow", {
+      workflowId,
+      taskQueue: this.spaceTaskQueue,
+      args: [{ tenant, spaceId, threadId, title, createdBy: userId }],
+      typedSearchAttributes: spaceThreadSearchAttributes(tenant, spaceId, userId),
+    });
+    return {
+      id: threadId,
+      spaceId,
+      title,
+      updatedAt: new Date().toISOString(),
+      messageCount: 0,
+    };
   }
 
   async completeDeviceCall(workflowId: string, activityId: string, result: unknown): Promise<"ok" | "gone"> {

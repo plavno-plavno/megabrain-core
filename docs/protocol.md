@@ -18,24 +18,29 @@
 |---|---|
 | `client.hello` | Устройство и его локальные инструменты: `protocol`, `deviceId`, `capabilities`, `roots`. Повторный `client.hello` полностью заменяет объявление |
 | `stream.resume` | Подписка на поток диалога с позиции после `cursor`; без курсора — с начала хранимого потока |
-| `user.message` | Реплика; `clientMessageId` защищает от повтора |
+| `user.message` | Реплика в личный harness или общий тред (`spaceId`, `threadId`, `mentions`, `attachments`); `clientMessageId` защищает от повтора |
+| `space.subscribe`, `space.unsubscribe` | Подписка и отписка от потока треда общего пространства (`spaceId`, `threadId`, `cursor?`) |
+| `threads.list`, `threads.create`, `threads.read` | Список тредов Space, создание нового треда, чтение истории треда; ответ несёт `requestId` |
+| `artifacts.pin` | Закрепление/открепление артефакта в Space (`spaceId`, `artifactId`, `pinned`, `tags?`) |
 | `approval.decision` | Решение по запросу согласования; `decisionId` защищает от повтора |
 | `task.cancel`, `task.pause` | Управление своей задачей фермы |
 | `device.result` | Результат локального инструмента по `callId` |
-| `files.list`, `files.upload`, `files.upload.confirm`, `files.download`, `files.delete` | Файлы пространства владельца; ответ несёт тот же `requestId` |
+| `files.list`, `files.upload`, `files.upload.confirm`, `files.download`, `files.delete` | Файлы личного пространства или общего Space (`spaceId?`); ответ несёт тот же `requestId` |
 | `conversations.list`, `conversations.read`, `conversations.switch` | Список диалогов, текст диалога, переключение (без `conversationId` — новый диалог); ответ несёт тот же `requestId` |
 
 | Шлюз → клиент | Назначение |
 |---|---|
-| `assistant.delta`, `assistant.message` | Фрагменты и готовый ответ; `responseId` связывает их |
+| `assistant.delta`, `assistant.message` | Фрагменты и готовый ответ (в общих тредах несут `spaceId`, `threadId`, `runId`, `author`); `responseId` связывает их |
+| `thread.message` | Человеческая реплика в треде общего пространства с `author` без запуска LLM |
 | `assistant.reset` | Частичный ответ `responseId` отменён (повтор вызова модели): убрать накопленный текст |
-| `tool.started`, `tool.finished` | Индикатор работы инструмента, без аргументов |
+| `tool.started`, `tool.finished` | Индикатор работы инструмента, без аргументов (в Space несут `spaceId`, `threadId`, `runId`, `author`) |
 | `approval.request`, `approval.resolved` | Запрос согласования и его снятие (решён на другом устройстве, отменён, истёк) |
 | `task.update`, `notification` | Статус задач и уведомления |
-| `stream.snapshot` | Состояние диалога вместо пропуска, если курсор клиента старше хранимого |
+| `stream.snapshot` | Состояние диалога или треда (`spaceId?`, `threadId?`) вместо пропуска, если курсор клиента старше хранимого |
 | `device.call` | Вызов локального инструмента на этом устройстве |
 | `files.listing`, `files.upload.ready`, `files.uploaded`, `files.download.ready`, `files.deleted` | Ответы на `files.*` |
 | `conversations.listing`, `conversations.transcript`, `conversations.switched` | Ответы на `conversations.*`; текст диалога — только реплики пользователя и ассистента |
+| `threads.listing`, `thread.created`, `thread.transcript`, `artifact.pinned` | Ответы на `threads.*` и `artifacts.pin` |
 | `conversation.switched` | Событие потока: harness сменил текущий диалог, устройство запрашивает его текст через `conversations.read` |
 | `error` | Ошибка с кодом из `ErrorCode` |
 
@@ -77,3 +82,19 @@
 ```
 
 Ответы шлюза в такой сессии: поток `tool.started`/`tool.finished`, `device.call` для `fs.search`, `assistant.delta` и `assistant.message`, при необходимости `approval.request` и `approval.resolved`.
+
+## Совместные пространства (Collaborative Spaces)
+
+- Клиент остаётся подписан на личный harness (`stream.resume`), запрашивает треды (`threads.list`, `threads.create`, `threads.read`) и для каждого открытого треда общего пространства отправляет `space.subscribe { spaceId, threadId, cursor? }` (и `space.unsubscribe` при закрытии вкладки).
+- События треда идут в поток `thread/{tenant}/{spaceId}/{threadId}` и всегда несут `spaceId`, `threadId` и атрибуцию `author: { kind, id, name, agentVersion? }`.
+- Сообщения `user.message { spaceId, threadId }` без упоминания `agent:{id}` в `mentions` транслируются в `thread.message` без вызова LLM. При вызове `@agent` локальные инструменты `fs.*` и `device.call` в Space не выдаются.
+- Присутствие участников в Space отслеживается в Redis `mb:space-presence:{tenant}:{spaceId}`; при отзыве доступа (`space.member_removed`, `space.member_role_changed`, `space.archived` из `mb.cortex.events`) шлюз немедленно сбрасывает кэш ролей и отписывает затронутые потоки.
+- Операции с файлами `files.* { spaceId }` проверяют роль участника в Cortex (`/internal/v1/spaces/{spaceId}/members/{userId}`): `owner`/`editor` могут загружать, удалять и вызывать `artifacts.pin`; `viewer` ограничен чтением и скачиванием (`403 forbidden` на запись).
+
+## Внутренний API Cortex для Spaces (проверяется `@megabrain/cortex-stub`)
+
+- `GET /internal/v1/spaces/{spaceId}` — метаданные и ростер (`agents`, `connections` с `allowedTools`).
+- `GET /internal/v1/spaces/{spaceId}/members/{userId}` — роль участника и короткоживущий ES256 `spaceToken` (`space_id = "shared:{spaceId}"`, `space_role`).
+- `GET /internal/v1/users/{userId}/spaces` — список доступных Space пользователя.
+- `POST /internal/v1/runs` — опциональные `spaceId`, `threadId`; при их наличии токен полномочий содержит `space_id`, `space_role` и не содержит `fs.*`.
+- События `mb.cortex.events`: `space.member_removed`, `space.member_role_changed`, `space.roster_changed`, `space.archived`.

@@ -4,6 +4,7 @@ export { ClientConnection, CLOSE_AUTH_EXPIRED, CLOSE_REVOKED, type ClientSocket,
 export { startGateway, type Gateway, type GatewayOptions } from "./server.js";
 export { ApprovalRejectedError, ConversationError, type RuntimePort } from "./runtime-port.js";
 export { TemporalRuntime } from "./temporal-runtime.js";
-export { followDeviceRevocations, type RevocationSubscriber } from "./revocation-feed.js";
+export { followDeviceRevocations, followSpaceRevocations, type RevocationSubscriber } from "./revocation-feed.js";
 export { FakeRuntime, openClient, startTestGateway, type TestClient, type TestGateway } from "./testing.js";
-export { FilesError, SpaceFiles, safeFileName, type FilesPort } from "./space-files.js";
+export { FilesError, SpaceFiles, safeFileName, type FilesPort, type PinArtifactResult } from "./space-files.js";
+export { CortexSpaceAccess, type SpaceAccessPort } from "./space-access.js";

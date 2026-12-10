@@ -549,3 +549,158 @@ describe("client-gateway: Сообщения до client.hello", () => {
     await c.close();
   });
 });
+
+describe("collaborative-spaces: Мультиплексирование подписок и Space Presence", () => {
+  let t: TestGateway;
+  beforeAll(async () => {
+    t = await startTestGateway(undefined, (cfg) => {
+      cfg.users["user:42"] = { status: "active", roles: ["employee"], email: "u42@acme.test", phone: null, preferredChannel: null, mailbox: null, canRun: [], deniedTools: [] };
+      cfg.users["user:viewer"] = { status: "active", roles: ["employee"], email: "viewer@acme.test", phone: null, preferredChannel: null, mailbox: null, canRun: [], deniedTools: [] };
+      cfg.users["user:outsider"] = { status: "active", roles: ["employee"], email: "out@acme.test", phone: null, preferredChannel: null, mailbox: null, canRun: [], deniedTools: [] };
+      cfg.spaces.spc_team = {
+        title: "Команда",
+        status: "active",
+        quotaBytes: 1024 * 1024 * 1024,
+        members: { "user:42": "owner", "user:viewer": "viewer" },
+        agents: [],
+        connections: [],
+      };
+    });
+  });
+  afterAll(async () => t?.close());
+
+  it("одновременная подписка на harness и несколько тредов + избирательный space.unsubscribe и mb:space-presence", async () => {
+    const c = await t.connect(await t.sessionToken("user:42", "dev-1"));
+    c.send({ type: "stream.resume" });
+    c.send({ type: "space.subscribe", spaceId: "spc_team", threadId: "thr_1" });
+    c.send({ type: "space.subscribe", spaceId: "spc_team", threadId: "thr_2" });
+    await new Promise((r) => setTimeout(r, 250));
+
+    const activePresence = await t.spacePresence.list("acme", "spc_team");
+    expect(activePresence.map((p) => p.userId)).toEqual(["user:42"]);
+
+    await t.stream.publish("harness/acme/user:42", { type: "assistant.message", responseId: "h-1", text: "личное сообщение" });
+    await t.stream.publish("thread/acme/spc_team/thr_1", {
+      type: "thread.message",
+      messageId: "m-1",
+      spaceId: "spc_team",
+      threadId: "thr_1",
+      author: { kind: "user", id: "user:viewer", name: "Viewer" },
+      text: "в треде 1",
+    });
+    await t.stream.publish("thread/acme/spc_team/thr_2", {
+      type: "thread.message",
+      messageId: "m-2",
+      spaceId: "spc_team",
+      threadId: "thr_2",
+      author: { kind: "user", id: "user:42", name: "Owner" },
+      text: "в треде 2",
+    });
+
+    await c.waitFor((m) => m.type === "assistant.message" && m.text === "личное сообщение");
+    await c.waitFor((m) => m.type === "thread.message" && m.threadId === "thr_1");
+    await c.waitFor((m) => m.type === "thread.message" && m.threadId === "thr_2");
+
+    // Отписываемся только от thr_1: thr_2 остаётся активным, и presence сохраняется.
+    c.send({ type: "space.unsubscribe", spaceId: "spc_team", threadId: "thr_1" });
+    await new Promise((r) => setTimeout(r, 150));
+    expect((await t.spacePresence.list("acme", "spc_team")).map((p) => p.userId)).toEqual(["user:42"]);
+
+    await t.stream.publish("thread/acme/spc_team/thr_1", {
+      type: "thread.message",
+      messageId: "m-after-unsub",
+      spaceId: "spc_team",
+      threadId: "thr_1",
+      author: { kind: "user", id: "user:42", name: "Owner" },
+      text: "не должно прийти",
+    });
+    await t.stream.publish("thread/acme/spc_team/thr_2", {
+      type: "thread.message",
+      messageId: "m-still-live",
+      spaceId: "spc_team",
+      threadId: "thr_2",
+      author: { kind: "user", id: "user:42", name: "Owner" },
+      text: "должно прийти",
+    });
+
+    await c.waitFor((m) => m.type === "thread.message" && m.messageId === "m-still-live");
+    expect(c.received.some((m) => m.type === "thread.message" && m.messageId === "m-after-unsub")).toBe(false);
+
+    // Отписка от последнего треда (или закрытие соединения) удаляет запись из mb:space-presence.
+    await c.close();
+    await new Promise((r) => setTimeout(r, 200));
+    expect(await t.spacePresence.list("acme", "spc_team")).toEqual([]);
+  });
+
+  it("догон/снимок со stale cursor в space.subscribe возвращает stream.snapshot с spaceId и threadId", async () => {
+    const key = "thread/acme/spc_team/thr_stale";
+    const cursors: string[] = [];
+    for (let i = 1; i <= 6; i += 1) {
+      const r = await t.stream.publish(key, {
+        type: "thread.message",
+        messageId: `old-${i}`,
+        spaceId: "spc_team",
+        threadId: "thr_stale",
+        author: { kind: "user", id: "user:42", name: "Owner" },
+        text: `старое-${i}`,
+      });
+      cursors.push(r.cursor);
+    }
+    const oldCursor = cursors[0];
+    await t.redis.xtrim(t.stream.key(key), "MAXLEN", 2);
+
+    t.runtime.spaceSnapshots.set("spc_team/thr_stale", {
+      ready: true,
+      archived: false,
+      spaceId: "spc_team",
+      threadId: "thr_stale",
+      title: "Снапшот",
+      updatedAt: "2026-12-10T10:00:00.000Z",
+      messageCount: 1,
+      messages: [
+        {
+          role: "user",
+          id: "trimmed",
+          text: "обрезанное",
+          spaceId: "spc_team",
+          threadId: "thr_stale",
+          author: { kind: "user", id: "user:42", name: "Owner" },
+        },
+      ],
+      activeRuns: [],
+    });
+
+    const c = await t.connect(await t.sessionToken("user:42"));
+    c.send({ type: "space.subscribe", spaceId: "spc_team", threadId: "thr_stale", cursor: oldCursor });
+    const snap = await c.waitFor((m) => m.type === "stream.snapshot");
+    expect(snap).toMatchObject({
+      type: "stream.snapshot",
+      spaceId: "spc_team",
+      threadId: "thr_stale",
+      messages: [{ id: "trimmed", text: "обрезанное" }],
+    });
+    await c.close();
+  });
+
+  it("проверяет роли viewer (read-only) и блокирует посторонних в Space", async () => {
+    const viewer = await t.connect(await t.sessionToken("user:viewer"));
+    const outsider = await t.connect(await t.sessionToken("user:outsider"));
+
+    viewer.send({ type: "threads.create", requestId: "tc-1", spaceId: "spc_team", title: "Новый тред" });
+    viewer.send({ type: "user.message", clientMessageId: "um-1", spaceId: "spc_team", threadId: "thr_1", text: "нельзя" });
+    const errCreate = await viewer.waitFor((m) => m.type === "error" && m.ref === "tc-1");
+    const errMsg = await viewer.waitFor((m) => m.type === "error" && m.ref === "user.message");
+    expect(errCreate).toMatchObject({ type: "error", code: "forbidden", ref: "tc-1" });
+    expect(errMsg).toMatchObject({ type: "error", code: "forbidden" });
+
+    viewer.send({ type: "threads.list", requestId: "tl-1", spaceId: "spc_team" });
+    await viewer.waitFor((m) => m.type === "threads.listing" && m.requestId === "tl-1");
+
+    outsider.send({ type: "space.subscribe", spaceId: "spc_team", threadId: "thr_1" });
+    const errOut = await outsider.waitFor((m) => m.type === "error" && m.ref === "space.subscribe");
+    expect(errOut).toMatchObject({ type: "error", code: "forbidden" });
+
+    await viewer.close();
+    await outsider.close();
+  });
+});

@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { AgentSpec, ApprovalPolicy } from "@megabrain/contracts";
-import { ConnectionInfo, LlmConnectionInfo, RiskClass } from "@megabrain/contracts/cortex";
+import { ConnectionInfo, CortexSpaceRole, LlmConnectionInfo, RiskClass } from "@megabrain/contracts/cortex";
 import { z } from "zod";
 
 /** Данные заглушки cortex (design, решение 14): всё, что настоящий cortex хранил бы в своей базе. */
@@ -56,6 +56,27 @@ export const StubConfig = z.object({
   llmConnections: z.array(LlmConnectionInfo).default([]),
   /** Закрытые MCP-подключения: их инструменты не попадают в права. */
   closedConnections: z.array(z.string()).default([]),
+  /** Совместные пространства и их состав/ростер для внутреннего API и тестов. */
+  spaces: z
+    .record(
+      z.string(),
+      z.object({
+        title: z.string(),
+        status: z.enum(["active", "archived"]).default("active"),
+        quotaBytes: z.number().int().positive().default(5 * 1024 * 1024 * 1024),
+        members: z.record(z.string(), CortexSpaceRole).default({}),
+        agents: z.array(z.string()).default([]),
+        connections: z
+          .array(
+            z.object({
+              id: z.string().min(1),
+              allowedTools: z.array(z.string().min(1)).optional(),
+            }),
+          )
+          .default([]),
+      }),
+    )
+    .default({}),
 });
 export type StubConfig = z.infer<typeof StubConfig>;
 export type StubConfigInput = z.input<typeof StubConfig>;

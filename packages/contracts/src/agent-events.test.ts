@@ -199,21 +199,105 @@ describe("agent-events: Поток токенов", () => {
   });
 });
 
+describe("agent-events: Расширенные метаданные (observability)", () => {
+  it("run.started: принимает kind, spaceId, threadId, conversationId и model", () => {
+    const res = AgentEvent.safeParse({
+      type: "run.started",
+      ...baseRun,
+      kind: "space_thread",
+      spaceId: "spc_01jf",
+      threadId: "thr_pricing",
+      conversationId: "conv-1",
+      model: { provider: "deepseek", id: "deepseek-chat" },
+    });
+    expect(res.success).toBe(true);
+  });
+
+  it("turn.completed и run.completed: принимают model и reason", () => {
+    const turnRes = AgentEvent.safeParse({
+      type: "turn.completed",
+      ...baseRun,
+      kind: "farm",
+      turn: 1,
+      steps: 2,
+      usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
+      model: { provider: "deepseek", id: "deepseek-chat" },
+    });
+    const runRes = AgentEvent.safeParse({
+      type: "run.completed",
+      ...baseRun,
+      kind: "harness",
+      status: "cancelled",
+      usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
+      durationMs: 1200,
+      model: { provider: "deepseek", id: "deepseek-chat" },
+      reason: "cancelled_by_admin",
+    });
+    expect(turnRes.success).toBe(true);
+    expect(runRes.success).toBe(true);
+  });
+
+  it("tool.called: принимает errorCode при сбое и artifactPath при сохранении артефакта", () => {
+    const failRes = AgentEvent.safeParse({
+      type: "tool.called",
+      ...baseRun,
+      toolCallId: "call-1",
+      tool: "mcp:erp/create_order",
+      outcome: "failed",
+      durationMs: 0,
+      errorCode: "tool_unavailable",
+    });
+    const artRes = AgentEvent.safeParse({
+      type: "tool.called",
+      ...baseRun,
+      toolCallId: "call-2",
+      tool: "space.save_artifact@1",
+      outcome: "ok",
+      durationMs: 42,
+      artifactPath: "artifacts/sales-report/run-1/report.md",
+    });
+    expect(failRes.success).toBe(true);
+    expect(artRes.success).toBe(true);
+  });
+
+  it("approval.decided: принимает decidedByUserId без текста или аргументов", () => {
+    const res = AgentEvent.safeParse({
+      type: "approval.decided",
+      ...baseRun,
+      requestId: "req-1",
+      tool: "mcp:erp/create_order",
+      decision: "approved",
+      decidedBy: "user",
+      decidedByUserId: "user:42",
+    });
+    expect(res.success).toBe(true);
+  });
+
+  it("строгий режим: отклоняет prompt и неизвестные поля содержимого на любом событии", () => {
+    for (const field of ["prompt", "args", "text", "content", "result", "secret"]) {
+      const res = AgentEvent.safeParse({ type: "run.started", ...baseRun, [field]: "leak" });
+      expect(res.success).toBe(false);
+    }
+  });
+});
+
 describe("agent-events: Повтор публикации", () => {
-  it("agentEventId('harness/acme/user:42', 7) === 'harness/acme/user:42#7'", () => {
-    expect(agentEventId("harness/acme/user:42", 7)).toBe("harness/acme/user:42#7");
+  it("agentEventId('harness/acme/user:42', 'run-1', 7) === 'harness/acme/user:42@run-1#7'", () => {
+    expect(agentEventId("harness/acme/user:42", "run-1", 7)).toBe("harness/acme/user:42@run-1#7");
   });
 
   it("повторный вызов даёт тот же id", () => {
-    const first = agentEventId("harness/acme/user:42", 7);
-    const second = agentEventId("harness/acme/user:42", 7);
+    const first = agentEventId("harness/acme/user:42", "run-1", 7);
+    const second = agentEventId("harness/acme/user:42", "run-1", 7);
     expect(first).toBe(second);
   });
 
-  it("разный seq даёт разный id", () => {
-    const a = agentEventId("harness/acme/user:42", 7);
-    const b = agentEventId("harness/acme/user:42", 8);
+  it("разный seq или разный runId после Continue-As-New даёт разный id", () => {
+    const a = agentEventId("harness/acme/user:42", "run-1", 7);
+    const b = agentEventId("harness/acme/user:42", "run-1", 8);
+    const c = agentEventId("harness/acme/user:42", "run-2", 7);
     expect(a).not.toBe(b);
+    expect(a).not.toBe(c);
   });
 });
 

@@ -26,9 +26,12 @@ const named: Record<string, z.ZodType> = {
   ConfirmUploadRequest: S.ConfirmUploadRequest,
   SaveArtifactRequest: S.SaveArtifactRequest,
   ArtifactCard: S.ArtifactCard,
+  PinArtifactRequest: S.PinArtifactRequest,
+  PinArtifactResponse: S.PinArtifactResponse,
   CreateGrantRequest: S.CreateGrantRequest,
   Grant: S.Grant,
   CloseRunResponse: S.CloseRunResponse,
+  SpaceSummaryResponse: S.SpaceSummaryResponse,
 };
 
 const schemas: Record<string, unknown> = {};
@@ -176,6 +179,16 @@ const doc = {
         responses: { "200": ok("ArtifactCard"), ...errors },
       },
     },
+    "/artifacts/{artifactId}/pin": {
+      post: {
+        tags: ["artifacts"],
+        operationId: "pinArtifact",
+        summary: "Закрепить или открепить артефакт (роль owner или editor)",
+        parameters: [idParam("artifactId")],
+        requestBody: { required: true, content: json("PinArtifactRequest") },
+        responses: { "200": ok("PinArtifactResponse"), ...errors },
+      },
+    },
     "/grants": {
       post: {
         tags: ["grants"],
@@ -202,6 +215,16 @@ const doc = {
         security: technical,
         parameters: [idParam("runId")],
         responses: { "200": ok("CloseRunResponse"), "401": errors["401"] },
+      },
+    },
+    "/internal/spaces/{tenant}/{spaceId}/summary": {
+      get: {
+        tags: ["spaces"],
+        operationId: "getSpaceSummary",
+        summary: "Метаданная сводка пространства без имён и содержимого файлов",
+        security: technical,
+        parameters: [idParam("tenant"), idParam("spaceId")],
+        responses: { "200": ok("SpaceSummaryResponse"), "401": errors["401"], "404": errors["404"] },
       },
     },
   },

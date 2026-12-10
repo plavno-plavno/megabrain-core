@@ -4,7 +4,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import type { TokenVerifier } from "@megabrain/auth";
 import { TokenError } from "@megabrain/auth";
 import type { SessionTokenClaims } from "@megabrain/contracts/cortex";
-import type { DeviceRevocations } from "@megabrain/stream";
+import type { DeviceRevocations, SpaceRevocationMessage } from "@megabrain/stream";
 import { ClientConnection, CLOSE_REVOKED, type ConnectionDeps } from "./connection.js";
 
 export interface GatewayOptions extends ConnectionDeps {
@@ -22,6 +22,8 @@ export interface Gateway {
   readonly connections: ReadonlySet<ClientConnection>;
   /** Закрыть соединения отозванного устройства (событие `device.revoked`). */
   revokeDevice(deviceId: string, revokedAtMs: number): Promise<number>;
+  /** Сбросить кэш ролей и закрыть подписки на Space при исключении участника / смене роли / архивации. */
+  revokeSpace(msg: SpaceRevocationMessage): Promise<number>;
   close(): Promise<void>;
 }
 
@@ -99,6 +101,18 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
           c.terminate(CLOSE_REVOKED, "forbidden", "device was revoked");
           n += 1;
         }
+      }
+      return n;
+    },
+    async revokeSpace(msg) {
+      await opts.spaceAccess?.invalidate(msg.tenant, msg.spaceId, msg.userId);
+      if (msg.kind === "roster_changed" || (msg.kind === "member_role_changed" && msg.role !== "viewer")) return 0;
+      let n = 0;
+      const reason = msg.kind === "archived" ? "space was archived" : "space access revoked";
+      for (const c of connections) {
+        if (c.tenant !== msg.tenant) continue;
+        if (msg.userId && c.userId !== msg.userId) continue;
+        n += await c.revokeSpace(msg.spaceId, reason);
       }
       return n;
     },

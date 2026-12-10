@@ -8,21 +8,28 @@ import {
   CreateUploadRequest,
   DownloadUrlRequest,
   HARNESS_AGENT_ID,
+  PinArtifactRequest,
+  PinArtifactResponse,
   ReadFileRequest,
   SaveArtifactRequest,
   SpacePath,
+  SpaceSummaryResponse,
   WriteFileRequest,
   type FileEntry,
+  type SpaceRole,
 } from "@megabrain/contracts";
 import type { TokenVerifier } from "@megabrain/auth";
-import type { ObjectStore, SpaceDb } from "./store.js";
+import { toSpaceId, type ObjectStore, type SpaceDb } from "./store.js";
 
-/** Кто вызывает: владелец, запуск и агент из проверенного токена полномочий. */
+/** Кто вызывает: пространство, пользователь, роль, и (для запуска) идентификаторы запуска и агента. */
 export interface Caller {
   readonly tenant: string;
+  readonly spaceId: string;
+  readonly user: string;
   readonly owner: string;
-  readonly runId: string;
-  readonly agentId: string;
+  readonly role: SpaceRole;
+  readonly runId?: string;
+  readonly agentId?: string;
   readonly harness: boolean;
 }
 
@@ -77,8 +84,11 @@ function toEntry(r: FileRow): FileEntry {
 }
 
 function runFolder(c: Caller): string {
-  return `artifacts/${c.agentId}/${encodeURIComponent(c.runId)}/`;
+  return `artifacts/${c.agentId ?? "unknown"}/${encodeURIComponent(c.runId ?? "unknown")}/`;
 }
+
+const canMemberRead = (c: Caller): boolean => c.role === "owner" || c.role === "editor" || c.role === "viewer";
+const canMemberWrite = (c: Caller): boolean => c.role === "owner" || c.role === "editor";
 
 /**
  * Space-сервис (спека `user-space`; API — `docs/api/space.md`). Каждый вызов сверяется и с токеном полномочий,
@@ -108,17 +118,40 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
   const caller = async (req: FastifyRequest): Promise<Caller> => {
     let claims;
     try {
-      claims = await opts.verifier.verifyCapability(bearer(req));
+      claims = await opts.verifier.verifySpaceCaller(bearer(req));
     } catch {
-      throw new HttpError(401, "unauthorized", "valid capability token required");
+      throw new HttpError(401, "unauthorized", "valid capability or space token required");
     }
-    return { tenant: claims.tenant, owner: claims.sub, runId: claims.run_id, agentId: claims.agent.id, harness: claims.agent.id === HARNESS_AGENT_ID };
+    if ("run_id" in claims) {
+      const harness = claims.agent.id === HARNESS_AGENT_ID;
+      const spaceId = claims.space_id ? toSpaceId(claims.space_id) : toSpaceId(claims.sub);
+      const role: SpaceRole = harness ? (claims.space_role ?? "owner") : "agent";
+      return {
+        tenant: claims.tenant,
+        spaceId,
+        user: claims.sub,
+        owner: claims.sub,
+        role,
+        runId: claims.run_id,
+        agentId: claims.agent.id,
+        harness,
+      };
+    }
+    return {
+      tenant: claims.tenant,
+      spaceId: toSpaceId(claims.space_id),
+      user: claims.sub,
+      owner: claims.sub,
+      role: claims.space_role,
+      harness: false,
+    };
   };
 
-  /** Право на чтение пути: harness владельца — всё; агент — папка своего запуска или действующий грант. */
+  /** Право на чтение пути: участники Space (owner/editor/viewer) — всё; агент — папка запуска или активный грант. */
   const canRead = async (q: pg.PoolClient, c: Caller, path: string): Promise<boolean> => {
-    if (c.harness) return true;
-    if (path.startsWith(runFolder(c))) return true;
+    if (canMemberRead(c)) return true;
+    if (c.runId && c.agentId && path.startsWith(runFolder(c))) return true;
+    if (!c.runId) return false;
     const r = await q.query<{ resource: string }>(
       "SELECT resource FROM grants WHERE run_id = $1 AND revoked_at IS NULL AND expires_at > $2",
       [c.runId, now()],
@@ -143,19 +176,19 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
     }
   };
 
-  /** Новая версия файла: прежняя версия остаётся доступной владельцу (спека «Версии файлов»). */
+  /** Новая версия файла: прежняя версия остаётся доступной участникам с правом чтения (спека «Версии файлов»). */
   const storeFile = async (
     q: pg.PoolClient,
-    c: { tenant: string; owner: string },
+    c: { tenant: string; spaceId: string; user: string },
     path: string,
     meta: { versionId: string; size: number; sha256: string; mediaType: string; authorUser: string; authorAgent?: string; authorRun?: string; sources: string[] },
   ): Promise<FileRow> => {
     await q.query("UPDATE files SET current = false WHERE path = $1 AND current", [path]);
     return (
       await q.query<FileRow>(
-        `INSERT INTO files (tenant, owner, path, version_id, size, sha256, media_type, author_user, author_agent, author_run, sources)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
-        [c.tenant, c.owner, path, meta.versionId, meta.size, meta.sha256, meta.mediaType, meta.authorUser, meta.authorAgent ?? null, meta.authorRun ?? null, JSON.stringify(meta.sources)],
+        `INSERT INTO files (tenant, space_id, owner, path, version_id, size, sha256, media_type, author_user, author_agent, author_run, sources)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
+        [c.tenant, c.spaceId, c.user, path, meta.versionId, meta.size, meta.sha256, meta.mediaType, meta.authorUser, meta.authorAgent ?? null, meta.authorRun ?? null, JSON.stringify(meta.sources)],
       )
     ).rows[0] as FileRow;
   };
@@ -165,11 +198,20 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
   app.post("/v1/spaces", async (req) => {
     technical(req);
     const b = CreateSpaceRequest.parse(req.body);
-    return db.as(b.tenant, b.user, async (q) => {
+    const spaceId = toSpaceId(b.spaceId ?? (b.user as string));
+    const kind = b.kind ?? (spaceId.startsWith("shared:") ? "shared" : "personal");
+    const ownerUser = b.user ?? (kind === "personal" ? spaceId.slice("personal:".length) : null);
+    return db.as(b.tenant, spaceId, async (q) => {
       const r = b.quotaBytes
-        ? await q.query("INSERT INTO spaces (tenant, owner, quota_bytes) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", [b.tenant, b.user, b.quotaBytes])
-        : await q.query("INSERT INTO spaces (tenant, owner) VALUES ($1, $2) ON CONFLICT DO NOTHING", [b.tenant, b.user]);
-      // Повторная подготовка не создаёт второе пространство, но квоту роли применяет.
+        ? await q.query(
+            "INSERT INTO spaces (tenant, space_id, kind, owner_user, owner, quota_bytes) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (tenant, space_id) DO NOTHING",
+            [b.tenant, spaceId, kind, ownerUser, ownerUser, b.quotaBytes],
+          )
+        : await q.query(
+            "INSERT INTO spaces (tenant, space_id, kind, owner_user, owner) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (tenant, space_id) DO NOTHING",
+            [b.tenant, spaceId, kind, ownerUser, ownerUser],
+          );
+      // Повторная подготовка не создаёт второе пространство, но квоту применяет.
       if (r.rowCount === 0 && b.quotaBytes) await q.query("UPDATE spaces SET quota_bytes = $1", [b.quotaBytes]);
       return { created: r.rowCount === 1 };
     });
@@ -177,7 +219,8 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
 
   app.get("/v1/quota", async (req) => {
     const c = await caller(req);
-    return db.as(c.tenant, c.owner, async (q) => {
+    if (!canMemberRead(c)) throw new HttpError(403, "forbidden", "quota requires space membership");
+    return db.as(c.tenant, c.spaceId, async (q) => {
       const s = (await q.query<{ quota_bytes: string; quota_files: number; inbox_retention_days: number }>("SELECT * FROM spaces")).rows[0];
       if (!s) throw notFound();
       const u = (await q.query<{ bytes: string; files: string }>("SELECT coalesce(sum(size),0) AS bytes, count(*) AS files FROM files WHERE current AND deleted_at IS NULL")).rows[0] as { bytes: string; files: string };
@@ -188,7 +231,7 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
   app.get<{ Querystring: { prefix?: string } }>("/v1/files", async (req) => {
     const c = await caller(req);
     const prefix = req.query.prefix ?? "";
-    return db.as(c.tenant, c.owner, async (q) => {
+    return db.as(c.tenant, c.spaceId, async (q) => {
       const rows = (await q.query<FileRow>("SELECT * FROM files WHERE current AND deleted_at IS NULL AND path LIKE $1 ORDER BY path", [`${prefix.replace(/[%_]/g, "\\$&")}%`])).rows;
       const visible: FileEntry[] = [];
       for (const r of rows) if (await canRead(q, c, r.path)) visible.push(toEntry(r));
@@ -198,9 +241,9 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
 
   app.get<{ Querystring: { path: string } }>("/v1/files/versions", async (req) => {
     const c = await caller(req);
-    if (!c.harness) throw notFound();
+    if (!canMemberRead(c)) throw notFound();
     const path = SpacePath.parse(req.query.path);
-    return db.as(c.tenant, c.owner, async (q) => {
+    return db.as(c.tenant, c.spaceId, async (q) => {
       const rows = (await q.query<FileRow>("SELECT * FROM files WHERE path = $1 ORDER BY created_at DESC", [path])).rows;
       if (rows.length === 0) throw notFound();
       return {
@@ -215,59 +258,59 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
   app.post("/v1/files/read", async (req) => {
     const c = await caller(req);
     const b = ReadFileRequest.parse(req.body);
-    const row = await db.as(c.tenant, c.owner, async (q) => {
+    const row = await db.as(c.tenant, c.spaceId, async (q) => {
       if (!(await canRead(q, c, b.path))) throw notFound();
       if (b.versionId) return (await q.query<FileRow>("SELECT * FROM files WHERE path = $1 AND version_id = $2", [b.path, b.versionId])).rows[0];
       return currentFile(q, b.path);
     });
     if (!row) throw notFound();
     // Для PDF, DOCX, XLSX из клиента рядом лежит извлечённый текст (`.derived/{путь}.txt`): модель читает его.
-    const derived = b.versionId || isTextual(row.media_type) ? undefined : await db.as(c.tenant, c.owner, (q) => currentFile(q, `.derived/${row.path}.txt`));
+    const derived = b.versionId || isTextual(row.media_type) ? undefined : await db.as(c.tenant, c.spaceId, (q) => currentFile(q, `.derived/${row.path}.txt`));
     const source = derived ?? row;
-    const text = new TextDecoder().decode(await objects.get(objects.key(c.tenant, c.owner, source.path), source.version_id === "null" ? undefined : source.version_id));
+    const text = new TextDecoder().decode(await objects.get(objects.key(c.tenant, c.spaceId, source.path), source.version_id === "null" ? undefined : source.version_id));
     const length = b.length ?? 65_536;
     return { path: row.path, text: text.slice(b.offset, b.offset + length), offset: b.offset, total: text.length, truncated: b.offset + length < text.length, untrusted: true as const };
   });
 
   app.post("/v1/files/write", async (req) => {
     const c = await caller(req);
-    if (!c.harness) throw new HttpError(403, "forbidden", "only the owner's personal agent writes outside its run folder");
+    if (!canMemberWrite(c)) throw new HttpError(403, "forbidden", "write requires owner or editor role");
     const b = WriteFileRequest.parse(req.body);
-    return db.as(c.tenant, c.owner, async (q) => {
+    return db.as(c.tenant, c.spaceId, async (q) => {
       await checkQuota(q, Buffer.byteLength(b.content, "utf8"));
-      const put = await objects.put(objects.key(c.tenant, c.owner, b.path), b.content, b.mediaType);
-      return toEntry(await storeFile(q, c, b.path, { ...put, mediaType: b.mediaType, authorUser: c.owner, authorAgent: c.agentId, authorRun: c.runId, sources: b.sources }));
+      const put = await objects.put(objects.key(c.tenant, c.spaceId, b.path), b.content, b.mediaType);
+      return toEntry(await storeFile(q, c, b.path, { ...put, mediaType: b.mediaType, authorUser: c.user, authorAgent: c.agentId, authorRun: c.runId, sources: b.sources }));
     });
   });
 
   app.delete<{ Querystring: { path: string } }>("/v1/files", async (req) => {
     const c = await caller(req);
-    if (!c.harness) throw new HttpError(403, "forbidden", "only the owner's personal agent deletes files");
+    if (!canMemberWrite(c)) throw new HttpError(403, "forbidden", "delete requires owner or editor role");
     const path = SpacePath.parse(req.query.path);
-    await db.as(c.tenant, c.owner, async (q) => {
+    await db.as(c.tenant, c.spaceId, async (q) => {
       const r = await q.query("UPDATE files SET deleted_at = now() WHERE path = $1 AND current AND deleted_at IS NULL", [path]);
       if (r.rowCount === 0) throw notFound();
     });
-    await objects.remove(objects.key(c.tenant, c.owner, path)); // версии остаются в бакете
+    await objects.remove(objects.key(c.tenant, c.spaceId, path)); // версии остаются в бакете
     return { path, deleted: true as const };
   });
 
   app.post("/v1/files/download-url", async (req) => {
     const c = await caller(req);
     const b = DownloadUrlRequest.parse(req.body);
-    const row = await db.as(c.tenant, c.owner, async (q) => ((await canRead(q, c, b.path)) ? currentFile(q, b.path) : undefined));
+    const row = await db.as(c.tenant, c.spaceId, async (q) => ((await canRead(q, c, b.path)) ? currentFile(q, b.path) : undefined));
     if (!row) throw notFound();
     const ttl = opts.downloadTtlSec ?? 300;
-    const url = await objects.downloadUrl(objects.key(c.tenant, c.owner, row.path), ttl, b.versionId ?? (row.version_id === "null" ? undefined : row.version_id));
+    const url = await objects.downloadUrl(objects.key(c.tenant, c.spaceId, row.path), ttl, b.versionId ?? (row.version_id === "null" ? undefined : row.version_id));
     return { url, expiresAt: new Date(now().getTime() + ttl * 1000).toISOString() };
   });
 
   app.post("/v1/uploads", async (req) => {
     const c = await caller(req);
-    if (!c.harness) throw new HttpError(403, "forbidden", "uploads from the device go through the owner's personal agent");
+    if (!canMemberWrite(c)) throw new HttpError(403, "forbidden", "uploads require owner or editor role");
     const b = CreateUploadRequest.parse(req.body);
     const ttl = opts.uploadTtlSec ?? 600;
-    return db.as(c.tenant, c.owner, async (q) => {
+    return db.as(c.tenant, c.spaceId, async (q) => {
       const existing = (await q.query<{ id: string; object_key: string; max_bytes: string; expires_at: Date }>("SELECT * FROM uploads WHERE idempotency_key = $1", [b.idempotencyKey])).rows[0];
       if (existing) {
         // Повтор вызова с тем же ключом — та же загрузка.
@@ -275,10 +318,10 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
       }
       await checkQuota(q, b.maxBytes);
       const id = randomUUID();
-      const objectKey = objects.key(c.tenant, c.owner, b.targetPath);
+      const objectKey = objects.key(c.tenant, c.spaceId, b.targetPath);
       const expiresAt = new Date(now().getTime() + ttl * 1000);
-      await q.query("INSERT INTO uploads (id, tenant, owner, target_path, object_key, max_bytes, idempotency_key, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)", [
-        id, c.tenant, c.owner, b.targetPath, objectKey, b.maxBytes, b.idempotencyKey, expiresAt,
+      await q.query("INSERT INTO uploads (id, tenant, space_id, owner, target_path, object_key, max_bytes, idempotency_key, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)", [
+        id, c.tenant, c.spaceId, c.user, b.targetPath, objectKey, b.maxBytes, b.idempotencyKey, expiresAt,
       ]);
       return { uploadId: id, url: await objects.uploadUrl(objectKey, ttl), expiresAt: expiresAt.toISOString(), maxBytes: b.maxBytes };
     });
@@ -286,8 +329,9 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
 
   app.post<{ Params: { uploadId: string } }>("/v1/uploads/:uploadId/confirm", async (req) => {
     const c = await caller(req);
+    if (!canMemberWrite(c)) throw new HttpError(403, "forbidden", "upload confirmation requires owner or editor role");
     const b = ConfirmUploadRequest.parse(req.body);
-    return db.as(c.tenant, c.owner, async (q) => {
+    return db.as(c.tenant, c.spaceId, async (q) => {
       const up = (await q.query<{ id: string; target_path: string; object_key: string; max_bytes: string; file_id: string | null }>("SELECT * FROM uploads WHERE id = $1 FOR UPDATE", [req.params.uploadId])).rows[0];
       if (!up) throw notFound();
       if (up.file_id) {
@@ -301,7 +345,7 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
       if (bytes.byteLength !== b.size || sha !== b.sha256 || bytes.byteLength > Number(up.max_bytes)) {
         throw new HttpError(409, "upload_mismatch", "uploaded object does not match the reported size and hash");
       }
-      const row = await storeFile(q, c, up.target_path, { versionId: head.versionId, size: b.size, sha256: sha, mediaType: head.mediaType, authorUser: c.owner, authorRun: c.runId, sources: ["device"] });
+      const row = await storeFile(q, c, up.target_path, { versionId: head.versionId, size: b.size, sha256: sha, mediaType: head.mediaType, authorUser: c.user, authorRun: c.runId, sources: ["device"] });
       await q.query("UPDATE uploads SET file_id = $1 WHERE id = $2", [row.id, up.id]);
       return toEntry(row);
     });
@@ -309,45 +353,151 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
 
   app.post("/v1/artifacts", async (req) => {
     const c = await caller(req);
+    if (!c.runId || !c.agentId) throw new HttpError(403, "forbidden", "artifacts require an agent or harness run token");
     const b = SaveArtifactRequest.parse(req.body);
     const path = runFolder(c) + b.name;
-    return db.as(c.tenant, c.owner, async (q) => {
+    return db.as(c.tenant, c.spaceId, async (q) => {
       await checkQuota(q, Buffer.byteLength(b.content, "utf8"));
-      const put = await objects.put(objects.key(c.tenant, c.owner, path), b.content, b.mediaType);
-      const file = await storeFile(q, c, path, { ...put, mediaType: b.mediaType, authorUser: c.owner, authorAgent: c.agentId, authorRun: c.runId, sources: b.sources });
-      const a = (await q.query<{ id: string; created_at: Date }>("INSERT INTO artifacts (tenant, owner, file_id, type, title) VALUES ($1,$2,$3,$4,$5) RETURNING id, created_at", [
-        c.tenant, c.owner, file.id, b.mediaType, b.title,
-      ])).rows[0] as { id: string; created_at: Date };
-      return { id: a.id, type: b.mediaType, title: b.title, path, author: toEntry(file).author, sources: b.sources, createdAt: a.created_at.toISOString() };
+      const put = await objects.put(objects.key(c.tenant, c.spaceId, path), b.content, b.mediaType);
+      const file = await storeFile(q, c, path, { ...put, mediaType: b.mediaType, authorUser: c.user, authorAgent: c.agentId, authorRun: c.runId, sources: b.sources });
+      const tags = b.tags ?? [];
+      const a = (
+        await q.query<{ id: string; created_at: Date; pinned: boolean; pinned_by: string | null; pinned_at: Date | null; thread_id: string | null; tags: string[] }>(
+          "INSERT INTO artifacts (tenant, space_id, owner, file_id, type, title, thread_id, tags) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb) RETURNING id, created_at, pinned, pinned_by, pinned_at, thread_id, tags",
+          [c.tenant, c.spaceId, c.user, file.id, b.mediaType, b.title, b.threadId ?? null, JSON.stringify(tags)],
+        )
+      ).rows[0] as { id: string; created_at: Date; pinned: boolean; pinned_by: string | null; pinned_at: Date | null; thread_id: string | null; tags: string[] };
+      return {
+        id: a.id,
+        type: b.mediaType,
+        title: b.title,
+        path,
+        author: toEntry(file).author,
+        sources: b.sources,
+        createdAt: a.created_at.toISOString(),
+        pinned: a.pinned,
+        pinnedBy: a.pinned_by,
+        pinnedAt: a.pinned_at?.toISOString() ?? null,
+        threadId: a.thread_id,
+        tags: a.tags ?? [],
+      };
+    });
+  });
+
+  app.post<{ Params: { artifactId: string } }>("/v1/artifacts/:artifactId/pin", async (req) => {
+    const c = await caller(req);
+    if (!canMemberWrite(c)) throw new HttpError(403, "forbidden", "pinning artifacts requires owner or editor role");
+    const b = PinArtifactRequest.parse(req.body);
+    return db.as(c.tenant, c.spaceId, async (q) => {
+      const updated = await q.query<{
+        id: string;
+        file_id: string;
+        pinned: boolean;
+        pinned_by: string | null;
+        pinned_at: Date | null;
+        thread_id: string | null;
+        tags: string[];
+      }>(
+        `UPDATE artifacts
+            SET pinned = $1,
+                pinned_by = $2,
+                pinned_at = CASE WHEN $1 THEN $3::timestamptz ELSE NULL END,
+                tags = COALESCE($4::jsonb, tags)
+          WHERE id = $5
+          RETURNING id, file_id, pinned, pinned_by, pinned_at, thread_id, tags`,
+        [b.pinned, b.pinned ? c.user : null, now().toISOString(), b.tags !== undefined ? JSON.stringify(b.tags) : null, req.params.artifactId],
+      );
+      const row = updated.rows[0];
+      if (!row) throw notFound();
+      const file = (await q.query<{ path: string }>("SELECT path FROM files WHERE id = $1", [row.file_id])).rows[0];
+      if (!file) throw notFound();
+      return PinArtifactResponse.parse({
+        id: row.id,
+        path: file.path,
+        pinned: row.pinned,
+        pinnedBy: row.pinned_by,
+        pinnedAt: row.pinned_at?.toISOString() ?? null,
+        threadId: row.thread_id,
+        tags: row.tags ?? [],
+      });
     });
   });
 
   app.post("/v1/grants", async (req) => {
+    const token = bearer(req);
+    if (opts.technicalTokens.includes(token)) {
+      const raw = req.body as { tenant?: string; spaceId?: string; owner?: string };
+      const tenant = typeof raw?.tenant === "string" && raw.tenant ? raw.tenant : "";
+      const rawSpace = raw?.spaceId ?? raw?.owner ?? "";
+      if (!tenant || !rawSpace) throw new HttpError(400, "invalid_request", "tenant and spaceId are required");
+      const spaceId = toSpaceId(rawSpace);
+      const b = CreateGrantRequest.parse(req.body);
+      return db.as(tenant, spaceId, async (q) => {
+        const g = (
+          await q.query("INSERT INTO grants (tenant, space_id, owner, run_id, resource, expires_at) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *", [
+            tenant,
+            spaceId,
+            raw?.owner ?? spaceId,
+            b.runId,
+            b.resource,
+            b.expiresAt,
+          ])
+        ).rows[0];
+        return grantOut(g);
+      });
+    }
     const c = await caller(req);
-    if (!c.harness) throw new HttpError(403, "forbidden", "grants are created by the owner's personal agent");
+    if (!canMemberWrite(c)) throw new HttpError(403, "forbidden", "grants are created by owner or editor");
     const b = CreateGrantRequest.parse(req.body);
-    return db.as(c.tenant, c.owner, async (q) => {
-      const g = (await q.query("INSERT INTO grants (tenant, owner, run_id, resource, expires_at) VALUES ($1,$2,$3,$4,$5) RETURNING *", [c.tenant, c.owner, b.runId, b.resource, b.expiresAt])).rows[0];
+    return db.as(c.tenant, c.spaceId, async (q) => {
+      const g = (await q.query("INSERT INTO grants (tenant, space_id, owner, run_id, resource, expires_at) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *", [c.tenant, c.spaceId, c.user, b.runId, b.resource, b.expiresAt])).rows[0];
       return grantOut(g);
     });
   });
 
   app.delete<{ Params: { grantId: string } }>("/v1/grants/:grantId", async (req) => {
     const c = await caller(req);
-    if (!c.harness) throw new HttpError(403, "forbidden", "grants are revoked by the owner's personal agent");
-    return db.as(c.tenant, c.owner, async (q) => {
+    if (!canMemberWrite(c)) throw new HttpError(403, "forbidden", "grants are revoked by owner or editor");
+    return db.as(c.tenant, c.spaceId, async (q) => {
       const g = (await q.query("UPDATE grants SET revoked_at = coalesce(revoked_at, now()) WHERE id = $1 RETURNING *", [req.params.grantId])).rows[0];
       if (!g) throw notFound();
       return grantOut(g);
     });
   });
 
-  app.post<{ Params: { runId: string }; Body: { tenant: string; owner: string } }>("/v1/runs/:runId/close", async (req) => {
+  app.post<{ Params: { runId: string }; Body: { tenant: string; spaceId?: string; owner?: string } }>("/v1/runs/:runId/close", async (req) => {
     technical(req);
-    const b = req.body as { tenant: string; owner: string };
-    return db.as(b.tenant, b.owner, async (q) => {
+    const b = req.body as { tenant: string; spaceId?: string; owner?: string };
+    const spaceId = toSpaceId(b.spaceId ?? b.owner ?? "");
+    return db.as(b.tenant, spaceId, async (q) => {
       const r = await q.query("UPDATE grants SET revoked_at = now() WHERE run_id = $1 AND revoked_at IS NULL", [req.params.runId]);
       return { runId: req.params.runId, revokedGrants: r.rowCount ?? 0 };
+    });
+  });
+
+  app.get<{ Params: { tenant: string; spaceId: string } }>("/v1/internal/spaces/:tenant/:spaceId/summary", async (req) => {
+    technical(req);
+    const { tenant, spaceId } = req.params;
+    return db.as(tenant, spaceId, async (q) => {
+      const s = (await q.query<{ quota_bytes: string }>("SELECT quota_bytes FROM spaces")).rows[0];
+      if (!s) throw notFound();
+      const u = (
+        await q.query<{ bytes: string; files: string }>("SELECT coalesce(sum(size), 0) AS bytes, count(*) AS files FROM files WHERE current AND deleted_at IS NULL")
+      ).rows[0] as { bytes: string; files: string };
+      const a = (
+        await q.query<{ artifacts: string }>("SELECT count(*) AS artifacts FROM artifacts a JOIN files f ON f.id = a.file_id WHERE f.current AND f.deleted_at IS NULL")
+      ).rows[0] as { artifacts: string };
+      const g = (
+        await q.query<{ grants: string }>("SELECT count(*) AS grants FROM grants WHERE revoked_at IS NULL AND expires_at > $1", [now()])
+      ).rows[0] as { grants: string };
+      return SpaceSummaryResponse.parse({
+        spaceId,
+        usedBytes: Number(u.bytes),
+        maxBytes: Number(s.quota_bytes),
+        fileCount: Number(u.files),
+        artifactCount: Number(a.artifacts),
+        activeGrantCount: Number(g.grants),
+      });
     });
   });
 

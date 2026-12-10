@@ -57,17 +57,30 @@ export const ClientHello = z.object({
   roots: z.array(WorkspaceRoot).max(100),
 });
 
+export const AuthorAttribution = z.object({
+  kind: z.enum(["user", "agent"]),
+  id,
+  name: z.string().min(1).max(200),
+  agentVersion: z.number().int().positive().optional(),
+});
+export type AuthorAttribution = z.infer<typeof AuthorAttribution>;
+
 export const UserMessage = z.object({
   type: z.literal("user.message"),
   /** Идентификатор от клиента: повтор с тем же значением не создаёт второй реплики. */
   clientMessageId: id,
   text: text.min(1),
-  /** Файлы пространства владельца, приложенные к реплике (пути `inbox/…`, `docs/…`, `artifacts/…`). */
+  /** Файлы пространства владельца или общего Space, приложенные к реплике (пути `inbox/…`, `docs/…`, `artifacts/…`). */
   attachments: z.array(z.string().min(1).max(1024)).max(10).optional(),
+  /** Контекст общего пространства и треда; без них реплика идёт в личный harness. */
+  spaceId: id.optional(),
+  threadId: id.optional(),
+  /** Упоминания (`agent:{id}`, `user:{id}`) для маршрутизации и уведомлений в треде. */
+  mentions: z.array(id).max(20).optional(),
 });
 
-// Файлы пространства владельца (спека `client-gateway`, «Файлы пространства в клиенте»). Шлюз обращается
-// к Space-сервису от имени harness'а владельца из проверенного токена; ответ несёт тот же `requestId`.
+// Файлы пространства (спека `client-gateway`, `collaborative-spaces`). При заданном `spaceId`
+// шлюз обращается к Space-сервису от имени участника с соответствующей ролью; иначе — в личное пространство.
 const requestId = id;
 
 export const FilesList = z.object({
@@ -75,6 +88,7 @@ export const FilesList = z.object({
   requestId,
   /** Префикс раздела: `inbox/`, `docs/`, `artifacts/`; без префикса — все разделы, кроме служебного. */
   prefix: z.string().max(1024).optional(),
+  spaceId: id.optional(),
 });
 
 export const FilesUpload = z.object({
@@ -84,6 +98,7 @@ export const FilesUpload = z.object({
   name: z.string().min(1).max(255),
   size: z.number().int().nonnegative(),
   mediaType: z.string().max(200).optional(),
+  spaceId: id.optional(),
 });
 
 export const FilesUploadConfirm = z.object({
@@ -94,12 +109,14 @@ export const FilesUploadConfirm = z.object({
   sha256: z.string().regex(/^[0-9a-f]{64}$/),
   /** Текст, извлечённый клиентом из PDF, DOCX, XLSX: агент читает его вместо двоичного файла. */
   text: z.string().max(2_000_000).optional(),
+  spaceId: id.optional(),
 });
 
 export const FilesDownload = z.object({
   type: z.literal("files.download"),
   requestId,
   path: z.string().min(1).max(1024),
+  spaceId: id.optional(),
 });
 
 // Диалоги пользователя (спека `client-gateway`, «Список и переключение диалогов»). Адресат — harness из токена.
@@ -116,6 +133,41 @@ export const FilesDelete = z.object({
   type: z.literal("files.delete"),
   requestId,
   path: z.string().min(1).max(1024),
+  spaceId: id.optional(),
+});
+
+// Подписки и треды общих пространств (спека `collaborative-spaces`).
+export const SpaceSubscribe = z.object({
+  type: z.literal("space.subscribe"),
+  spaceId: id,
+  threadId: id,
+  cursor: Cursor.optional(),
+});
+export const SpaceUnsubscribe = z.object({
+  type: z.literal("space.unsubscribe"),
+  spaceId: id,
+  threadId: id,
+});
+export const ThreadsList = z.object({ type: z.literal("threads.list"), requestId, spaceId: id });
+export const ThreadsCreate = z.object({
+  type: z.literal("threads.create"),
+  requestId,
+  spaceId: id,
+  title: z.string().trim().min(1).max(200),
+});
+export const ThreadsRead = z.object({
+  type: z.literal("threads.read"),
+  requestId,
+  spaceId: id,
+  threadId: id,
+});
+export const ArtifactsPin = z.object({
+  type: z.literal("artifacts.pin"),
+  requestId,
+  spaceId: id,
+  artifactId: id,
+  pinned: z.boolean(),
+  tags: z.array(z.string().min(1).max(100)).max(50).optional(),
 });
 
 export const ApprovalDecision = z.object({
@@ -170,6 +222,12 @@ export const ClientMessage = z.union([
   ConversationsList,
   ConversationsRead,
   ConversationsSwitch,
+  SpaceSubscribe,
+  SpaceUnsubscribe,
+  ThreadsList,
+  ThreadsCreate,
+  ThreadsRead,
+  ArtifactsPin,
 ]);
 export type ClientMessage = z.infer<typeof ClientMessage>;
 
@@ -189,6 +247,12 @@ export const CLIENT_MESSAGE_TYPES = [
   "conversations.list",
   "conversations.read",
   "conversations.switch",
+  "space.subscribe",
+  "space.unsubscribe",
+  "threads.list",
+  "threads.create",
+  "threads.read",
+  "artifacts.pin",
 ] as const;
 export type ClientMessageType = (typeof CLIENT_MESSAGE_TYPES)[number];
 
@@ -198,10 +262,17 @@ export type ClientMessageType = (typeof CLIENT_MESSAGE_TYPES)[number];
 
 /** Поля, общие для событий потока диалога. */
 const streamed = { cursor: Cursor };
+const spaceContext = {
+  spaceId: id.optional(),
+  threadId: id.optional(),
+  runId: id.optional(),
+  author: AuthorAttribution.optional(),
+};
 
 export const AssistantDelta = z.object({
   type: z.literal("assistant.delta"),
   ...streamed,
+  ...spaceContext,
   responseId: id,
   text: text,
 });
@@ -210,19 +281,33 @@ export const AssistantDelta = z.object({
 export const AssistantReset = z.object({
   type: z.literal("assistant.reset"),
   ...streamed,
+  ...spaceContext,
   responseId: id,
 });
 
 export const AssistantMessage = z.object({
   type: z.literal("assistant.message"),
   ...streamed,
+  ...spaceContext,
   responseId: id,
   text: text,
+});
+
+export const ThreadMessage = z.object({
+  type: z.literal("thread.message"),
+  ...streamed,
+  messageId: id,
+  spaceId: id,
+  threadId: id,
+  author: AuthorAttribution,
+  text: text,
+  attachments: z.array(z.string().max(1024)).max(10).optional(),
 });
 
 export const ToolStarted = z.object({
   type: z.literal("tool.started"),
   ...streamed,
+  ...spaceContext,
   toolCallId: id,
   tool: z.string().min(1).max(200),
   /** Короткое описание для индикатора; аргументы с путями и данными сюда не попадают. */
@@ -232,6 +317,7 @@ export const ToolStarted = z.object({
 export const ToolFinished = z.object({
   type: z.literal("tool.finished"),
   ...streamed,
+  ...spaceContext,
   toolCallId: id,
   tool: z.string().min(1).max(200),
   outcome: z.enum(["ok", "failed", "denied", "rejected", "cancelled"]),
@@ -242,6 +328,9 @@ export const ToolFinished = z.object({
 export const ApprovalRequest = z.object({
   type: z.literal("approval.request"),
   ...streamed,
+  spaceId: id.optional(),
+  threadId: id.optional(),
+  author: AuthorAttribution.optional(),
   requestId: id,
   tool: z.string().min(1).max(200),
   /** Аргументы вызова в виде для показа человеку. */
@@ -257,6 +346,7 @@ export const ApprovalRequest = z.object({
 export const ApprovalResolved = z.object({
   type: z.literal("approval.resolved"),
   ...streamed,
+  ...spaceContext,
   requestId: id,
   outcome: z.enum(["approved", "rejected", "withdrawn", "expired"]),
 });
@@ -264,6 +354,7 @@ export const ApprovalResolved = z.object({
 export const TaskUpdate = z.object({
   type: z.literal("task.update"),
   ...streamed,
+  ...spaceContext,
   taskId: id,
   kind: z.enum(["agent_run", "watch"]),
   title: z.string().max(500),
@@ -287,19 +378,26 @@ export const ConversationSwitched = z.object({
   conversationId,
 });
 
-/** Реплика диалога в виде для показа: только текст пользователя и ассистента. */
-const ShownMessage = z.object({
+/** Реплика диалога или треда в виде для показа. */
+export const ShownMessage = z.object({
   role: z.enum(["user", "assistant"]),
   id: id,
   text: text,
   attachments: z.array(z.string().max(1024)).max(10).optional(),
+  spaceId: id.optional(),
+  threadId: id.optional(),
+  runId: id.optional(),
+  author: AuthorAttribution.optional(),
+  ts: z.string().max(40).optional(),
 });
 
-/** Снимок диалога: отдаётся вместо пропуска, когда курсор клиента старше хранимого потока. */
+/** Снимок диалога или треда: отдаётся вместо пропуска, когда курсор клиента старше хранимого потока. */
 export const StreamSnapshot = z.object({
   type: z.literal("stream.snapshot"),
   /** Курсор, с которого продолжится поток после снимка. */
   cursor: Cursor,
+  spaceId: id.optional(),
+  threadId: id.optional(),
   messages: z.array(ShownMessage).max(1000),
   pendingApprovals: z.array(ApprovalRequest.omit({ type: true, cursor: true })).max(100),
   tasks: z.array(TaskUpdate.omit({ type: true, cursor: true })).max(500),
@@ -356,6 +454,42 @@ export const ConversationsListing = z.object({
 export const ConversationsTranscript = z.object({ type: z.literal("conversations.transcript"), requestId, conversationId, messages: z.array(ShownMessage).max(1000) });
 export const ConversationsSwitched = z.object({ type: z.literal("conversations.switched"), requestId, conversationId, messages: z.array(ShownMessage).max(1000) });
 
+export const ThreadSummary = z.object({
+  id: id,
+  spaceId: id,
+  title: z.string().max(200),
+  updatedAt: z.string().max(40),
+  messageCount: z.number().int().nonnegative(),
+});
+export const ThreadsListing = z.object({
+  type: z.literal("threads.listing"),
+  requestId,
+  spaceId: id,
+  threads: z.array(ThreadSummary).max(500),
+});
+export const ThreadCreated = z.object({
+  type: z.literal("thread.created"),
+  requestId,
+  thread: ThreadSummary,
+});
+export const ThreadTranscript = z.object({
+  type: z.literal("thread.transcript"),
+  requestId,
+  spaceId: id,
+  threadId: id,
+  messages: z.array(ShownMessage).max(1000),
+});
+export const ArtifactPinned = z.object({
+  type: z.literal("artifact.pinned"),
+  requestId,
+  spaceId: id,
+  artifactId: id,
+  pinned: z.boolean(),
+  pinnedBy: z.string().max(200).nullable(),
+  pinnedAt: z.string().max(40).nullable(),
+  tags: z.array(z.string().max(100)).max(50),
+});
+
 export const ErrorMessage = z.object({
   type: z.literal("error"),
   code: ErrorCode,
@@ -368,6 +502,7 @@ export const ServerMessage = z.discriminatedUnion("type", [
   AssistantDelta,
   AssistantReset,
   AssistantMessage,
+  ThreadMessage,
   ToolStarted,
   ToolFinished,
   ApprovalRequest,
@@ -385,6 +520,10 @@ export const ServerMessage = z.discriminatedUnion("type", [
   ConversationsListing,
   ConversationsTranscript,
   ConversationsSwitched,
+  ThreadsListing,
+  ThreadCreated,
+  ThreadTranscript,
+  ArtifactPinned,
   ErrorMessage,
 ]);
 export type ServerMessage = z.infer<typeof ServerMessage>;
@@ -394,6 +533,7 @@ export const StreamEvent = z.discriminatedUnion("type", [
   AssistantDelta,
   AssistantReset,
   AssistantMessage,
+  ThreadMessage,
   ToolStarted,
   ToolFinished,
   ApprovalRequest,
@@ -408,11 +548,18 @@ export type StreamEventDraft = StreamEvent extends infer E ? (E extends { cursor
 
 export type ClientHello = z.infer<typeof ClientHello>;
 export type UserMessage = z.infer<typeof UserMessage>;
+export type SpaceSubscribe = z.infer<typeof SpaceSubscribe>;
+export type SpaceUnsubscribe = z.infer<typeof SpaceUnsubscribe>;
+export type ThreadsList = z.infer<typeof ThreadsList>;
+export type ThreadsCreate = z.infer<typeof ThreadsCreate>;
+export type ThreadsRead = z.infer<typeof ThreadsRead>;
+export type ArtifactsPin = z.infer<typeof ArtifactsPin>;
 export type ApprovalDecision = z.infer<typeof ApprovalDecision>;
 export type DeviceResult = z.infer<typeof DeviceResult>;
 export type DeviceCall = z.infer<typeof DeviceCall>;
 export type ApprovalRequest = z.infer<typeof ApprovalRequest>;
 export type ApprovalResolved = z.infer<typeof ApprovalResolved>;
+export type ThreadMessage = z.infer<typeof ThreadMessage>;
 export type TaskUpdate = z.infer<typeof TaskUpdate>;
 export type StreamSnapshot = z.infer<typeof StreamSnapshot>;
 export type ErrorMessage = z.infer<typeof ErrorMessage>;
@@ -422,6 +569,11 @@ export type FilesUploadReady = z.infer<typeof FilesUploadReady>;
 export type FilesUploaded = z.infer<typeof FilesUploaded>;
 export type FilesDownloadReady = z.infer<typeof FilesDownloadReady>;
 export type ConversationSummary = z.infer<typeof ConversationSummary>;
+export type ThreadSummary = z.infer<typeof ThreadSummary>;
+export type ThreadsListing = z.infer<typeof ThreadsListing>;
+export type ThreadCreated = z.infer<typeof ThreadCreated>;
+export type ThreadTranscript = z.infer<typeof ThreadTranscript>;
+export type ArtifactPinned = z.infer<typeof ArtifactPinned>;
 export type ShownMessage = z.infer<typeof ShownMessage>;
 
 /** Блок вложений в тексте реплики для модели; шлюз отделяет его при показе снимка диалога. */
@@ -479,6 +631,12 @@ const CLIENT_SCHEMAS: Record<ClientMessageType, z.ZodType<ClientMessage>> = {
   "conversations.list": ConversationsList,
   "conversations.read": ConversationsRead,
   "conversations.switch": ConversationsSwitch,
+  "space.subscribe": SpaceSubscribe,
+  "space.unsubscribe": SpaceUnsubscribe,
+  "threads.list": ThreadsList,
+  "threads.create": ThreadsCreate,
+  "threads.read": ThreadsRead,
+  "artifacts.pin": ArtifactsPin,
 };
 
 export type ParseClientMessageResult =

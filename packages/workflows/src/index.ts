@@ -21,3 +21,16 @@ export { planApproval, onceSessionExpired, ONCE_SESSION_IDLE_MS, type ApprovalCo
 export { harnessWorkflowId, type RunActivities, type ModelActivities } from "./agent/agent-workflow.js";
 export type { ProvisionResult, ProvisioningActivities } from "./workflows/provision.js";
 export { pauseWatchSignal, resumeWatchSignal, watchStateQuery, type NotifyActivities, type WatchActivities, type WatchCarried, type WatchInput } from "./watch/watch-workflow.js";
+export {
+  spaceThreadSearchAttributes,
+  spaceThreadWorkflowId,
+  threadMessageSignal,
+  threadSnapshotQuery,
+  type ActiveSpaceRun,
+  type SpaceThreadActivities,
+  type SpaceThreadCarried,
+  type SpaceThreadInput,
+  type SpaceThreadResult,
+  type SpaceThreadSnapshot,
+  type ThreadMessageInput,
+} from "./space/space-thread-workflow.js";

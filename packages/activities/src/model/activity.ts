@@ -1,17 +1,25 @@
 import { ApplicationFailure, Context } from "@temporalio/activity";
+import type { AuthorAttribution } from "@megabrain/contracts";
 import { ModelError, type ModelPort, type ModelRequest, type ModelResponse } from "./port.js";
+
+export interface StreamMeta {
+  readonly spaceId?: string;
+  readonly threadId?: string;
+  readonly runId?: string;
+  readonly author?: AuthorAttribution;
+}
 
 /** Куда activity пишет фрагменты ответа: поток диалога (`StreamPort`, design, решение 3). */
 export interface DeltaSink {
   /** Частичный ответ предыдущей попытки отменяется: клиент получит `assistant.reset`. */
-  reset(streamKey: string, responseId: string): Promise<void>;
-  delta(streamKey: string, responseId: string, text: string): Promise<void>;
+  reset(streamKey: string, responseId: string, meta?: StreamMeta): Promise<void>;
+  delta(streamKey: string, responseId: string, text: string, meta?: StreamMeta): Promise<void>;
 }
 
 export interface CallModelInput {
   readonly request: ModelRequest;
   /** Куда стримить фрагменты; без него вызов идёт без стрима (агенты фермы, оценки). */
-  readonly stream?: { readonly key: string; readonly responseId: string };
+  readonly stream?: { readonly key: string; readonly responseId: string; readonly meta?: StreamMeta };
 }
 
 export interface ModelActivityDeps {
@@ -33,7 +41,10 @@ export function createModelActivities(deps: ModelActivityDeps) {
     async callModel(input: CallModelInput): Promise<ModelResponse> {
       const ctx = Context.current();
       const { stream } = input;
-      if (stream && deps.sink && ctx.info.attempt > 1) await deps.sink.reset(stream.key, stream.responseId);
+      if (stream && deps.sink && ctx.info.attempt > 1) {
+        if (stream.meta) await deps.sink.reset(stream.key, stream.responseId, stream.meta);
+        else await deps.sink.reset(stream.key, stream.responseId);
+      }
       let last = 0;
       const beat = (): void => {
         const now = Date.now();
@@ -46,7 +57,14 @@ export function createModelActivities(deps: ModelActivityDeps) {
         return await deps.port.call(input.request, {
           signal: ctx.cancellationSignal,
           onProgress: beat,
-          ...(stream && deps.sink ? { onDelta: (text: string) => deps.sink?.delta(stream.key, stream.responseId, text) } : {}),
+          ...(stream && deps.sink
+            ? {
+                onDelta: (text: string) =>
+                  stream.meta
+                    ? deps.sink?.delta(stream.key, stream.responseId, text, stream.meta)
+                    : deps.sink?.delta(stream.key, stream.responseId, text),
+              }
+            : {}),
         });
       } catch (e) {
         if (e instanceof ModelError) {

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { WorkflowExecutionAlreadyStartedError, type Client } from "@temporalio/client";
 import { CreateWatchInput, DEFAULT_WATCH_QUOTAS, durationToMs, type WatchQuotas, type WatchSpec, type WatchState } from "@megabrain/contracts";
-import { SA_KIND, SA_OWNER, SA_STATUS, SA_TENANT } from "../tools/system.js";
+import { SA_AGENT, SA_KIND, SA_OWNER, SA_STATUS, SA_TENANT } from "../tools/system.js";
 import { ToolError, type ToolHandler } from "../tools/types.js";
 
 export interface WatchToolDeps {
@@ -71,6 +71,7 @@ export function watchTools(deps: WatchToolDeps): ToolHandler[] {
               { key: SA_TENANT, value: ctx.tenant },
               { key: SA_OWNER, value: ctx.userId },
               { key: SA_KIND, value: "watch" },
+              { key: SA_AGENT, value: "watch" },
               { key: SA_STATUS, value: "active" },
             ],
           });

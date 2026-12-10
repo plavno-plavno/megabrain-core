@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { StreamEventDraft, WatchSpec } from "@megabrain/contracts";
+import { defineSearchAttributeKey, SearchAttributeType } from "@temporalio/common";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { Worker } from "@temporalio/worker";
 import { toolTaskQueue } from "../agent/dispatch.js";
@@ -35,9 +36,26 @@ const workflowsPath = fileURLToPath(
   new URL(existsSync(fileURLToPath(new URL("../workflows/index.ts", import.meta.url))) ? "../workflows/index.ts" : "../workflows/index.js", import.meta.url),
 );
 
+const TEST_SEARCH_ATTRIBUTES = ["tenant", "owner", "kind", "status", "agent", "space"].map((name) =>
+  defineSearchAttributeKey(name, SearchAttributeType.KEYWORD),
+);
+
 /** Окружение с пропуском времени: часы тестового сервера идут вперёд, пока workflow спит. */
 export async function createWatchTestEnv(opts: WatchTestOptions): Promise<WatchTestEnv> {
-  const env = opts.realTime ? await TestWorkflowEnvironment.createLocal() : await TestWorkflowEnvironment.createTimeSkipping();
+  const env = opts.realTime
+    ? await TestWorkflowEnvironment.createLocal({ server: { searchAttributes: TEST_SEARCH_ATTRIBUTES } })
+    : await TestWorkflowEnvironment.createTimeSkipping();
+  if (!opts.realTime) {
+    await env.connection.operatorService
+      .addSearchAttributes({
+        namespace: "default",
+        searchAttributes: { tenant: 2, owner: 2, kind: 2, status: 2, agent: 2, space: 2 },
+      })
+      .catch((e: unknown) => {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (!msg.includes("AlreadyExists")) throw e;
+      });
+  }
   const taskQueue = `watch-test-${randomUUID().slice(0, 8)}`;
   const checks: number[] = [];
   const evaluations: string[] = [];

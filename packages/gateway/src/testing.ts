@@ -1,24 +1,33 @@
 import { randomUUID } from "node:crypto";
 import { Redis } from "ioredis";
 import WebSocket from "ws";
-import { TokenVerifier } from "@megabrain/auth";
-import type { ServerMessage } from "@megabrain/contracts";
+import { CortexClient, TokenVerifier } from "@megabrain/auth";
+import type { ServerMessage, ThreadSummary } from "@megabrain/contracts";
+import type { CortexSpaceRole } from "@megabrain/contracts/cortex";
 import { startStub, type RunningStub, type StubConfig } from "@megabrain/cortex-stub";
-import { DeviceBridge, DeviceRevocations, PresenceRegistry, RedisStreamPort, StreamHub } from "@megabrain/stream";
-import type { ApprovalDecisionAck, ApprovalDecisionInput, ConversationResult, RunSnapshot } from "@megabrain/workflows";
+import { DeviceBridge, DeviceRevocations, PresenceRegistry, RedisStreamPort, SpacePresenceRegistry, StreamHub } from "@megabrain/stream";
+import type { ApprovalDecisionAck, ApprovalDecisionInput, ConversationResult, RunSnapshot, SpaceThreadSnapshot, ThreadMessageInput } from "@megabrain/workflows";
 import { ApprovalRejectedError, ConversationError, type RuntimePort } from "./runtime-port.js";
+import { CortexSpaceAccess } from "./space-access.js";
 import { startGateway, type Gateway } from "./server.js";
 
 /** Поддельный исполняющий контур: запоминает вызовы, ответы задаются в тесте. */
 export class FakeRuntime implements RuntimePort {
   readonly messages: { tenant: string; userId: string; clientMessageId: string; text: string; deviceId?: string }[] = [];
+  readonly spaceMessages: { tenant: string; spaceId: string; threadId: string; msg: ThreadMessageInput }[] = [];
   readonly decisions: { workflowId: string; input: ApprovalDecisionInput }[] = [];
   readonly controls: { taskId: string; command: string; userId: string }[] = [];
   readonly completed: { workflowId: string; activityId: string; result: unknown }[] = [];
   /** Задачи: ID → владелец. */
   readonly tasks = new Map<string, string>();
+  /** Space для задач фермы, запущенных в Space: taskId → spaceId. */
+  readonly taskSpaces = new Map<string, string>();
   /** Ожидающие запросы согласования: ID → согласующий. */
   readonly approvals = new Map<string, string>();
+  /** Снимки тредов (`${spaceId}/${threadId}` → снимок). */
+  readonly spaceSnapshots = new Map<string, SpaceThreadSnapshot>();
+  /** Списки тредов по spaceId. */
+  readonly spaceThreads = new Map<string, ThreadSummary[]>();
   harnessExists = true;
   snapshotValue: RunSnapshot | undefined;
 
@@ -26,21 +35,65 @@ export class FakeRuntime implements RuntimePort {
     this.messages.push({ tenant, userId, ...msg });
     return this.harnessExists;
   }
+  async sendSpaceMessage(tenant: string, spaceId: string, threadId: string, msg: ThreadMessageInput) {
+    this.spaceMessages.push({ tenant, spaceId, threadId, msg });
+    return this.spaceSnapshots.has(`${spaceId}/${threadId}`) || (this.spaceThreads.get(spaceId)?.some((t) => t.id === threadId) ?? true);
+  }
   async decideApproval(workflowId: string, input: ApprovalDecisionInput): Promise<ApprovalDecisionAck> {
     this.decisions.push({ workflowId, input });
     if (this.approvals.get(input.requestId) !== input.userId) throw new ApprovalRejectedError("not pending or not the approver");
     this.approvals.delete(input.requestId);
     return { requestId: input.requestId, outcome: input.decision === "approve" ? "approved" : "rejected", scope: "call" };
   }
-  async controlTask(_tenant: string, userId: string, taskId: string, command: "cancel" | "pause") {
+  async controlTask(
+    _tenant: string,
+    userId: string,
+    taskId: string,
+    command: "cancel" | "pause",
+    spaceRoleOf?: (spaceId: string) => Promise<CortexSpaceRole | undefined>,
+  ) {
     const owner = this.tasks.get(taskId);
     if (!owner) return "not_found" as const;
-    if (owner !== userId) return "forbidden" as const;
+    if (owner !== userId) {
+      const spaceId = this.taskSpaces.get(taskId);
+      const role = spaceId && spaceRoleOf ? await spaceRoleOf(spaceId) : undefined;
+      if (role !== "owner" && role !== "editor") return "forbidden" as const;
+    }
     this.controls.push({ taskId, command, userId });
     return "ok" as const;
   }
   async snapshot() {
     return this.snapshotValue;
+  }
+  async spaceThreadSnapshot(_tenant: string, spaceId: string, threadId: string) {
+    return this.spaceSnapshots.get(`${spaceId}/${threadId}`);
+  }
+  async listSpaceThreads(_tenant: string, spaceId: string) {
+    return this.spaceThreads.get(spaceId) ?? [];
+  }
+  async createSpaceThread(_tenant: string, spaceId: string, _userId: string, title: string) {
+    const thread: ThreadSummary = {
+      id: `thr_${randomUUID().slice(0, 8)}`,
+      spaceId,
+      title,
+      updatedAt: new Date().toISOString(),
+      messageCount: 0,
+    };
+    const list = this.spaceThreads.get(spaceId) ?? [];
+    list.unshift(thread);
+    this.spaceThreads.set(spaceId, list);
+    this.spaceSnapshots.set(`${spaceId}/${thread.id}`, {
+      ready: true,
+      archived: false,
+      spaceId,
+      threadId: thread.id,
+      title,
+      updatedAt: thread.updatedAt,
+      messageCount: 0,
+      messages: [],
+      activeRuns: [],
+    });
+    return thread;
   }
   readonly conversationCalls: { userId: string; action: unknown }[] = [];
   /** Ответ на операцию с диалогом; без него — `not_found`. */
@@ -63,6 +116,8 @@ export interface TestGateway {
   readonly runtime: FakeRuntime;
   readonly stream: RedisStreamPort;
   readonly presence: PresenceRegistry;
+  readonly spacePresence: SpacePresenceRegistry;
+  readonly spaceAccess: CortexSpaceAccess;
   readonly bridge: DeviceBridge;
   readonly redis: Redis;
   /** Сессионный токен заглушки cortex для пользователя и устройства. */
@@ -122,6 +177,8 @@ export async function startTestGateway(runtime = new FakeRuntime(), stubOverride
   const stub = await startStub(stubOverrides);
   const stream = new RedisStreamPort({ redis, keyPrefix: `${prefix}stream:` });
   const presence = new PresenceRegistry(redis, 60, `${prefix}presence:`);
+  const spacePresence = new SpacePresenceRegistry(redis, 60, `${prefix}space-presence:`);
+  const spaceAccess = new CortexSpaceAccess(new CortexClient({ baseUrl: stub.baseUrl, technicalToken: stub.technicalToken }), redis, 60, `${prefix}space-member:`);
   const bridge = new DeviceBridge(redis, `${prefix}device:`);
   const revocations = new DeviceRevocations(redis, 7200, `${prefix}revoked:`);
   const subscriber = redis.duplicate();
@@ -138,6 +195,8 @@ export async function startTestGateway(runtime = new FakeRuntime(), stubOverride
       runtime,
       hub,
       presence,
+      spacePresence,
+      spaceAccess,
       bridge,
       revocations,
       verifier: new TokenVerifier({ cortexUrl: stub.baseUrl }),
@@ -164,6 +223,8 @@ export async function startTestGateway(runtime = new FakeRuntime(), stubOverride
     runtime,
     stream,
     presence,
+    spacePresence,
+    spaceAccess,
     bridge,
     redis,
     async sessionToken(userId = "user:42", deviceId?: string) {
