@@ -40,6 +40,8 @@ export interface RunActivityDeps {
   readonly presence: PresenceRegistry;
   readonly cortex: CortexClient;
   readonly mcpCatalog?: McpCatalog;
+  /** Включить системный инструмент распознавания изображений `image.analyze` по умолчанию. */
+  readonly imageAnalyze?: boolean;
 }
 
 /**
@@ -52,6 +54,7 @@ export function createRunActivities(deps: RunActivityDeps) {
     const add = (key: (typeof SYSTEM_TOOLS)[number], approval: RunToolData["approval"] = "never", risk: RunToolData["risk"] = "read") =>
       out.push({ key, ...SYSTEM_DESCRIPTORS[key], approval, risk, source: "system" });
     if (spec.skills.length) add("skill.load");
+    if (deps.imageAnalyze) add("image.analyze");
     if (kind === "harness") {
       add("list_agents");
       if (spec.capabilities.canRunAgents.length) add("run_agent", "never", "write");
@@ -109,19 +112,29 @@ export function createRunActivities(deps: RunActivityDeps) {
       };
     },
 
-    /** Локальные инструменты устройства текущей реплики (только личный harness, запрещено в Space). */
+    /** Локальные инструменты устройства текущей реплики и актуальные системные инструменты (строго без fs.* в Space). */
     async turnTools(input: { runId: string; kind: RunKind; tenant: string; userId: string; deviceId?: string; spaceId?: string }): Promise<RunToolData[]> {
-      if (input.kind !== "harness" || !input.deviceId || input.spaceId) return [];
-      const device = await deps.presence.get(input.tenant, input.userId, input.deviceId);
-      if (!device) return [];
-      return device.capabilities.map((key: LocalToolName) => ({
-        key,
-        ...LOCAL_DESCRIPTORS[key],
-        description: `${LOCAL_DESCRIPTORS[key].description} Открытые папки: ${device.roots.map((r) => `${r.id} — ${r.name}`).join("; ") || "нет"}.`,
-        approval: "never" as const,
-        risk: key === "fs.upload" ? ("write" as const) : ("read" as const),
-        source: "local" as const,
-      }));
+      if (input.kind !== "harness" || input.spaceId) return [];
+      const out: RunToolData[] = [];
+      if (deps.imageAnalyze) {
+        out.push({ key: "image.analyze", ...SYSTEM_DESCRIPTORS["image.analyze"], approval: "never", risk: "read", source: "system" });
+      }
+      if (input.deviceId) {
+        const device = await deps.presence.get(input.tenant, input.userId, input.deviceId);
+        if (device) {
+          for (const key of device.capabilities as readonly LocalToolName[]) {
+            out.push({
+              key,
+              ...LOCAL_DESCRIPTORS[key],
+              description: `${LOCAL_DESCRIPTORS[key].description} Открытые папки: ${device.roots.map((r) => `${r.id} — ${r.name}`).join("; ") || "нет"}.`,
+              approval: "never",
+              risk: key === "fs.upload" ? "write" : "read",
+              source: "local",
+            });
+          }
+        }
+      }
+      return out;
     },
 
     async storeTranscript(input: { runId: string; messages: readonly unknown[] }): Promise<string> {

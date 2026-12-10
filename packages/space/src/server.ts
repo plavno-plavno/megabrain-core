@@ -266,6 +266,9 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
     if (!row) throw notFound();
     // Для PDF, DOCX, XLSX из клиента рядом лежит извлечённый текст (`.derived/{путь}.txt`): модель читает его.
     const derived = b.versionId || isTextual(row.media_type) ? undefined : await db.as(c.tenant, c.spaceId, (q) => currentFile(q, `.derived/${row.path}.txt`));
+    if (!derived && /^image\//i.test(row.media_type) && !/svg/i.test(row.media_type)) {
+      throw new HttpError(422, "binary_image", `File ${row.path} is an image (${row.media_type}); use image.analyze to inspect its contents.`);
+    }
     const source = derived ?? row;
     const text = new TextDecoder().decode(await objects.get(objects.key(c.tenant, c.spaceId, source.path), source.version_id === "null" ? undefined : source.version_id));
     const length = b.length ?? 65_536;

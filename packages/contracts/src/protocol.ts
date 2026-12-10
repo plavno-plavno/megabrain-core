@@ -594,10 +594,10 @@ export type ShownMessage = z.infer<typeof ShownMessage>;
 const ATTACH_OPEN = "\n\n<attachments>\n";
 const ATTACH_CLOSE = "\n</attachments>";
 
-/** Текст реплики для модели: вложения перечислены отдельным блоком, читать их — через `space.read`. */
+/** Текст реплики для модели: вложения перечислены отдельным блоком, читать их — через `space.read` или `image.analyze`. */
 export function withAttachments(text: string, attachments: readonly string[] | undefined): string {
   if (!attachments?.length) return text;
-  return `${text}${ATTACH_OPEN}Пользователь приложил файлы из своего пространства, прочитай их через space.read:\n${attachments.map((p) => `- ${p}`).join("\n")}${ATTACH_CLOSE}`;
+  return `${text}${ATTACH_OPEN}Пользователь приложил файлы из своего пространства (текст и документы — через space.read, изображения — через image.analyze):\n${attachments.map((p) => `- ${p}`).join("\n")}${ATTACH_CLOSE}`;
 }
 
 /** Обратное к `withAttachments`: текст реплики и пути вложений. */

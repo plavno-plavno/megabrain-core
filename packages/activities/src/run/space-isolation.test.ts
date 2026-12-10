@@ -18,7 +18,7 @@ describe("collaborative-spaces: Изоляция локальных устрой
     capabilities: { canRunAgents: [], canCreateWatch: false },
   };
 
-  function makeActivities(claimsSpaceId?: string) {
+  function makeActivities(claimsSpaceId?: string, opts: { imageAnalyze?: boolean } = {}) {
     const grantToolSpy = vi.fn((key: string) => ({ key, approval: "never" as const, risk: "read" as const }));
     const grant = {
       claims: {
@@ -44,6 +44,7 @@ describe("collaborative-spaces: Изоляция локальных устрой
         }),
       } as never,
       cortex: {} as never,
+      ...(opts.imageAnalyze !== undefined ? { imageAnalyze: opts.imageAnalyze } : {}),
     });
     return { activities, grantToolSpy };
   }
@@ -98,5 +99,29 @@ describe("collaborative-spaces: Изоляция локальных устрой
 
     const spaceTools = await acts.turnTools({ runId: "r2", kind: "harness", tenant: "acme", userId: "user:1", deviceId: "dev-1", spaceId: "spc_01" });
     expect(spaceTools).toEqual([]);
+  });
+
+  it("включает системный инструмент image.analyze в prepareRun и личный turnTools, сохраняя изоляцию Space", async () => {
+    const { activities: acts } = makeActivities(undefined, { imageAnalyze: true });
+    const personal = await acts.prepareRun({ runId: "r1", kind: "harness", tenant: "acme", userId: "user:1", agentId: "space-helper", version: 1 });
+    expect(personal.tools.map((t) => t.key)).toContain("image.analyze");
+
+    const spaceRun = await acts.prepareRun({
+      runId: "r2",
+      kind: "farm",
+      tenant: "acme",
+      userId: "user:1",
+      agentId: "space-helper",
+      version: 1,
+      spaceId: "spc_01",
+    });
+    expect(spaceRun.tools.map((t) => t.key)).toContain("image.analyze");
+    expect(spaceRun.tools.map((t) => t.key)).not.toContain("fs.read@1");
+
+    const personalTurn = await acts.turnTools({ runId: "r1", kind: "harness", tenant: "acme", userId: "user:1" });
+    expect(personalTurn.map((t) => t.key)).toEqual(["image.analyze"]);
+
+    const spaceTurn = await acts.turnTools({ runId: "r2", kind: "harness", tenant: "acme", userId: "user:1", deviceId: "dev-1", spaceId: "spc_01" });
+    expect(spaceTurn).toEqual([]);
   });
 });

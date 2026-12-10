@@ -7,7 +7,7 @@ export const TOOL_QUEUES = ["llm", "mcp", "web-fetch", "docs", "space", "system"
 export type ToolQueue = (typeof TOOL_QUEUES)[number];
 
 /** Системные инструменты harness'а: работают с Temporal и сервисами платформы, а не с внешним миром. */
-export const SYSTEM_TOOLS = ["skill.load", "list_agents", "run_agent", "create_watch", "list_watches", "cancel_watch"] as const;
+export const SYSTEM_TOOLS = ["skill.load", "list_agents", "run_agent", "create_watch", "list_watches", "cancel_watch", "image.analyze"] as const;
 export type SystemToolName = (typeof SYSTEM_TOOLS)[number];
 
 /** Локальные инструменты устройства этапа 1 — дублирует `LocalToolName` протокола. */

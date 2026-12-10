@@ -25,7 +25,7 @@ export const BUILTIN_DESCRIPTORS: Readonly<Record<string, ToolDescriptor>> = {
     inputSchema: schema(z.union([z.object({ ref: z.string() }), z.object({ path: z.string() })])),
   },
   "space.read": {
-    description: "Прочитать текст файла из пространства пользователя по пути (inbox/, docs/, artifacts/).",
+    description: "Прочитать текст файла из пространства пользователя по пути (inbox/, docs/, artifacts/). Не подходит для изображений — для PNG/JPEG/WebP используйте image.analyze.",
     inputSchema: schema(z.object({ path: z.string(), offset: z.number().int().optional(), length: z.number().int().optional() })),
   },
   "space.delete": {
@@ -72,6 +72,16 @@ export const SYSTEM_DESCRIPTORS: Readonly<Record<(typeof SYSTEM_TOOLS)[number], 
   },
   list_watches: { description: "Наблюдения пользователя и их состояние.", inputSchema: schema(z.object({})) },
   cancel_watch: { description: "Отменить наблюдение по идентификатору.", inputSchema: schema(z.object({ watchId: z.string() })) },
+  "image.analyze": {
+    description:
+      "Распознать и описать изображение (PNG, JPEG, WebP, GIF, BMP) из пространства пользователя (inbox/, docs/, artifacts/) с помощью визуальной модели: прочитать текст со скриншота, разобрать таблицы, графики, схемы и элементы интерфейса.",
+    inputSchema: schema(
+      z.object({
+        path: z.string().min(1).describe("Путь к изображению в пространстве (например, inbox/screenshot.png)"),
+        prompt: z.string().min(1).optional().describe("Конкретный вопрос или задача по изображению (необязательно)"),
+      }),
+    ),
+  },
 };
 
 /** Локальные инструменты устройства (исполняет клиент). */

@@ -40,6 +40,7 @@ export interface ProcessConfig {
   readonly mcpConnections: readonly string[];
   readonly spaceUrl?: string;
   readonly technicalToken?: string;
+  readonly visionModel?: { readonly provider: string; readonly id: string };
   readonly kafkaBrokers?: readonly string[];
   readonly smtp?: { readonly host: string; readonly port: number; readonly from: string; readonly secure?: boolean; readonly user?: string; readonly pass?: string };
   readonly whatsapp?: { readonly phoneNumberId: string; readonly tokenSecretPath: string; readonly template: { readonly name: string; readonly language: string }; readonly codeTemplate?: { readonly name: string; readonly language: string } };
@@ -77,6 +78,7 @@ export function loadProcessConfig(env: NodeJS.ProcessEnv = process.env): Process
     mcpConnections: list(env.MB_MCP_CONNECTIONS),
     ...(env.MB_SPACE_URL ? { spaceUrl: env.MB_SPACE_URL } : {}),
     ...(env.MB_TECHNICAL_TOKEN ? { technicalToken: env.MB_TECHNICAL_TOKEN } : {}),
+    ...(env.MB_VISION_PROVIDER && env.MB_VISION_MODEL ? { visionModel: { provider: env.MB_VISION_PROVIDER, id: env.MB_VISION_MODEL } } : {}),
     ...(brokers.length ? { kafkaBrokers: brokers } : {}),
     ...(env.MB_MAX_CACHED_WORKFLOWS ? { maxCachedWorkflows: positiveInt("MB_MAX_CACHED_WORKFLOWS", env.MB_MAX_CACHED_WORKFLOWS) } : {}),
     ...(env.MB_SMTP_HOST

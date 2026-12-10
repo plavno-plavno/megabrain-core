@@ -13,8 +13,12 @@ import {
   deviceTools,
   docParseTool,
   blobDocumentSource,
+  imageAnalyzeTool,
   listAgentsTool,
+  selectVisionModelRefs,
+  spaceImageSource,
   specAllowedAgents,
+  type VisionModelTarget,
   mcpTool,
   runAgentTool,
   S3BlobStore,
@@ -84,6 +88,8 @@ export interface RuntimeConfig {
   readonly watchQuotas?: WatchQuotas;
   /** Модель оценки условий наблюдений. */
   readonly watchModel?: { readonly provider: string; readonly id: string };
+  /** Модель распознавания изображений для `image.analyze` (по умолчанию выбирается открытое подключение `armada`). */
+  readonly visionModel?: { readonly provider: string; readonly id: string };
   /** Что исполняет процесс; по умолчанию — всё (design: harness и ферма — разные развёртывания, инструменты масштабируются отдельно). */
   readonly roles?: readonly ("harness" | "farm" | "tools")[];
   /** Без версионирования воркеров (тесты на одном развёртывании). */
@@ -193,6 +199,21 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     : undefined;
   const webFetch = o.webFetch ?? webFetchTool(cfg.egressProxy ? { proxyUrl: cfg.egressProxy } : {});
   const watchModel = cfg.watchModel ?? { provider: "deepseek", id: "deepseek-chat" };
+  const resolveVisionModels = async (): Promise<readonly VisionModelTarget[]> => {
+    const connections = await fetchLlmConnections(cfg).catch(() => []);
+    const refs = selectVisionModelRefs(connections, cfg.visionModel);
+    const resolved: VisionModelTarget[] = [];
+    let firstError: unknown;
+    for (const ref of refs) {
+      try {
+        resolved.push({ model: await modelResolver(ref), ref });
+      } catch (e) {
+        firstError ??= e;
+      }
+    }
+    if (resolved.length === 0) throw firstError ?? new ModelError("no vision model is configured", false);
+    return resolved;
+  };
   const handlers: ToolHandler[] = [
     webFetch,
     ...watchTools({ client, webFetch, taskQueue: harnessTaskQueue, model: watchModel, channels: cfg.whatsapp ? ["email", "whatsapp"] : ["email"], ...(cfg.watchQuotas ? { quotas: cfg.watchQuotas } : {}) }),
@@ -200,7 +221,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     skillLoadTool({ specs, blobs, permissions }),
     listAgentsTool(cortex, specAllowedAgents({ specs, permissions })),
     runAgentTool({ client, cortex, permissions, farmTaskQueue, allowedAgents: specAllowedAgents({ specs, permissions }), ...(grant ? { grant } : {}) }),
-    ...(space ? spaceTools(space) : []),
+    ...(space ? [...spaceTools(space), imageAnalyzeTool({ source: spaceImageSource(space), resolveModels: resolveVisionModels })] : []),
     ...mcp,
     ...deviceTools({
       bridge,
@@ -229,6 +250,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
       blobs,
       presence,
       cortex,
+      imageAnalyze: Boolean(space),
       mcpCatalog: async (conn) => (await mcp.find((m) => m.name === conn)?.listTools()) ?? {},
     }),
     ...createStreamActivities(stream, { redis, ...(cfg.agentEventsOutbox ? { key: cfg.agentEventsOutbox } : {}) }),
