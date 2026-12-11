@@ -2,9 +2,9 @@ import { lookup as dnsLookup, type LookupAddress } from "node:dns";
 import { BlockList, isIP } from "node:net";
 
 /**
- * Запрет обращений к внутренним адресам (спека `tool-execution`, «Сетевые ограничения web.fetch»; концепт 10.7, 12).
- * Проверка идёт в момент соединения — по адресу, который реально получил DNS, поэтому подмена DNS между
- * проверкой и соединением не помогает.
+ * Blocks requests to internal addresses (spec `tool-execution`, "web.fetch network restrictions"; concept 10.7, 12).
+ * The check runs at connection time against the address actually returned by DNS, preventing DNS rebinding between
+ * check and connect.
  */
 const blocked = new BlockList();
 for (const [net, prefix] of [
@@ -52,7 +52,7 @@ export function isInternalAddress(address: string): boolean {
 
 type LookupCallback = (err: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => void;
 
-/** `lookup` для соединений: отклоняет имена, которые разрешаются во внутренние адреса. */
+/** Connection `lookup`: rejects hostnames that resolve to internal addresses. */
 export function guardedLookup(hostname: string, options: object, callback: LookupCallback): void {
   dnsLookup(hostname, { ...options, all: true }, (err, addresses) => {
     if (err) return callback(err, []);

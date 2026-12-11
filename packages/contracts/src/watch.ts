@@ -1,5 +1,5 @@
 /**
- * Наблюдения (спека `watches`; концепт 10). На этапе 1 цель — только веб-страница.
+ * Watches (`watches` spec; concept 10). In stage 1, only web pages are supported as targets.
  */
 import { z } from "zod";
 import { Duration } from "./agent-spec.js";
@@ -7,13 +7,13 @@ import { Duration } from "./agent-spec.js";
 export const WatchTarget = z.discriminatedUnion("kind", [z.object({ kind: z.literal("web"), url: z.url({ protocol: /^https?$/ }) })]);
 
 export const WatchSpec = z.object({
-  /** Совпадает с ID workflow: `watch/{tenant}/{id}`. */
+  /** Matches the workflow ID: `watch/{tenant}/{id}`. */
   id: z.string().regex(/^watch\/[^/]+\/[A-Za-z0-9_-]+$/),
   owner: z.object({ tenant: z.string().min(1), userId: z.string().min(1) }),
   title: z.string().min(1).max(200),
   target: WatchTarget,
   schedule: z.object({ interval: Duration, jitter: Duration.optional() }),
-  /** Условие своими словами — его оценивает модель. */
+  /** Natural-language condition — evaluated by the model. */
   condition: z.string().min(1).max(2000),
   onMatch: z.object({
     channel: z.enum(["email", "whatsapp"]).optional(),
@@ -25,7 +25,7 @@ export const WatchSpec = z.object({
     maxConsecutiveErrors: z.number().int().positive(),
   }),
   budget: z.object({ maxLlmCalls: z.number().int().positive() }),
-  /** Модель для оценки условия. */
+  /** Model for evaluating the condition. */
   model: z.object({ provider: z.string(), id: z.string() }),
 });
 export type WatchSpec = z.infer<typeof WatchSpec>;
@@ -33,7 +33,7 @@ export type WatchSpec = z.infer<typeof WatchSpec>;
 export const WatchStatus = z.enum(["active", "paused", "matched", "expired", "limit", "failed", "cancelled"]);
 export type WatchStatus = z.infer<typeof WatchStatus>;
 
-/** Состояние наблюдения для владельца (спека, «Состояние наблюдения доступно владельцу»). */
+/** Watch state for the owner (spec, "Watch State Accessible to Owner"). */
 export interface WatchState {
   readonly id: string;
   readonly title: string;
@@ -46,7 +46,7 @@ export interface WatchState {
   readonly matches: readonly { readonly at: string; readonly evidence: string }[];
 }
 
-/** Квоты наблюдений роли (концепт 10.7). На этапе 1 — настройка установки. */
+/** Role watch quotas (concept 10.7). In stage 1 — installation setting. */
 export interface WatchQuotas {
   readonly maxActive: number;
   readonly minInterval: string;
@@ -57,7 +57,7 @@ export interface WatchQuotas {
 
 export const DEFAULT_WATCH_QUOTAS: WatchQuotas = { maxActive: 20, minInterval: "15m", maxLifetimeDays: 90, maxLlmCalls: 50, defaultInterval: "1h" };
 
-/** Аргументы `create_watch`, которые видит пользователь в запросе подтверждения. */
+/** `create_watch` arguments shown to the user in the confirmation request. */
 export const CreateWatchInput = z.object({
   url: z.string(),
   condition: z.string().min(1).max(2000),
@@ -65,7 +65,7 @@ export const CreateWatchInput = z.object({
   until: z.iso.date().or(z.iso.datetime()).optional(),
   title: z.string().max(200).optional(),
   channel: z.enum(["email", "whatsapp"]).optional(),
-  /** Цель другого типа — для явного отказа: на этапе 1 только web. */
+  /** Target of another type — for explicit rejection: stage 1 supports web only. */
   kind: z.string().optional(),
 });
 export type CreateWatchInput = z.infer<typeof CreateWatchInput>;

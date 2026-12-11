@@ -1,12 +1,12 @@
 /* global process, console */
 /**
- * Тестовый воркер подготовки пользователя для интеграционных тестов megabrain-cortex (cortex, задачи 8.1–8.4).
- * Исполняет настоящий `provisionUserWorkflow` из `@megabrain/workflows`; activity — заглушки, состояние
- * пишутся в файл, чтобы тест cortex проверял пространства, квоты и harness'ы. В cortex нет `@temporalio/worker`.
+ * Test user-provisioning worker for megabrain-cortex integration tests (cortex, tasks 8.1–8.4).
+ * Executes the real `provisionUserWorkflow` from `@megabrain/workflows`; activities are stubs and state
+ * is written to a file so the cortex test can inspect spaces, quotas, and harnesses. Cortex has no `@temporalio/worker`.
  *
- * Окружение: TEMPORAL_ADDRESS, TEMPORAL_NAMESPACE, STATE_FILE, PROVISION_TASK_QUEUE (по умолчанию `harness`).
- * Поведение задаётся пользователем: `space-flaky` — первые две попытки создания пространства падают,
- * `space-broken` — создание пространства падает всегда (без повторов).
+ * Environment: TEMPORAL_ADDRESS, TEMPORAL_NAMESPACE, STATE_FILE, PROVISION_TASK_QUEUE (default `harness`).
+ * Behavior is controlled by username: `space-flaky` — the first two space creation attempts fail,
+ * `space-broken` — space creation always fails (no retries).
  */
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { NativeConnection, Worker } from "@temporalio/worker";

@@ -1,26 +1,27 @@
 /**
- * Протокол клиент↔шлюз (спека `client-gateway`, концепт 4.2).
+ * Client↔gateway protocol (`client-gateway` spec, concept 4.2).
  *
- * Все сообщения — JSON-объекты одного конверта с полем `type`. Версия протокола — `PROTOCOL_VERSION`;
- * клиент передаёт её в `client.hello`. Сообщения потока диалога несут `cursor` — позицию в потоке,
- * по которой клиент возобновляет поток после разрыва (`stream.resume`).
+ * All messages are JSON objects using a single envelope with a `type` field. Protocol version is `PROTOCOL_VERSION`;
+ * the client sends it in `client.hello`. Conversation stream messages carry `cursor`, the stream position
+ * used by the client to resume the stream after a disconnect (`stream.resume`).
  */
 import { z } from "zod";
+import { SpacePath } from "./space.js";
 
 export const PROTOCOL_VERSION = 1;
 
 const id = z.string().min(1).max(200);
 const text = z.string().max(200_000);
 
-/** Позиция события в потоке диалога. Непрозрачная строка; сравнивать курсоры клиенту не нужно. */
+/** Event position in the conversation stream. Opaque string; the client does not need to compare cursors. */
 export const Cursor = z.string().min(1).max(100);
 export type Cursor = z.infer<typeof Cursor>;
 
-/** Локальные инструменты, которые устройство может объявить на этапе 1 (спека `device-tools-bridge`). */
+/** Local tools that a device may advertise in stage 1 (`device-tools-bridge` spec). */
 export const LocalToolName = z.enum(["fs.list", "fs.stat", "fs.search", "fs.read", "fs.upload"]);
 export type LocalToolName = z.infer<typeof LocalToolName>;
 
-/** Открытая пользователем папка. Локальные инструменты адресуют файлы как «папка + относительный путь». */
+/** Folder opened by the user. Local tools address files as "folder + relative path". */
 export const WorkspaceRoot = z.object({
   id: id,
   name: z.string().min(1).max(500),
@@ -28,7 +29,7 @@ export const WorkspaceRoot = z.object({
 });
 export type WorkspaceRoot = z.infer<typeof WorkspaceRoot>;
 
-/** Коды ошибок `error`. */
+/** `error` error codes. */
 export const ErrorCode = z.enum([
   "unknown_type",
   "invalid_message",
@@ -46,7 +47,7 @@ export const ErrorCode = z.enum([
 export type ErrorCode = z.infer<typeof ErrorCode>;
 
 // ---------------------------------------------------------------------------------------------
-// Клиент → шлюз
+// Client → gateway
 // ---------------------------------------------------------------------------------------------
 
 export const ClientHello = z.object({
@@ -67,26 +68,26 @@ export type AuthorAttribution = z.infer<typeof AuthorAttribution>;
 
 export const UserMessage = z.object({
   type: z.literal("user.message"),
-  /** Идентификатор от клиента: повтор с тем же значением не создаёт второй реплики. */
+  /** Client-supplied ID: retrying with the same value does not create a duplicate turn. */
   clientMessageId: id,
   text: text.min(1),
-  /** Файлы пространства владельца или общего Space, приложенные к реплике (пути `inbox/…`, `docs/…`, `artifacts/…`). */
+  /** Owner space or shared Space files attached to the turn (`inbox/…`, `docs/…`, `artifacts/…` paths). */
   attachments: z.array(z.string().min(1).max(1024)).max(10).optional(),
-  /** Контекст общего пространства и треда; без них реплика идёт в личный harness. */
+  /** Shared space and thread context; if omitted, the turn goes to the personal harness. */
   spaceId: id.optional(),
   threadId: id.optional(),
-  /** Упоминания (`agent:{id}`, `user:{id}`) для маршрутизации и уведомлений в треде. */
+  /** Mentions (`agent:{id}`, `user:{id}`) for thread routing and notifications. */
   mentions: z.array(id).max(20).optional(),
 });
 
-// Файлы пространства (спека `client-gateway`, `collaborative-spaces`). При заданном `spaceId`
-// шлюз обращается к Space-сервису от имени участника с соответствующей ролью; иначе — в личное пространство.
+// Space files (`client-gateway` spec, `collaborative-spaces`). When `spaceId` is set,
+// the gateway calls the Space service on behalf of the member with the corresponding role; otherwise, the personal space.
 const requestId = id;
 
 export const FilesList = z.object({
   type: z.literal("files.list"),
   requestId,
-  /** Префикс раздела: `inbox/`, `docs/`, `artifacts/`; без префикса — все разделы, кроме служебного. */
+  /** Section prefix: `inbox/`, `docs/`, `artifacts/`; if omitted, all sections except internal. */
   prefix: z.string().max(1024).optional(),
   spaceId: id.optional(),
 });
@@ -94,7 +95,7 @@ export const FilesList = z.object({
 export const FilesUpload = z.object({
   type: z.literal("files.upload"),
   requestId,
-  /** Имя файла без пути; файл ложится в `inbox/`. */
+  /** Filename without path; the file is placed in `inbox/`. */
   name: z.string().min(1).max(255),
   size: z.number().int().nonnegative(),
   mediaType: z.string().max(200).optional(),
@@ -107,7 +108,7 @@ export const FilesUploadConfirm = z.object({
   uploadId: id,
   size: z.number().int().nonnegative(),
   sha256: z.string().regex(/^[0-9a-f]{64}$/),
-  /** Текст, извлечённый клиентом из PDF, DOCX, XLSX: агент читает его вместо двоичного файла. */
+  /** Text extracted by the client from PDF, DOCX, XLSX: the agent reads this instead of the binary file. */
   text: z.string().max(2_000_000).optional(),
   spaceId: id.optional(),
 });
@@ -119,16 +120,16 @@ export const FilesDownload = z.object({
   spaceId: id.optional(),
 });
 
-// Диалоги пользователя (спека `client-gateway`, «Список и переключение диалогов»). Адресат — harness из токена.
+// User conversations (`client-gateway` spec, "Conversation list and switching"). Target is the harness from the token.
 const conversationId = z.string().min(1).max(100);
 
 export const ConversationsList = z.object({ type: z.literal("conversations.list"), requestId });
-/** Текст диалога без переключения: текущего или архивного. */
+/** Conversation text without switching: current or archived. */
 export const ConversationsRead = z.object({ type: z.literal("conversations.read"), requestId, conversationId });
-/** Сделать диалог текущим; без `conversationId` — начать новый. */
+/** Make a conversation current; without `conversationId`, start a new one. */
 export const ConversationsSwitch = z.object({ type: z.literal("conversations.switch"), requestId, conversationId: conversationId.optional() });
 
-/** Запись текстового файла пространства из редактора клиента; создаёт новую версию. */
+/** Write a text space file from the client editor; creates a new version. */
 export const FilesWrite = z.object({
   type: z.literal("files.write"),
   requestId,
@@ -138,7 +139,7 @@ export const FilesWrite = z.object({
   spaceId: id.optional(),
 });
 
-/** Удаление файла владельца; прежние версии остаются в хранилище. */
+/** Delete an owner file; previous versions remain in storage. */
 export const FilesDelete = z.object({
   type: z.literal("files.delete"),
   requestId,
@@ -146,7 +147,7 @@ export const FilesDelete = z.object({
   spaceId: id.optional(),
 });
 
-// Подписки и треды общих пространств (спека `collaborative-spaces`).
+// Shared space subscriptions and threads (`collaborative-spaces` spec).
 export const SpaceSubscribe = z.object({
   type: z.literal("space.subscribe"),
   spaceId: id,
@@ -171,6 +172,12 @@ export const ThreadsRead = z.object({
   spaceId: id,
   threadId: id,
 });
+export const ThreadsDelete = z.object({
+  type: z.literal("threads.delete"),
+  requestId,
+  spaceId: id,
+  threadId: id,
+});
 export const ArtifactsPin = z.object({
   type: z.literal("artifacts.pin"),
   requestId,
@@ -180,10 +187,39 @@ export const ArtifactsPin = z.object({
   tags: z.array(z.string().min(1).max(100)).max(50).optional(),
 });
 
+export const ThreadNotifyMode = z.enum(["all", "mentions", "muted"]);
+export type ThreadNotifyMode = z.infer<typeof ThreadNotifyMode>;
+
+export const SpacesUnreadSync = z.object({
+  type: z.literal("spaces.unread.sync"),
+  requestId,
+});
+export const ThreadMarkRead = z.object({
+  type: z.literal("thread.mark_read"),
+  requestId: requestId.optional(),
+  spaceId: id,
+  threadId: id,
+  seq: z.number().int().nonnegative(),
+});
+export const ThreadReadersRequest = z.object({
+  type: z.literal("thread.readers"),
+  requestId,
+  spaceId: id,
+  threadId: id,
+  seq: z.number().int().positive(),
+});
+export const ThreadNotifyModeSet = z.object({
+  type: z.literal("thread.notify_mode"),
+  requestId,
+  spaceId: id,
+  threadId: id,
+  mode: ThreadNotifyMode,
+});
+
 export const ApprovalDecision = z.object({
   type: z.literal("approval.decision"),
   requestId: id,
-  /** Идентификатор решения от клиента: повтор того же решения не создаёт второго. */
+  /** Client-supplied decision ID: retrying the same decision does not create a duplicate. */
   decisionId: id,
   decision: z.enum(["approve", "reject"]),
 });
@@ -193,7 +229,7 @@ export const TaskPause = z.object({ type: z.literal("task.pause"), taskId: id })
 
 export const StreamResume = z.object({
   type: z.literal("stream.resume"),
-  /** Курсор последнего полученного события; без курсора — поток с начала хранимого. */
+  /** Cursor of the last received event; without a cursor, streams from the start of retained history. */
   cursor: Cursor.optional(),
 });
 
@@ -238,7 +274,12 @@ export const ClientMessage = z.union([
   ThreadsList,
   ThreadsCreate,
   ThreadsRead,
+  ThreadsDelete,
   ArtifactsPin,
+  SpacesUnreadSync,
+  ThreadMarkRead,
+  ThreadReadersRequest,
+  ThreadNotifyModeSet,
 ]);
 export type ClientMessage = z.infer<typeof ClientMessage>;
 
@@ -264,15 +305,20 @@ export const CLIENT_MESSAGE_TYPES = [
   "threads.list",
   "threads.create",
   "threads.read",
+  "threads.delete",
   "artifacts.pin",
+  "spaces.unread.sync",
+  "thread.mark_read",
+  "thread.readers",
+  "thread.notify_mode",
 ] as const;
 export type ClientMessageType = (typeof CLIENT_MESSAGE_TYPES)[number];
 
 // ---------------------------------------------------------------------------------------------
-// Шлюз → клиент
+// Gateway → client
 // ---------------------------------------------------------------------------------------------
 
-/** Поля, общие для событий потока диалога. */
+/** Fields common to conversation stream events. */
 const streamed = { cursor: Cursor };
 const spaceContext = {
   spaceId: id.optional(),
@@ -289,7 +335,7 @@ export const AssistantDelta = z.object({
   text: text,
 });
 
-/** Частичный ответ `responseId` отменён: вызов модели повторён после сбоя, фрагменты придут заново. */
+/** Partial response `responseId` cancelled: model call retried after failure, chunks will arrive anew. */
 export const AssistantReset = z.object({
   type: z.literal("assistant.reset"),
   ...streamed,
@@ -303,6 +349,8 @@ export const AssistantMessage = z.object({
   ...spaceContext,
   responseId: id,
   text: text,
+  seq: z.number().int().positive().optional(),
+  ts: z.string().max(40).optional(),
 });
 
 export const ThreadMessage = z.object({
@@ -314,6 +362,8 @@ export const ThreadMessage = z.object({
   author: AuthorAttribution,
   text: text,
   attachments: z.array(z.string().max(1024)).max(10).optional(),
+  seq: z.number().int().positive().optional(),
+  ts: z.string().max(40).optional(),
 });
 
 export const ToolStarted = z.object({
@@ -322,9 +372,19 @@ export const ToolStarted = z.object({
   ...spaceContext,
   toolCallId: id,
   tool: z.string().min(1).max(200),
-  /** Короткое описание для индикатора; аргументы с путями и данными сюда не попадают. */
+  /** Short description for the progress indicator; arguments with paths and data are excluded. */
   summary: z.string().max(500).optional(),
 });
+
+/** Optional verification metadata attached when an HTML page artifact is produced by `page.create@1`. */
+export const ArtifactPageMeta = z.object({
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  status: z.enum(["passed", "passed_with_warnings", "best_effort"]),
+  electron: z.string().min(1).max(40),
+  reportPath: z.string().max(1024).optional(),
+  kind: z.string().max(100).optional(),
+});
+export type ArtifactPageMeta = z.infer<typeof ArtifactPageMeta>;
 
 export const ToolFinished = z.object({
   type: z.literal("tool.finished"),
@@ -333,8 +393,52 @@ export const ToolFinished = z.object({
   toolCallId: id,
   tool: z.string().min(1).max(200),
   outcome: z.enum(["ok", "failed", "denied", "rejected", "cancelled"]),
-  /** Сохранённый артефакт (`space.save_artifact`): владелец видит карточку и может открыть файл. */
-  artifact: z.object({ path: z.string().max(1024), title: z.string().max(500), mediaType: z.string().max(200) }).optional(),
+  /** Saved artifact (`space.save_artifact` or `page.create`): the owner sees a card and can open the file. */
+  artifact: z
+    .object({
+      path: z.string().max(1024),
+      title: z.string().max(500),
+      mediaType: z.string().max(200),
+      page: ArtifactPageMeta.optional(),
+    })
+    .optional(),
+});
+
+/** Safe raster thumbnail reference for `page.progress`: Space path inside `artifacts/` or raster `data:` URI (≤ 512 KB binary). */
+export const PageThumbnail = z.union([
+  SpacePath.refine((p) => p.startsWith("artifacts/"), "thumbnail path must start with artifacts/"),
+  z
+    .string()
+    .max(700_000)
+    .regex(/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/, "thumbnail must be raster PNG/JPEG/WebP data URI")
+    .refine((uri) => {
+      const b64 = uri.slice(uri.indexOf(",") + 1);
+      const pad = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
+      return Math.floor((b64.length * 3) / 4) - pad <= 512 * 1024;
+    }, "thumbnail data URI must not exceed 512 KB"),
+]);
+export type PageThumbnail = z.infer<typeof PageThumbnail>;
+
+export const PageProgressPhase = z.enum(["analyze", "plan", "generate", "behavior", "check", "visual", "snapshot", "done", "failed"]);
+export type PageProgressPhase = z.infer<typeof PageProgressPhase>;
+
+/** Durable progress event emitted by delegated `page-builder` runs into the parent conversation/thread stream. */
+export const PageProgress = z.object({
+  type: z.literal("page.progress"),
+  ...streamed,
+  spaceId: id.optional(),
+  threadId: id.optional(),
+  author: AuthorAttribution.optional(),
+  /** Child `page-builder` run ID. */
+  runId: id,
+  parentRunId: id,
+  phase: PageProgressPhase,
+  iteration: z.number().int().nonnegative(),
+  maxIterations: z.number().int().min(1).max(8),
+  message: z.string().max(500).optional(),
+  checks: z.object({ errors: z.number().int().nonnegative(), warnings: z.number().int().nonnegative() }).optional(),
+  review: z.object({ overall: z.number().min(0).max(5), pass: z.boolean() }).optional(),
+  thumbnail: PageThumbnail.optional(),
 });
 
 export const ApprovalRequest = z.object({
@@ -345,16 +449,16 @@ export const ApprovalRequest = z.object({
   author: AuthorAttribution.optional(),
   requestId: id,
   tool: z.string().min(1).max(200),
-  /** Аргументы вызова в виде для показа человеку. */
+  /** Call arguments formatted for human display. */
   args: z.record(z.string(), z.unknown()),
-  /** Запуск, который просит согласования: harness пользователя или запуск агента фермы. */
+  /** Run requesting approval: user's harness or a farm agent run. */
   runId: id,
   agent: z.object({ id: id, version: z.number().int().positive() }).optional(),
-  /** На что соглашается пользователь: на один вызов или до конца сессии согласования (`once`). */
+  /** Scope of user approval: a single call or until the end of the approval session (`once`). */
   scope: z.enum(["call", "session"]),
 });
 
-/** Запрос согласования больше не ожидает решения: решён (возможно, с другого устройства), снят или истёк. */
+/** Approval request is no longer pending: resolved (possibly from another device), withdrawn, or expired. */
 export const ApprovalResolved = z.object({
   type: z.literal("approval.resolved"),
   ...streamed,
@@ -383,14 +487,14 @@ export const Notification = z.object({
   link: z.string().max(2000).optional(),
 });
 
-/** Harness переключил текущий диалог: устройство показывает его, текст — через `conversations.read`. */
+/** Harness switched the current conversation: the device displays it, fetching text via `conversations.read`. */
 export const ConversationSwitched = z.object({
   type: z.literal("conversation.switched"),
   ...streamed,
   conversationId,
 });
 
-/** Реплика диалога или треда в виде для показа. */
+/** Dialog or thread message formatted for display. */
 export const ShownMessage = z.object({
   role: z.enum(["user", "assistant"]),
   id: id,
@@ -401,31 +505,34 @@ export const ShownMessage = z.object({
   runId: id.optional(),
   author: AuthorAttribution.optional(),
   ts: z.string().max(40).optional(),
+  seq: z.number().int().positive().optional(),
 });
 
-/** Снимок диалога или треда: отдаётся вместо пропуска, когда курсор клиента старше хранимого потока. */
+/** Dialog or thread snapshot: returned instead of a gap when the client cursor is older than the stored stream. */
 export const StreamSnapshot = z.object({
   type: z.literal("stream.snapshot"),
-  /** Курсор, с которого продолжится поток после снимка. */
+  /** Cursor from which the stream resumes after the snapshot. */
   cursor: Cursor,
   spaceId: id.optional(),
   threadId: id.optional(),
   messages: z.array(ShownMessage).max(1000),
   pendingApprovals: z.array(ApprovalRequest.omit({ type: true, cursor: true })).max(100),
   tasks: z.array(TaskUpdate.omit({ type: true, cursor: true })).max(500),
+  lastReadSeq: z.number().int().nonnegative().optional(),
+  otherReadWatermark: z.number().int().nonnegative().optional(),
 });
 
-/** Адресная команда одному устройству. Не входит в поток диалога: без курсора, при возобновлении не повторяется. */
+/** Targeted command for a single device. Not part of the dialog stream: has no cursor and is not replayed on resume. */
 export const DeviceCall = z.object({
   type: z.literal("device.call"),
   callId: id,
   tool: LocalToolName,
   args: z.record(z.string(), z.unknown()),
-  /** Время (ISO 8601), после которого результат сервер уже не примет. */
+  /** Timestamp (ISO 8601) after which the server will no longer accept the result. */
   deadline: z.iso.datetime(),
 });
 
-/** Запись каталога пространства в виде для клиента. */
+/** Space directory entry formatted for the client. */
 export const SpaceFile = z.object({
   path: z.string().max(1024),
   size: z.number().int().nonnegative(),
@@ -439,7 +546,7 @@ export const FilesUploadReady = z.object({
   type: z.literal("files.upload.ready"),
   requestId,
   uploadId: id,
-  /** Временная ссылка загрузки (PUT) ровно одного объекта. */
+  /** Temporary upload URL (PUT) for a single object. */
   url: z.string().max(4096),
   targetPath: z.string().max(1024),
   expiresAt: z.string().max(40),
@@ -450,7 +557,7 @@ export const FilesWritten = z.object({ type: z.literal("files.written"), request
 export const FilesDeleted = z.object({ type: z.literal("files.deleted"), requestId, path: z.string().max(1024) });
 export const FilesDownloadReady = z.object({ type: z.literal("files.download.ready"), requestId, url: z.string().max(4096), expiresAt: z.string().max(40) });
 
-/** Диалог в списке: название по первой реплике, время последней реплики, число реплик. */
+/** Dialog list item: title from the first message, last message timestamp, message count. */
 export const ConversationSummary = z.object({
   id: conversationId,
   title: z.string().max(200),
@@ -461,7 +568,7 @@ export const ConversationsListing = z.object({
   type: z.literal("conversations.listing"),
   requestId,
   currentId: conversationId,
-  /** Текущий диалог и архив, новые сверху. */
+  /** Current dialog and archive, newest first. */
   conversations: z.array(ConversationSummary).max(500),
 });
 export const ConversationsTranscript = z.object({ type: z.literal("conversations.transcript"), requestId, conversationId, messages: z.array(ShownMessage).max(1000) });
@@ -473,6 +580,13 @@ export const ThreadSummary = z.object({
   title: z.string().max(200),
   updatedAt: z.string().max(40),
   messageCount: z.number().int().nonnegative(),
+  latestSeq: z.number().int().nonnegative().optional(),
+  unreadCount: z.number().int().nonnegative().optional(),
+  unreadMentions: z.number().int().nonnegative().optional(),
+  lastReadSeq: z.number().int().nonnegative().optional(),
+  otherReadWatermark: z.number().int().nonnegative().optional(),
+  notifyMode: ThreadNotifyMode.optional(),
+  lastPreview: z.string().max(200).optional(),
 });
 export const ThreadsListing = z.object({
   type: z.literal("threads.listing"),
@@ -492,6 +606,12 @@ export const ThreadTranscript = z.object({
   threadId: id,
   messages: z.array(ShownMessage).max(1000),
 });
+export const ThreadDeleted = z.object({
+  type: z.literal("thread.deleted"),
+  requestId,
+  spaceId: id,
+  threadId: id,
+});
 export const ArtifactPinned = z.object({
   type: z.literal("artifact.pinned"),
   requestId,
@@ -503,11 +623,64 @@ export const ArtifactPinned = z.object({
   tags: z.array(z.string().max(100)).max(50),
 });
 
+export const SpaceUnreadSummary = z.object({
+  spaceId: id,
+  unreadCount: z.number().int().nonnegative(),
+  unreadMentions: z.number().int().nonnegative(),
+  latestMsgAt: z.string().max(40).optional(),
+});
+export const SpacesUnreadSnapshot = z.object({
+  type: z.literal("spaces.unread.snapshot"),
+  requestId: requestId.optional(),
+  spaces: z.array(SpaceUnreadSummary).max(500),
+});
+export const ThreadActivityEvent = z.object({
+  type: z.literal("thread.activity"),
+  spaceId: id,
+  threadId: id,
+  seq: z.number().int().positive(),
+  messageId: id,
+  ts: z.string().max(40),
+  author: AuthorAttribution,
+  preview: z.string().max(200),
+  mentionedUserIds: z.array(id).max(100).default([]),
+  notifyMode: ThreadNotifyMode.optional(),
+});
+export const ThreadReadWatermarkEvent = z.object({
+  type: z.literal("thread.read_watermark"),
+  spaceId: id,
+  threadId: id,
+  readerUserId: id,
+  readerLastReadSeq: z.number().int().nonnegative(),
+  maxReadSeq: z.number().int().nonnegative(),
+  maxReadByUser: id.nullable(),
+  secondReadSeq: z.number().int().nonnegative(),
+});
+export const ThreadReader = z.object({
+  userId: id,
+  readAt: z.string().max(40),
+});
+export const ThreadReadersResult = z.object({
+  type: z.literal("thread.readers.result"),
+  requestId,
+  spaceId: id,
+  threadId: id,
+  seq: z.number().int().positive(),
+  readers: z.array(ThreadReader).max(200),
+});
+export const ThreadNotifyModeUpdated = z.object({
+  type: z.literal("thread.notify_mode.updated"),
+  requestId,
+  spaceId: id,
+  threadId: id,
+  mode: ThreadNotifyMode,
+});
+
 export const ErrorMessage = z.object({
   type: z.literal("error"),
   code: ErrorCode,
   message: z.string().max(2000),
-  /** Тип или идентификатор сообщения клиента, к которому относится ошибка. */
+  /** Type or ID of the client message to which the error relates. */
   ref: z.string().max(200).optional(),
 });
 
@@ -518,6 +691,7 @@ export const ServerMessage = z.discriminatedUnion("type", [
   ThreadMessage,
   ToolStarted,
   ToolFinished,
+  PageProgress,
   ApprovalRequest,
   ApprovalResolved,
   TaskUpdate,
@@ -537,12 +711,18 @@ export const ServerMessage = z.discriminatedUnion("type", [
   ThreadsListing,
   ThreadCreated,
   ThreadTranscript,
+  ThreadDeleted,
   ArtifactPinned,
+  SpacesUnreadSnapshot,
+  ThreadActivityEvent,
+  ThreadReadWatermarkEvent,
+  ThreadReadersResult,
+  ThreadNotifyModeUpdated,
   ErrorMessage,
 ]);
 export type ServerMessage = z.infer<typeof ServerMessage>;
 
-/** События потока диалога: у каждого есть курсор, и они воспроизводятся при `stream.resume`. */
+/** Dialog stream events: each has a cursor and is replayed on `stream.resume`. */
 export const StreamEvent = z.discriminatedUnion("type", [
   AssistantDelta,
   AssistantReset,
@@ -550,6 +730,7 @@ export const StreamEvent = z.discriminatedUnion("type", [
   ThreadMessage,
   ToolStarted,
   ToolFinished,
+  PageProgress,
   ApprovalRequest,
   ApprovalResolved,
   TaskUpdate,
@@ -557,7 +738,7 @@ export const StreamEvent = z.discriminatedUnion("type", [
   ConversationSwitched,
 ]);
 export type StreamEvent = z.infer<typeof StreamEvent>;
-/** Событие до назначения курсора: его присваивает поток при публикации. */
+/** Event before cursor assignment: assigned by the stream upon publication. */
 export type StreamEventDraft = StreamEvent extends infer E ? (E extends { cursor: string } ? Omit<E, "cursor"> : never) : never;
 
 export type ClientHello = z.infer<typeof ClientHello>;
@@ -567,6 +748,7 @@ export type SpaceUnsubscribe = z.infer<typeof SpaceUnsubscribe>;
 export type ThreadsList = z.infer<typeof ThreadsList>;
 export type ThreadsCreate = z.infer<typeof ThreadsCreate>;
 export type ThreadsRead = z.infer<typeof ThreadsRead>;
+export type ThreadsDelete = z.infer<typeof ThreadsDelete>;
 export type ArtifactsPin = z.infer<typeof ArtifactsPin>;
 export type ApprovalDecision = z.infer<typeof ApprovalDecision>;
 export type DeviceResult = z.infer<typeof DeviceResult>;
@@ -574,6 +756,7 @@ export type DeviceCall = z.infer<typeof DeviceCall>;
 export type ApprovalRequest = z.infer<typeof ApprovalRequest>;
 export type ApprovalResolved = z.infer<typeof ApprovalResolved>;
 export type ThreadMessage = z.infer<typeof ThreadMessage>;
+export type PageProgress = z.infer<typeof PageProgress>;
 export type TaskUpdate = z.infer<typeof TaskUpdate>;
 export type StreamSnapshot = z.infer<typeof StreamSnapshot>;
 export type ErrorMessage = z.infer<typeof ErrorMessage>;
@@ -587,20 +770,32 @@ export type ThreadSummary = z.infer<typeof ThreadSummary>;
 export type ThreadsListing = z.infer<typeof ThreadsListing>;
 export type ThreadCreated = z.infer<typeof ThreadCreated>;
 export type ThreadTranscript = z.infer<typeof ThreadTranscript>;
+export type ThreadDeleted = z.infer<typeof ThreadDeleted>;
 export type ArtifactPinned = z.infer<typeof ArtifactPinned>;
+export type SpacesUnreadSync = z.infer<typeof SpacesUnreadSync>;
+export type ThreadMarkRead = z.infer<typeof ThreadMarkRead>;
+export type ThreadReadersRequest = z.infer<typeof ThreadReadersRequest>;
+export type ThreadNotifyModeSet = z.infer<typeof ThreadNotifyModeSet>;
+export type SpaceUnreadSummary = z.infer<typeof SpaceUnreadSummary>;
+export type SpacesUnreadSnapshot = z.infer<typeof SpacesUnreadSnapshot>;
+export type ThreadActivityEvent = z.infer<typeof ThreadActivityEvent>;
+export type ThreadReadWatermarkEvent = z.infer<typeof ThreadReadWatermarkEvent>;
+export type ThreadReader = z.infer<typeof ThreadReader>;
+export type ThreadReadersResult = z.infer<typeof ThreadReadersResult>;
+export type ThreadNotifyModeUpdated = z.infer<typeof ThreadNotifyModeUpdated>;
 export type ShownMessage = z.infer<typeof ShownMessage>;
 
-/** Блок вложений в тексте реплики для модели; шлюз отделяет его при показе снимка диалога. */
+/** Attachments block in the message text for the model; the gateway strips it when displaying the dialog snapshot. */
 const ATTACH_OPEN = "\n\n<attachments>\n";
 const ATTACH_CLOSE = "\n</attachments>";
 
-/** Текст реплики для модели: вложения перечислены отдельным блоком, читать их — через `space.read` или `image.analyze`. */
+/** Message text for the model: attachments are listed in a separate block and read via `space.read` or `image.analyze`. */
 export function withAttachments(text: string, attachments: readonly string[] | undefined): string {
   if (!attachments?.length) return text;
   return `${text}${ATTACH_OPEN}Пользователь приложил файлы из своего пространства (текст и документы — через space.read, изображения — через image.analyze):\n${attachments.map((p) => `- ${p}`).join("\n")}${ATTACH_CLOSE}`;
 }
 
-/** Обратное к `withAttachments`: текст реплики и пути вложений. */
+/** Inverse of `withAttachments`: message text and attachment paths. */
 export function splitAttachments(content: string): { text: string; attachments?: string[] } {
   const at = content.lastIndexOf(ATTACH_OPEN);
   if (at < 0 || !content.endsWith(ATTACH_CLOSE)) return { text: content };
@@ -609,7 +804,7 @@ export function splitAttachments(content: string): { text: string; attachments?:
   return { text: content.slice(0, at), attachments };
 }
 
-/** Реплики диалога для показа: текст пользователя без блока вложений и непустые ответы ассистента, не больше 1000 последних. */
+/** Dialog messages for display: user text without the attachments block and non-empty assistant replies, at most the last 1000. */
 export function toShownMessages(messages: readonly { role: string; content?: unknown }[]): ShownMessage[] {
   const out = messages.flatMap((m, i): ShownMessage[] => {
     if (typeof m.content !== "string") return [];
@@ -622,7 +817,7 @@ export function toShownMessages(messages: readonly { role: string; content?: unk
   return out.slice(-1000);
 }
 
-/** Название диалога: первая реплика пользователя без вложений, в одну строку. */
+/** Dialog title: first user message without attachments, on a single line. */
 export function conversationTitle(messages: readonly { role: string; content?: unknown }[]): string {
   const first = messages.find((m) => m.role === "user" && typeof m.content === "string");
   const text = first ? splitAttachments(first.content as string).text.replace(/\s+/g, " ").trim() : "";
@@ -651,7 +846,12 @@ const CLIENT_SCHEMAS: Record<ClientMessageType, z.ZodType<ClientMessage>> = {
   "threads.list": ThreadsList,
   "threads.create": ThreadsCreate,
   "threads.read": ThreadsRead,
+  "threads.delete": ThreadsDelete,
   "artifacts.pin": ArtifactsPin,
+  "spaces.unread.sync": SpacesUnreadSync,
+  "thread.mark_read": ThreadMarkRead,
+  "thread.readers": ThreadReadersRequest,
+  "thread.notify_mode": ThreadNotifyModeSet,
 };
 
 export type ParseClientMessageResult =
@@ -659,8 +859,8 @@ export type ParseClientMessageResult =
   | { readonly ok: false; readonly error: ErrorMessage };
 
 /**
- * Разбирает сырое сообщение клиента. Неизвестный тип и нарушение схемы дают разные коды ошибки
- * (спека `client-gateway`, «Единый конверт протокола»).
+ * Parses a raw client message. Unknown type and schema violation yield different error codes
+ * (`client-gateway` spec, "Unified Protocol Envelope").
  */
 export function parseClientMessage(raw: string): ParseClientMessageResult {
   let data: unknown;
@@ -679,7 +879,7 @@ export function parseClientMessage(raw: string): ParseClientMessageResult {
       error: { type: "error", code: "unknown_type", message: `unknown message type ${typeField}`, ref: typeField.slice(0, 200) },
     };
   }
-  // Схема выбирается по типу, чтобы ошибка называла конкретное поле, а не «не подошёл ни один вариант».
+  // Schema is selected by type so the error names the specific field rather than "no variant matched".
   const parsed = CLIENT_SCHEMAS[typeField as ClientMessageType].safeParse(data);
   if (!parsed.success) {
     const issue = parsed.error.issues[0];

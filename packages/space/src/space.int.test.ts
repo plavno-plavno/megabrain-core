@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildSpaceServer, purgeExpiredInbox } from "./server.js";
 import { migrate, ObjectStore, SpaceDb } from "./store.js";
 
-// Задачи 11.1–11.10 на стенде: Postgres с защитой строк, SeaweedFS с версиями, токены заглушки cortex.
+// Tasks 11.1–11.10 on staging: Postgres with row-level security, versioned SeaweedFS, cortex stub tokens.
 const ADMIN_URL = process.env.MB_SPACE_ADMIN_DB ?? "postgres://temporal:temporal@127.0.0.1:15432/megabrain";
 const APP_URL = process.env.MB_SPACE_DB ?? "postgres://megabrain_space:megabrain_space@127.0.0.1:15432/megabrain";
 const s3 = { endpoint: process.env.MB_S3_ENDPOINT ?? "http://127.0.0.1:18333", bucket: "megabrain" };
@@ -19,7 +19,7 @@ describe("user-space: Space-сервис на стенде", () => {
   let base: string;
   let close: () => Promise<void>;
   const tag = randomUUID().slice(0, 8);
-  // Пользователи заглушки; уникальный префикс путей отделяет прогоны теста друг от друга.
+  // Stub users; a unique path prefix isolates test runs from one another.
   const A = "user:42";
   const B = "user:7";
   const V = `user:viewer-${tag}`;
@@ -139,10 +139,10 @@ describe("user-space: Space-сервис на стенде", () => {
     expect(grant.status).toBe(200);
     expect((await call(agent.token, "POST", "/v1/files/read", { path: `inbox/${tag}/g-offer.pdf` })).json.text).toBe("оферта");
     expect((await call(agent.token, "POST", "/v1/files/read", { path: `inbox/${tag}/g-other.pdf` })).status).toBe(404);
-    // Тот же агент, запущенный другим пользователем, грант первого не видит.
+    // The same agent launched by another user cannot see the first user's grant.
     const otherUser = await runToken(B, "supplier-monitor", 7);
     expect((await call(otherUser.token, "POST", "/v1/files/read", { path: `inbox/${tag}/g-offer.pdf` })).status).toBe(404);
-    // Запуск завершён — гранты погашены.
+    // Run completed — grants revoked.
     const closed = await call(stub.technicalToken, "POST", `/v1/runs/${encodeURIComponent(agent.runId)}/close`, { tenant: "acme", owner: A });
     expect(closed.json.revokedGrants).toBe(1);
     expect((await call(agent.token, "POST", "/v1/files/read", { path: `inbox/${tag}/g-offer.pdf` })).status).toBe(404);
@@ -182,7 +182,7 @@ describe("user-space: Space-сервис на стенде", () => {
     const sha256 = createHash("sha256").update(body).digest("hex");
     const first = await call(h.token, "POST", `/v1/uploads/${up.json.uploadId}/confirm`, { size, sha256 });
     expect(first.status).toBe(200);
-    // Ответ устройства потерян, вызов повторён: та же загрузка, та же запись каталога.
+    // Device response lost, call retried: same upload, same catalog entry.
     const again = await call(h.token, "POST", "/v1/uploads", { targetPath: `inbox/${tag}/upload.txt`, maxBytes: 1000, idempotencyKey: key });
     expect(again.json.uploadId).toBe(up.json.uploadId);
     const second = await call(h.token, "POST", `/v1/uploads/${up.json.uploadId}/confirm`, { size, sha256 });
@@ -239,7 +239,7 @@ describe("user-space: Space-сервис на стенде", () => {
     const h = await runToken(S, "harness", 1);
     const agent = await runToken(S, "supplier-monitor", 7);
 
-    // Записываем два файла (один удалим) и один артефакт.
+    // Write two files (one will be deleted) and one artifact.
     const liveFile = await call(h.token, "POST", "/v1/files/write", { path: `docs/${tag}/live.txt`, content: "hello" });
     expect(liveFile.status).toBe(200);
     await call(h.token, "POST", "/v1/files/write", { path: `docs/${tag}/gone.txt`, content: "removed" });
@@ -247,7 +247,7 @@ describe("user-space: Space-сервис на стенде", () => {
     const art = await call(agent.token, "POST", "/v1/artifacts", { name: "summary-art.md", title: "Отчёт", content: "1234567890" });
     expect(art.status).toBe(200);
 
-    // Гранты: один активный, один отозванный, один просроченный.
+    // Grants: one active, one revoked, one expired.
     const future = new Date(Date.now() + 3_600_000).toISOString();
     const past = new Date(Date.now() - 3_600_000).toISOString();
     const gActive = await call(h.token, "POST", "/v1/grants", { runId: agent.runId, resource: `files:docs/${tag}/`, expiresAt: future });
@@ -275,7 +275,7 @@ describe("user-space: Space-сервис на стенде", () => {
     expect(rawRes.status).toBe(200);
     expect(rawRes.json.spaceId).toBe(S);
 
-    // Без токена и с пользовательским токеном — 401; для отсутствующего пространства — 404.
+    // Without a token or with a user token — 401; for a missing space — 404.
     const noAuth = await fetch(`${base}/v1/internal/spaces/acme/${encodeURIComponent(personalSpace)}/summary`);
     expect(noAuth.status).toBe(401);
     expect((await call(h.token, "GET", `/v1/internal/spaces/acme/${encodeURIComponent(personalSpace)}/summary`)).status).toBe(401);
@@ -283,7 +283,7 @@ describe("user-space: Space-сервис на стенде", () => {
   });
 
   it("collaborative-spaces: повторная миграция/backfill, изоляция RLS, S3-ключи, роли owner/editor/viewer/agent и закрепление артефактов", async () => {
-    // Повторная миграция идемпотентна, а старые записи доступны через personal:user:42.
+    // Re-running the migration is idempotent, and legacy records are accessible via personal:user:42.
     await migrate(ADMIN_URL);
     expect(objects.key("acme", A, `docs/${tag}/x.txt`)).toBe(`space/acme/${A}/docs/${tag}/x.txt`);
     expect(objects.key("acme", `shared:${sp1}`, `docs/${tag}/x.txt`)).toBe(`space/acme/spaces/${sp1}/docs/${tag}/x.txt`);
@@ -297,19 +297,19 @@ describe("user-space: Space-сервис на стенде", () => {
     const viewerTok = await memberToken(sp1, V);
     const sp2Tok = await memberToken(sp2, B);
 
-    // Editor загружает и записывает файл с проверкой S3-префикса spaces/{sp1}/; viewer ограничен чтением.
+    // Editor uploads and writes a file with S3 prefix spaces/{sp1}/ check; viewer is restricted to read-only.
     const docPath = `docs/${tag}/shared-plan.md`;
     const written = await call(editorTok, "POST", "/v1/files/write", { path: docPath, content: "общий план" });
     expect(written.status).toBe(200);
     expect((written.json as { author: { user: string } }).author.user).toBe(B);
     expect(await objects.head(objects.key("acme", `shared:${sp1}`, docPath))).toBeDefined();
 
-    // RLS изоляция: sp2 и личное пространство не видят файл sp1.
+    // RLS isolation: sp2 and personal space cannot see sp1's file.
     expect((await call(sp2Tok, "POST", "/v1/files/read", { path: docPath })).status).toBe(404);
     const personalA = await runToken(A, "harness", 1);
     expect((await call(personalA.token, "POST", "/v1/files/read", { path: docPath })).status).toBe(404);
 
-    // Viewer: чтение, список, версии, ссылка скачивания разрешены; запись, загрузка, удаление и pin -> 403.
+    // Viewer: read, list, versions, and download link are allowed; write, upload, delete, and pin -> 403.
     expect((await call(viewerTok, "GET", `/v1/files?prefix=docs/${tag}/`)).json.entries).toHaveLength(1);
     expect((await call(viewerTok, "GET", `/v1/files/versions?path=${encodeURIComponent(docPath)}`)).status).toBe(200);
     expect((await call(viewerTok, "POST", "/v1/files/read", { path: docPath })).json.text).toBe("общий план");
@@ -319,12 +319,12 @@ describe("user-space: Space-сервис на стенде", () => {
     expect((await call(viewerTok, "DELETE", `/v1/files?path=${encodeURIComponent(docPath)}`)).status).toBe(403);
     expect((await call(viewerTok, "POST", "/v1/uploads", { targetPath: `inbox/${tag}/v.txt`, maxBytes: 100, idempotencyKey: `v-${tag}` })).status).toBe(403);
 
-    // Удаление файла редактором.
+    // File deletion by editor.
     const tmpPath = `docs/${tag}/temp.md`;
     await call(ownerTok, "POST", "/v1/files/write", { path: tmpPath, content: "tmp" });
     expect((await call(editorTok, "DELETE", `/v1/files?path=${encodeURIComponent(tmpPath)}`)).status).toBe(200);
 
-    // Агент фермы в Space: без гранта не видит файл, с грантом читает; сохраняет артефакт с threadId/tags.
+    // Farm agent in Space: cannot see file without grant, reads with grant; saves artifact with threadId/tags.
     const farm = await runToken(B, "supplier-monitor", 7, { spaceId: sp1, threadId: `thr-${tag}` });
     expect((await call(farm.token, "POST", "/v1/files/read", { path: docPath })).status).toBe(404);
     expect((await call(farm.token, "POST", "/v1/files/write", { path: `docs/${tag}/hack.md`, content: "no" })).status).toBe(403);
@@ -350,7 +350,7 @@ describe("user-space: Space-сервис на стенде", () => {
     const artifactId = art.json.id as string;
     expect(art.json).toMatchObject({ threadId: `thr-${tag}`, tags: ["draft"], pinned: false });
 
-    // Закрепление артефакта редактором/владельцем, отказ наблюдателю и агенту, снятие закрепления.
+    // Artifact pinning by editor/owner, denial for viewer and agent, and unpinning.
     expect((await call(viewerTok, "POST", `/v1/artifacts/${artifactId}/pin`, { pinned: true })).status).toBe(403);
     expect((await call(farm.token, "POST", `/v1/artifacts/${artifactId}/pin`, { pinned: true })).status).toBe(403);
     const pinned = await call(editorTok, "POST", `/v1/artifacts/${artifactId}/pin`, { pinned: true, tags: ["curated", "q4"] });
@@ -361,5 +361,32 @@ describe("user-space: Space-сервис на стенде", () => {
     const unpinned = await call(ownerTok, "POST", `/v1/artifacts/${artifactId}/pin`, { pinned: false });
     expect(unpinned.status).toBe(200);
     expect(unpinned.json).toMatchObject({ id: artifactId, pinned: false, pinnedBy: null, pinnedAt: null, tags: ["curated", "q4"] });
+  });
+
+  it("page-generation: сохраняет однофайловый HTML-артефакт размером до 10 МБ", async () => {
+    const htmlTag = `html10m-${Date.now()}`;
+    const U = `user:${htmlTag}`;
+    const runId = `run-${htmlTag}`;
+    await call(stub.technicalToken, "POST", "/v1/spaces", { tenant: "acme", user: U, quotaBytes: 50 * 1024 * 1024 });
+    const pbRes = await fetch(`${stub.baseUrl}/internal/v1/runs`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${stub.technicalToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ runId, userId: A, agentId: "page-builder", version: 1, clientFacing: true }),
+    });
+    expect(pbRes.status).toBe(200);
+    const { token: pbTok } = (await pbRes.json()) as { token: string };
+    const prefix = "<!doctype html><html><body>";
+    const suffix = "</body></html>";
+    const html = `${prefix}${"x".repeat(10 * 1024 * 1024 - prefix.length - suffix.length)}${suffix}`;
+    expect(Buffer.byteLength(html, "utf8")).toBe(10 * 1024 * 1024);
+
+    const saved = await call(pbTok, "POST", "/v1/artifacts", {
+      name: "dashboard.html",
+      title: "Дашборд 10 МБ",
+      mediaType: "text/html",
+      content: html,
+    });
+    expect(saved.status).toBe(200);
+    expect(saved.json).toMatchObject({ path: `artifacts/page-builder/${runId}/dashboard.html` });
   });
 });

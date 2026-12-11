@@ -11,22 +11,22 @@ import { ApprovalRejectedError, ConversationError, type RuntimePort } from "./ru
 import { CortexSpaceAccess } from "./space-access.js";
 import { startGateway, type Gateway } from "./server.js";
 
-/** Поддельный исполняющий контур: запоминает вызовы, ответы задаются в тесте. */
+/** Fake runtime: records calls, responses are configured in the test. */
 export class FakeRuntime implements RuntimePort {
   readonly messages: { tenant: string; userId: string; clientMessageId: string; text: string; deviceId?: string }[] = [];
   readonly spaceMessages: { tenant: string; spaceId: string; threadId: string; msg: ThreadMessageInput }[] = [];
   readonly decisions: { workflowId: string; input: ApprovalDecisionInput }[] = [];
   readonly controls: { taskId: string; command: string; userId: string }[] = [];
   readonly completed: { workflowId: string; activityId: string; result: unknown }[] = [];
-  /** Задачи: ID → владелец. */
+  /** Tasks: ID → owner. */
   readonly tasks = new Map<string, string>();
-  /** Space для задач фермы, запущенных в Space: taskId → spaceId. */
+  /** Space for farm tasks launched in a Space: taskId → spaceId. */
   readonly taskSpaces = new Map<string, string>();
-  /** Ожидающие запросы согласования: ID → согласующий. */
+  /** Pending approval requests: ID → approver. */
   readonly approvals = new Map<string, string>();
-  /** Снимки тредов (`${spaceId}/${threadId}` → снимок). */
+  /** Thread snapshots (`${spaceId}/${threadId}` → snapshot). */
   readonly spaceSnapshots = new Map<string, SpaceThreadSnapshot>();
-  /** Списки тредов по spaceId. */
+  /** Thread lists by spaceId. */
   readonly spaceThreads = new Map<string, ThreadSummary[]>();
   harnessExists = true;
   snapshotValue: RunSnapshot | undefined;
@@ -95,8 +95,15 @@ export class FakeRuntime implements RuntimePort {
     });
     return thread;
   }
+  async deleteSpaceThread(_tenant: string, spaceId: string, threadId: string) {
+    const list = this.spaceThreads.get(spaceId);
+    const hadList = Boolean(list?.some((t) => t.id === threadId));
+    if (list) this.spaceThreads.set(spaceId, list.filter((t) => t.id !== threadId));
+    const hadSnap = this.spaceSnapshots.delete(`${spaceId}/${threadId}`);
+    return hadList || hadSnap;
+  }
   readonly conversationCalls: { userId: string; action: unknown }[] = [];
-  /** Ответ на операцию с диалогом; без него — `not_found`. */
+  /** Response for a conversation operation; if missing — `not_found`. */
   conversationResult: ConversationResult | ConversationError | undefined;
   async conversation(_tenant: string, userId: string, action: { kind: "switch"; conversationId?: string } | { kind: "read"; conversationId: string }) {
     this.conversationCalls.push({ userId, action });
@@ -120,11 +127,11 @@ export interface TestGateway {
   readonly spaceAccess: CortexSpaceAccess;
   readonly bridge: DeviceBridge;
   readonly redis: Redis;
-  /** Сессионный токен заглушки cortex для пользователя и устройства. */
+  /** Stub cortex session token for user and device. */
   sessionToken(userId?: string, deviceId?: string): Promise<string>;
-  /** Открывает соединение и копит входящие сообщения. */
+  /** Opens a connection and buffers incoming messages. */
   connect(token: string): Promise<TestClient>;
-  /** Второй экземпляр шлюза на тех же Redis и cortex. */
+  /** Second gateway instance sharing the same Redis and cortex. */
   startAnother(): Promise<Gateway>;
   close(): Promise<void>;
 }
@@ -133,7 +140,7 @@ export interface TestClient {
   readonly ws: WebSocket;
   readonly received: ServerMessage[];
   send(message: unknown): void;
-  /** Ждёт сообщение, подходящее под условие. */
+  /** Waits for a message matching the predicate. */
   waitFor(pred: (m: ServerMessage) => boolean, ms?: number): Promise<ServerMessage>;
   close(): Promise<void>;
 }
@@ -169,7 +176,7 @@ export async function openClient(url: string, token: string): Promise<TestClient
   };
 }
 
-/** Шлюз на Redis стенда (`MB_REDIS_URL`, по умолчанию 127.0.0.1:16379) с заглушкой cortex и `FakeRuntime`. */
+/** Gateway on staging Redis (`MB_REDIS_URL`, default 127.0.0.1:16379) with cortex stub and `FakeRuntime`. */
 export async function startTestGateway(runtime = new FakeRuntime(), stubOverrides?: (c: StubConfig) => void): Promise<TestGateway> {
   const url = process.env.MB_REDIS_URL ?? "redis://127.0.0.1:16379";
   const prefix = `test:${randomUUID().slice(0, 8)}:`;

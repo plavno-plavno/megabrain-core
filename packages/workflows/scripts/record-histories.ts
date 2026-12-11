@@ -1,5 +1,5 @@
-// Записывает истории эталонных запусков в test-histories/ для проверки воспроизведения.
-// Запуск: pnpm --filter @megabrain/workflows histories:record (нужен доступ к сети для dev-сервера Temporal).
+// Records golden run histories into test-histories/ for replay verification.
+// Run: pnpm --filter @megabrain/workflows histories:record (requires network access for the Temporal dev server).
 import { mkdir, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { historyToJSON } from "@temporalio/common/proto-utils";

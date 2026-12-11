@@ -27,7 +27,7 @@ export const pauseSignalName = "pause";
 
 const quote = (v: string) => `'${v.replace(/'/g, "\\'")}'`;
 
-/** `RuntimePort` на клиенте Temporal. */
+/** `RuntimePort` backed by the Temporal client. */
 export class TemporalRuntime implements RuntimePort {
   private readonly updateTimeoutMs: number;
   private readonly spaceTaskQueue: string;
@@ -67,7 +67,7 @@ export class TemporalRuntime implements RuntimePort {
 
   async decideApproval(workflowId: string, input: ApprovalDecisionInput): Promise<ApprovalDecisionAck> {
     try {
-      // Шлюз не ждёт бесконечно: при таймауте клиент получает ошибку, а не тишину (design, решение 7).
+      // Gateway does not wait indefinitely: on timeout, the client gets an error instead of silence (design, decision 7).
       return await this.client.connection.withDeadline(Date.now() + this.updateTimeoutMs, () =>
         this.client.workflow.getHandle(workflowId).executeUpdate(decideApprovalUpdate, { args: [input], updateId: input.decisionId }),
       );
@@ -84,7 +84,7 @@ export class TemporalRuntime implements RuntimePort {
   ): Promise<ConversationResult> {
     const handle = this.client.workflow.getHandle(harnessWorkflowId(tenant, userId));
     try {
-      // Переключение пишет диалог в хранилище: ждём дольше, чем решение по согласованию.
+      // Handover writes the conversation to storage: wait longer than for an approval decision.
       return await this.client.connection.withDeadline(Date.now() + this.updateTimeoutMs * 3, () =>
         action.kind === "switch"
           ? handle.executeUpdate(switchConversationUpdate, { args: [{ userId, ...(action.conversationId ? { conversationId: action.conversationId } : {}) }] })
@@ -93,7 +93,7 @@ export class TemporalRuntime implements RuntimePort {
     } catch (e) {
       if (e instanceof WorkflowNotFoundError) throw new ConversationError("unavailable", "personal agent is not provisioned yet");
       if (e instanceof WorkflowUpdateFailedError) {
-        // Валидатор workflow начинает отказ с кода: «conflict: …», «not_found: …», «forbidden: …».
+        // Workflow validator prefixes rejections with a code: "conflict: …", "not_found: …", "forbidden: …".
         const msg = (e.cause as Error | undefined)?.message ?? e.message;
         const m = /^(conflict|not_found|forbidden): (.*)$/s.exec(msg);
         if (m) throw new ConversationError(m[1] as "conflict" | "not_found" | "forbidden", m[2] as string);
@@ -168,7 +168,7 @@ export class TemporalRuntime implements RuntimePort {
           });
         }
       } catch {
-        // workflow мог завершиться между списком и запросом
+        // workflow might have completed between listing and querying
       }
       if (items.length >= 500) break;
     }
@@ -191,6 +191,18 @@ export class TemporalRuntime implements RuntimePort {
       updatedAt: new Date().toISOString(),
       messageCount: 0,
     };
+  }
+
+  async deleteSpaceThread(tenant: string, spaceId: string, threadId: string, userId: string): Promise<boolean> {
+    const handle = this.client.workflow.getHandle(spaceThreadWorkflowId(tenant, spaceId, threadId));
+    try {
+      await handle.signal(cancelSignal, { reason: `deleted by ${userId}` });
+    } catch (e) {
+      if (e instanceof WorkflowNotFoundError) return false;
+      throw e;
+    }
+    await Promise.race([handle.result().catch(() => undefined), new Promise<void>((r) => setTimeout(r, 3_000))]);
+    return true;
   }
 
   async completeDeviceCall(workflowId: string, activityId: string, result: unknown): Promise<"ok" | "gone"> {

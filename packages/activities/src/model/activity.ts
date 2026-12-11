@@ -9,31 +9,31 @@ export interface StreamMeta {
   readonly author?: AuthorAttribution;
 }
 
-/** Куда activity пишет фрагменты ответа: поток диалога (`StreamPort`, design, решение 3). */
+/** Target where the activity writes response chunks: conversation stream (`StreamPort`, design, decision 3). */
 export interface DeltaSink {
-  /** Частичный ответ предыдущей попытки отменяется: клиент получит `assistant.reset`. */
+  /** Discards the previous attempt's partial response: the client receives `assistant.reset`. */
   reset(streamKey: string, responseId: string, meta?: StreamMeta): Promise<void>;
   delta(streamKey: string, responseId: string, text: string, meta?: StreamMeta): Promise<void>;
 }
 
 export interface CallModelInput {
   readonly request: ModelRequest;
-  /** Куда стримить фрагменты; без него вызов идёт без стрима (агенты фермы, оценки). */
+  /** Target to stream chunks to; omitted for non-streaming calls (farm agents, evaluations). */
   readonly stream?: { readonly key: string; readonly responseId: string; readonly meta?: StreamMeta };
 }
 
 export interface ModelActivityDeps {
   readonly port: ModelPort;
   readonly sink?: DeltaSink;
-  /** Не чаще одного heartbeat за этот интервал, мс. */
+  /** At most one heartbeat per this interval, in ms. */
   readonly heartbeatEveryMs?: number;
 }
 
 export const MODEL_ERROR_TYPE = "ModelError";
 
 /**
- * Activity вызова модели в очереди `llm` (design, решение 2): heartbeat на каждой порции потока,
- * прерывание по отмене, повторы — только силами Temporal, частичный ответ при повторе сбрасывается.
+ * Model invocation activity on the `llm` queue (design, decision 2): heartbeats on every stream chunk,
+ * aborts on cancellation, retries handled solely by Temporal, partial response is reset on retry.
  */
 export function createModelActivities(deps: ModelActivityDeps) {
   const every = deps.heartbeatEveryMs ?? 1_000;

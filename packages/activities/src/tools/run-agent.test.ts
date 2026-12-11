@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { listAgentsTool, runAgentTool } from "./system.js";
 import { ToolError, type ToolCallContext } from "./types.js";
 
-// run_agent с заглушкой cortex в процессе: отказ в праве на агента и полномочия агента в пределах прав пользователя.
+// run_agent with in-process cortex stub: agent permission denial and agent permissions bounded by user rights.
 describe("harness: Запуск агента фермы — права", () => {
   let stub: RunningStub;
   let started = 0;

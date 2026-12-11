@@ -2,15 +2,15 @@ import type { Redis } from "ioredis";
 import { CortexRefusedError, type CortexClient } from "@megabrain/auth";
 import type { InternalSpaceMember } from "@megabrain/contracts/cortex";
 
-/** Порт проверки членства и роли пользователя в Space (для шлюза). */
+/** Port for checking user membership and role in a Space (for the gateway). */
 export interface SpaceAccessPort {
   getMember(tenant: string, spaceId: string, userId: string): Promise<InternalSpaceMember | undefined>;
   invalidate(tenant: string, spaceId: string, userId?: string): Promise<void>;
 }
 
 /**
- * Проверка членства и роли в Space через внутренний API cortex с кратковременным Redis-кэшем
- * (`mb:space-member:{tenant}:{spaceId}:{userId}`, TTL 60 с) и сбросом при событиях отзыва.
+ * Checks Space membership and role via the internal cortex API with a short-lived Redis cache
+ * (`mb:space-member:{tenant}:{spaceId}:{userId}`, TTL 60s), invalidated on revocation events.
  */
 export class CortexSpaceAccess implements SpaceAccessPort {
   constructor(

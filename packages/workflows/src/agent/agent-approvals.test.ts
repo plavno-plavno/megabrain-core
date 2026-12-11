@@ -119,7 +119,7 @@ describe("agent-workflow: Второе решение и посторонний 
       await until(() => t.published.some((e) => e.type === "approval.request"));
       const reqEvent = t.published.find((e) => e.type === "approval.request") as { requestId: string };
 
-      // Посторонний пользователь не может принять решение.
+      // An unauthorized user cannot submit a decision.
       await expect(
         t.run(() =>
           handle.executeUpdate(decideApprovalUpdate, {
@@ -131,14 +131,14 @@ describe("agent-workflow: Второе решение и посторонний 
       const snapAfterForeign = await t.run(() => handle.query(snapshotQuery));
       expect(snapAfterForeign.pendingApprovals.length).toBe(1);
 
-      // Первое решение — одобрение.
+      // First decision — approval.
       await t.run(() =>
         handle.executeUpdate(decideApprovalUpdate, {
           args: [{ requestId: reqEvent.requestId, decisionId: "d1", decision: "approve", userId: "user:42" }],
         }),
       );
 
-      // Второе решение по тому же запросу отклоняется.
+      // A second decision for the same request is rejected.
       await expect(
         t.run(() =>
           handle.executeUpdate(decideApprovalUpdate, {
@@ -186,7 +186,7 @@ describe("agent-workflow: Соседние вызовы без согласов�
       await until(() => t.published.some((e) => e.type === "approval.request"));
       const reqEvent = t.published.find((e) => e.type === "approval.request") as { requestId: string };
 
-      // stock.get уже выполнен, po.create ещё нет.
+      // stock.get has already executed; po.create has not yet.
       await until(() => t.toolCalls.some((c) => c.tool === "mcp:erp/stock.get"));
       expect(t.toolCalls.some((c) => c.tool === "mcp:erp/po.create")).toBe(false);
 

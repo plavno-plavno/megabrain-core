@@ -1,4 +1,4 @@
-/** Activity megabrain-core: вызов модели, инструменты, публикация событий, уведомления, клиент cortex. */
+/** megabrain-core activities: model invocation, tools, event publishing, notifications, cortex client. */
 export const PACKAGE_NAME = "@megabrain/activities";
 export * from "./model/index.js";
 export * from "./spec/index.js";

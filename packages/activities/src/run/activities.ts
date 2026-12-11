@@ -1,5 +1,5 @@
 import type { SYSTEM_TOOLS} from "@megabrain/contracts";
-import { combineApproval, specTools, type AgentSpec, type LocalToolName } from "@megabrain/contracts";
+import { combineApproval, PAGE_CREATE_TOOL_KEY, specTools, type AgentSpec, type LocalToolName } from "@megabrain/contracts";
 import { durationToMs } from "@megabrain/contracts";
 import { RunRevokedError, type CortexClient, type PermissionCache } from "@megabrain/auth";
 import { ApplicationFailure } from "@temporalio/activity";
@@ -12,7 +12,7 @@ import { BUILTIN_DESCRIPTORS, LOCAL_DESCRIPTORS, SYSTEM_DESCRIPTORS, type ToolDe
 
 type RunKind = "harness" | "farm";
 
-/** Инструмент запуска — та же форма, что `RunTool` в workflow. */
+/** Run tool — same shape as `RunTool` in the workflow. */
 export interface RunToolData {
   readonly key: string;
   readonly description: string;
@@ -30,7 +30,7 @@ export interface RunSetupData {
   readonly limits: { readonly maxSteps: number; readonly maxTokens: number; readonly timeoutMs: number };
 }
 
-/** Описания инструментов MCP-подключений (из `listTools` сервера, кэшируются). */
+/** Tool definitions for MCP connections (from the server's `listTools`, cached). */
 export type McpCatalog = (connectionId: string) => Promise<Record<string, ToolDescriptor>>;
 
 export interface RunActivityDeps {
@@ -40,13 +40,13 @@ export interface RunActivityDeps {
   readonly presence: PresenceRegistry;
   readonly cortex: CortexClient;
   readonly mcpCatalog?: McpCatalog;
-  /** Включить системный инструмент распознавания изображений `image.analyze` по умолчанию. */
+  /** Enable the built-in image recognition system tool `image.analyze` by default. */
   readonly imageAnalyze?: boolean;
 }
 
 /**
- * Activity служебной очереди `system`, на которые опирается цикл агента (design, решения 4, 5, 8, 9).
- * Набор инструментов запуска — пересечение спеки и токена полномочий; политика согласования — их сочетание.
+ * Activities for the `system` service queue that the agent loop relies on (design, decisions 4, 5, 8, 9).
+ * The run toolset is the intersection of the spec and the capability token; the approval policy is their combination.
  */
 export function createRunActivities(deps: RunActivityDeps) {
   async function systemTools(kind: RunKind, spec: AgentSpec): Promise<RunToolData[]> {
@@ -59,7 +59,7 @@ export function createRunActivities(deps: RunActivityDeps) {
       add("list_agents");
       if (spec.capabilities.canRunAgents.length) add("run_agent", "never", "write");
       if (spec.capabilities.canCreateWatch) {
-        // Наблюдение стартует только после подтверждения пользователем (спека `watches`, «Создание с подтверждением»).
+        // A watch starts only after user confirmation (spec `watches`, "Creation with confirmation").
         add("create_watch", "always", "write");
         add("list_watches");
         add("cancel_watch", "never", "write");
@@ -78,7 +78,7 @@ export function createRunActivities(deps: RunActivityDeps) {
             ? await deps.permissions.refresh(input.runId)
             : await deps.permissions.get(input.runId);
       } catch (e) {
-        // Отказ cortex окончателен: повтор activity лишь потерял бы причину (токен уже удалён → unknown_run).
+        // Cortex rejection is final: retrying the activity would only lose the reason (token already deleted -> unknown_run).
         if (e instanceof RunRevokedError) throw ApplicationFailure.create({ type: RUN_REVOKED_ERROR_TYPE, message: e.message, nonRetryable: true });
         throw e;
       }
@@ -88,9 +88,9 @@ export function createRunActivities(deps: RunActivityDeps) {
       const mcpCache = new Map<string, Record<string, ToolDescriptor>>();
       const inSpace = Boolean(input.spaceId || grant.claims.space_id);
       for (const t of specTools(spec)) {
-        if (inSpace && t.key.startsWith("fs.")) continue; // строгая изоляция устройств в Space
+        if (inSpace && t.key.startsWith("fs.")) continue; // strict device isolation in Space
         const granted = grant.tool(t.key);
-        if (!granted) continue; // спека шире прав пользователя — инструмент недоступен
+        if (!granted) continue; // spec exceeds user permissions — tool is unavailable
         let descriptor: ToolDescriptor | undefined;
         if (t.source === "registry") {
           descriptor = BUILTIN_DESCRIPTORS[t.key.split("@")[0] as string];
@@ -102,6 +102,20 @@ export function createRunActivities(deps: RunActivityDeps) {
         if (!descriptor) continue;
         tools.push({ key: t.key, ...descriptor, approval: combineApproval(t.approval, granted.approval), risk: granted.risk, source: t.source });
       }
+      // Platform auto-attached `page.create@1` (from capability token on client-facing runs) is exposed even if omitted from AgentSpec.tools.
+      const autoPageCreate = grant.tool(PAGE_CREATE_TOOL_KEY);
+      if (autoPageCreate && !tools.some((t) => t.key === PAGE_CREATE_TOOL_KEY)) {
+        const desc = BUILTIN_DESCRIPTORS["page.create"];
+        if (desc) {
+          tools.push({
+            key: PAGE_CREATE_TOOL_KEY,
+            ...desc,
+            approval: autoPageCreate.approval,
+            risk: autoPageCreate.risk,
+            source: "registry",
+          });
+        }
+      }
       tools.push(...(await systemTools(input.kind, spec)));
       return {
         agent: { id: spec.id, version: spec.version },
@@ -112,7 +126,7 @@ export function createRunActivities(deps: RunActivityDeps) {
       };
     },
 
-    /** Локальные инструменты устройства текущей реплики и актуальные системные инструменты (строго без fs.* в Space). */
+    /** Local device tools of the current replica and current system tools (strictly no fs.* in Space). */
     async turnTools(input: { runId: string; kind: RunKind; tenant: string; userId: string; deviceId?: string; spaceId?: string }): Promise<RunToolData[]> {
       if (input.kind !== "harness" || input.spaceId) return [];
       const out: RunToolData[] = [];

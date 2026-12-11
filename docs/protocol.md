@@ -96,5 +96,10 @@
 - `GET /internal/v1/spaces/{spaceId}` — метаданные и ростер (`agents`, `connections` с `allowedTools`).
 - `GET /internal/v1/spaces/{spaceId}/members/{userId}` — роль участника и короткоживущий ES256 `spaceToken` (`space_id = "shared:{spaceId}"`, `space_role`).
 - `GET /internal/v1/users/{userId}/spaces` — список доступных Space пользователя.
-- `POST /internal/v1/runs` — опциональные `spaceId`, `threadId`; при их наличии токен полномочий содержит `space_id`, `space_role` и не содержит `fs.*`.
+- `POST /internal/v1/runs` — опциональные `spaceId`, `threadId`, `clientFacing`, `dataSources`; при наличии `spaceId` токен полномочий содержит `space_id`, `space_role` и не содержит `fs.*`.
 - События `mb.cortex.events`: `space.member_removed`, `space.member_role_changed`, `space.roster_changed`, `space.archived`.
+
+## Генерация HTML-страниц (`page-builder`, концепт §11.5.1)
+
+- **`page.progress` (сервер → клиент, долговечное событие `StreamEvent` с `cursor`):** публикуется в родительский поток (личный harness или тред Space) во время работы делегированного `page-builder`, воспроизводится на `stream.resume { cursor }` и дедуплицируется по курсору. Поля: `runId` (дочерний запуск), `parentRunId`, `phase` (`analyze | plan | generate | behavior | check | visual | snapshot | done | failed`), `iteration`, `maxIterations` (1..8), опциональные `message`, `checks: { errors, warnings }`, `review: { overall (0..5), pass }`, `thumbnail` (Space-путь внутри `artifacts/` или растровый `data:image/(png|jpeg|webp);base64,...` ≤ 512 КБ; SVG и `http(s)://` запрещены), а также `spaceId`, `threadId`, `author`.
+- **`tool.finished.artifact.page` (опциональное расширение):** при завершении `registry:page.create@1` с сохранённым HTML-артефактом карточка артефакта включает `page: { sha256, status: "passed" | "passed_with_warnings" | "best_effort", electron: "45.7.0", reportPath?, kind? }`. Клиент открывает HTML в изолированной правой 60% сплит-панели и сверяет `electron` с локальной версией. Обычные артефакты без поля `page` полностью совместимы.

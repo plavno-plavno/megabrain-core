@@ -1,6 +1,6 @@
 /**
- * Порт вызова модели (design, решение 2): «история + инструменты → ответ или вызовы инструментов,
- * с потоком фрагментов». Цикл агента знает только этот интерфейс; AI SDK и провайдер — деталь реализации.
+ * Model invocation port (design, decision 2): "history + tools -> response or tool calls,
+ * with streaming chunks". The agent loop knows only this interface; AI SDK and provider are implementation details.
  */
 
 export interface ModelRef {
@@ -10,9 +10,9 @@ export interface ModelRef {
 }
 
 export interface ToolCallRequest {
-  /** Идентификатор вызова от модели. */
+  /** Tool call identifier from the model. */
   readonly id: string;
-  /** Ключ инструмента платформы: `web.fetch@1`, `mcp:erp/po.create`, `fs.read`. */
+  /** Platform tool key: `web.fetch@1`, `mcp:erp/po.create`, `fs.read`. */
   readonly tool: string;
   readonly input: unknown;
 }
@@ -29,10 +29,10 @@ export type ChatMessage =
     };
 
 export interface ModelTool {
-  /** Ключ инструмента платформы; порт сам переводит его в имя, допустимое у провайдера. */
+  /** Platform tool key; the port translates it into a provider-compatible name. */
   readonly key: string;
   readonly description: string;
-  /** JSON Schema аргументов. */
+  /** Arguments JSON Schema. */
   readonly inputSchema: Record<string, unknown>;
 }
 
@@ -42,7 +42,7 @@ export interface ModelRequest {
   readonly messages: readonly ChatMessage[];
   readonly tools: readonly ModelTool[];
   readonly maxOutputTokens?: number;
-  /** Требуемая форма ответа без инструментов (оценка `auto`, условие наблюдения). */
+  /** Required response shape without tools (`auto` evaluation, watch condition). */
   readonly responseSchema?: Record<string, unknown>;
 }
 
@@ -55,7 +55,7 @@ export interface TokenUsage {
 export interface ModelResponse {
   readonly text: string;
   readonly toolCalls: readonly ToolCallRequest[];
-  /** Разобранный ответ, если задан `responseSchema`. */
+  /** Parsed response when `responseSchema` is set. */
   readonly object?: unknown;
   readonly finishReason: "stop" | "tool-calls" | "length" | "content-filter" | "other";
   readonly usage: TokenUsage;
@@ -63,9 +63,9 @@ export interface ModelResponse {
 
 export interface ModelCallHooks {
   readonly signal?: AbortSignal;
-  /** Фрагмент текста ответа по мере генерации. */
+  /** Response text delta as it is generated. */
   readonly onDelta?: (text: string) => void | Promise<void>;
-  /** Признак жизни: вызывается на каждой порции потока. */
+  /** Liveness signal: invoked on every stream chunk. */
   readonly onProgress?: () => void;
 }
 
@@ -73,13 +73,13 @@ export interface ModelPort {
   call(request: ModelRequest, hooks?: ModelCallHooks): Promise<ModelResponse>;
 }
 
-/** Ошибка провайдера с решением о повторе (design, решение 2: повторяет Temporal, не клиент). */
+/** Provider error with a retry decision (design, decision 2: Temporal retries, not the client). */
 export class ModelError extends Error {
   constructor(
     message: string,
     readonly retryable: boolean,
     readonly status?: number,
-    /** Пауза до повтора из `Retry-After`, мс. */
+    /** Retry delay from `Retry-After`, in ms. */
     readonly retryAfterMs?: number,
   ) {
     super(message);

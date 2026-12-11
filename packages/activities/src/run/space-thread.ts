@@ -23,6 +23,7 @@ export function createSpaceThreadActivities(deps: SpaceThreadActivityDeps) {
       userId: string;
       agentId: string;
       prompt: string;
+      taskTitle?: string;
       attachments?: readonly string[];
       clientMessageId: string;
     }): Promise<{ runId: string; agentId: string; agentVersion: number; agentTitle: string }> {
@@ -53,6 +54,7 @@ export function createSpaceThreadActivities(deps: SpaceThreadActivityDeps) {
           version: agent.currentVersion,
           spaceId: input.spaceId,
           threadId: input.threadId,
+          clientFacing: true,
         });
       } catch (e) {
         if (e instanceof CortexRefusedError) {
@@ -109,6 +111,7 @@ export function createSpaceThreadActivities(deps: SpaceThreadActivityDeps) {
               spaceId: input.spaceId,
               threadId: input.threadId,
               task: input.prompt,
+              ...(input.taskTitle ? { taskTitle: input.taskTitle } : {}),
               streamKey: input.threadWorkflowId,
               parent: { workflowId: input.threadWorkflowId, taskId: runId },
             },

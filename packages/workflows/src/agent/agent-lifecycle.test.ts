@@ -2,8 +2,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { callTools, createAgentTestEnv, lastUserText, reply, runInput, tool, type AgentTestEnv } from "../testing/agent-env.js";
 import { cancelSignal, decideApprovalUpdate, taskResultSignal, userMessageSignal } from "./messages.js";
 import { ONCE_SESSION_IDLE_MS, onceSessionExpired, planApproval } from "./policy.js";
+import { summarizeToolCall } from "./agent-workflow.js";
 
-// Задача 14.9: сценарии цикла агента, отмены, лимитов времени и итогов фермы.
+// Task 14.9: agent loop, cancellation, time limits, and farm outcome scenarios.
 async function until(fn: () => boolean, ms = 20_000): Promise<void> {
   const deadline = Date.now() + ms;
   for (;;) {
@@ -41,13 +42,13 @@ describe("agent-workflow: Очередь сообщений", () => {
       await until(() => t.toolCalls.length === 1);
       await h.signal(userMessageSignal, { clientMessageId: "m2", text: "второе" });
       await sleep(500);
-      // Пока идёт ход, второе сообщение модели не передавалось.
+      // While a turn is in progress, the second message has not been passed to the model.
       expect(t.modelCalls.every((c) => lastUserText(c.request.messages) === "первое")).toBe(true);
       release = true;
       await until(() => t.published.filter((e) => e.type === "assistant.message").length >= 2);
       const texts = t.published.filter((e) => e.type === "assistant.message").map((e) => (e as { text: string }).text);
       expect(texts).toEqual(["остаток 5", "ответ на «второе»"]);
-      // Индикация: tool.started до исполнения, tool.finished после, оба до ответа.
+      // Progress events: tool.started before execution, tool.finished after, both before the response.
       const types = t.published.map((e) => e.type);
       expect(types.indexOf("tool.started")).toBeGreaterThanOrEqual(0);
       expect(types.indexOf("tool.started")).toBeLessThan(types.indexOf("tool.finished"));
@@ -165,7 +166,7 @@ describe("agent-workflow: Сессия once", () => {
     expect(onceSessionExpired("harness", now - ONCE_SESSION_IDLE_MS - 1, now)).toBe(true);
     expect(onceSessionExpired("harness", now - 1_000, now)).toBe(false);
     expect(onceSessionExpired("farm", 0, now)).toBe(false);
-    // Workflow обнуляет запомненные одобрения — тот же инструмент снова спрашивает.
+    // Workflow clears remembered approvals — the same tool prompts again.
     const t = tool("mcp:erp/po.create", { approval: "once", risk: "write" });
     const ctx = { onceApproved: new Set<string>(), localReadInTurn: false, othersJoinedTurn: false };
     expect(planApproval(t, { ...ctx, onceApproved: new Set(["mcp:erp/po.create"]) })).toEqual({ kind: "run" });
@@ -191,7 +192,7 @@ describe("agent-events: Расход для квот", () => {
     expect(mine.map((e) => e.type)).toEqual(expect.arrayContaining(["run.started", "tool.called", "turn.completed", "run.completed"]));
     const done = mine.find((e) => e.type === "run.completed");
     expect(done).toMatchObject({ status: "completed", usage: { totalTokens: 42 } });
-    // Идентификаторы уникальны.
+    // Identifiers are unique.
     expect(new Set(mine.map((e) => e.id)).size).toBe(mine.length);
   }, 120_000);
 });
@@ -200,7 +201,7 @@ describe("watches: Создание с подтверждением", () => {
   let t: AgentTestEnv;
   beforeAll(async () => {
     t = await createAgentTestEnv({
-      // create_watch в harness'е — политика always (createRunActivities): параметры наблюдения подтверждает пользователь.
+      // create_watch in the harness uses the always policy (createRunActivities): watch parameters are confirmed by the user.
       tools: [tool("create_watch", { approval: "always", risk: "write", source: "system" })],
       model: (req) =>
         req.messages.at(-1)?.role === "user"
@@ -256,4 +257,14 @@ describe("agent-workflow: Вложения пользователя и карт�
       await h.terminate().catch(() => undefined);
     }
   }, 120_000);
+});
+
+describe("summarizeToolCall", () => {
+  it("formats concise summaries for built-in and MCP tools", () => {
+    expect(summarizeToolCall("space.read@1", { path: "inbox/megabrain2-concept.md" })).toBe("Читает файл megabrain2-concept.md");
+    expect(summarizeToolCall("image.analyze@1", { path: "uploads/shot.png" })).toBe("Анализирует изображение shot.png");
+    expect(summarizeToolCall("doc.parse@1", { path: "inbox/spec.pdf" })).toBe("Разбирает документ spec.pdf");
+    expect(summarizeToolCall("web.fetch@1", { url: "https://example.com/pricing?q=1" })).toBe("Загружает страницу example.com");
+    expect(summarizeToolCall("mcp:erp.query", { sql: "SELECT 1" })).toBe("Запрос к erp");
+  });
 });

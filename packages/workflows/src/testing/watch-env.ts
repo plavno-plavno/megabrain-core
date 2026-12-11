@@ -9,13 +9,13 @@ import { toolTaskQueue } from "../agent/dispatch.js";
 import type { NotifyActivities, WatchActivities } from "../watch/watch-workflow.js";
 
 export interface WatchTestOptions {
-  /** Ответ проверки по номеру проверки (с 1): текст страницы или ошибка. */
+  /** Check response by check number (1-based): page text or error. */
   readonly page: (check: number) => { text: string } | { error: string } | { retryAfterMs: number } | { throw: string };
-  /** Вердикт модели по тексту страницы. */
+  /** Model verdict on the page text. */
   readonly verdict?: (text: string) => { matched: boolean; evidence: string };
   /**
-   * Локальный dev-сервер с настоящим временем вместо пропуска времени: на тестовом сервере с пропуском
-   * остановка воркера ждёт конца долгого опроса, поэтому перезапуск воркеров проверяется здесь.
+   * Local dev server with real time instead of time skipping: on the time-skipping test server,
+   * stopping a worker waits for long-poll completion, so worker restarts are tested here.
    */
   readonly realTime?: boolean;
 }
@@ -27,7 +27,7 @@ export interface WatchTestEnv {
   readonly evaluations: string[];
   readonly notifications: Parameters<NotifyActivities["notifyOwner"]>[0][];
   readonly published: StreamEventDraft[];
-  /** Останавливает все воркеры и поднимает новые: состояние наблюдения должно пережить это. */
+  /** Stops all workers and starts new ones: watch state must survive this. */
   restartWorkers(): Promise<void>;
   teardown(): Promise<void>;
 }
@@ -40,7 +40,7 @@ const TEST_SEARCH_ATTRIBUTES = ["tenant", "owner", "kind", "status", "agent", "s
   defineSearchAttributeKey(name, SearchAttributeType.KEYWORD),
 );
 
-/** Окружение с пропуском времени: часы тестового сервера идут вперёд, пока workflow спит. */
+/** Time-skipping environment: the test server clock advances while the workflow sleeps. */
 export async function createWatchTestEnv(opts: WatchTestOptions): Promise<WatchTestEnv> {
   const env = opts.realTime
     ? await TestWorkflowEnvironment.createLocal({ server: { searchAttributes: TEST_SEARCH_ATTRIBUTES } })
@@ -116,7 +116,7 @@ export async function createWatchTestEnv(opts: WatchTestOptions): Promise<WatchT
   };
 }
 
-/** Спека наблюдения для тестов: проверка раз в час, срок — 30 дней от «сейчас» тестового сервера. */
+/** Watch spec for tests: hourly checks, 30-day deadline from the test server's "now". */
 export function watchSpec(overrides: Partial<WatchSpec> = {}, nowMs = Date.now()): WatchSpec {
   return {
     id: `watch/acme/${randomUUID().slice(0, 8)}`,

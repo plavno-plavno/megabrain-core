@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { htmlToText } from "../tools/builtin/html-text.js";
 import { contentHash, normalizeForHash } from "./normalize.js";
 
-// Задача 12.4: нормализация перед хэшем.
+// Task 12.4: normalization before hashing.
 describe("watches: Дешёвая проверка по хэшу", () => {
   it("watches: Содержимое не изменилось — хэш тот же", () => {
     expect(contentHash("Цена 100 ₽")).toBe(contentHash("Цена 100 ₽"));

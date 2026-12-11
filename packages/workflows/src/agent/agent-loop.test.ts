@@ -36,13 +36,13 @@ describe("agent-workflow: Ход диалога", () => {
       expect(snap.messages.some((m) => m.role === "user" && m.content === "привет")).toBe(true);
       expect(snap.messages.some((m) => m.role === "assistant" && m.content === "Здравствуйте")).toBe(true);
 
-      // Повтор той же clientMessageId не создаёт второй вызов модели.
+      // Repeating the same clientMessageId does not trigger a second model call.
       const callsBefore = t.modelCalls.length;
       await t.run(() => handle.signal(userMessageSignal, { clientMessageId: "m1", text: "повтор" }));
       await new Promise((r) => setTimeout(r, 1000));
       expect(t.modelCalls.length).toBe(callsBefore);
 
-      // Вторая реплика даёт второй ответ.
+      // The second user message yields a second response.
       await t.run(() => handle.signal(userMessageSignal, { clientMessageId: "m2", text: "ещё раз" }));
       await until(() => t.published.filter((e) => e.type === "assistant.message").length >= 2);
 
@@ -174,7 +174,7 @@ describe("harness: Ход исчерпал maxTokens", () => {
     t = await createAgentTestEnv({
       setup: { limits: { maxSteps: 10, maxTokens: 15, timeoutMs: 3_600_000 } },
       tools: [tool("mcp:erp/stock.get")],
-      // На первую реплику модель только вызывает инструменты (по 10 токенов) — ход упирается в лимит 15.
+      // On the first message, the model only calls tools (10 tokens each) — the turn hits the limit of 15.
       model: (req, n) =>
         lastUserText(req.messages) === "старт" ? callTools([{ id: `c${n}`, tool: "mcp:erp/stock.get", input: {} }], 10) : reply("ок"),
       executeTool: () => ({ ok: true, output: { qty: 5 } }),

@@ -12,7 +12,7 @@ import {
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import pg from "pg";
 
-/** Применяет SQL-миграции административной ролью (роль сервиса создаётся первой миграцией). */
+/** Applies SQL migrations using an admin role (the service role is created by the first migration). */
 export async function migrate(adminUrl: string): Promise<void> {
   const client = new pg.Client({ connectionString: adminUrl });
   await client.connect();
@@ -26,14 +26,14 @@ export async function migrate(adminUrl: string): Promise<void> {
   }
 }
 
-/** Преобразует идентификатор владельца (`user:42`) или `spaceId` (`personal:*`/`shared:*`) в канонический `space_id`. */
+/** Converts an owner ID (`user:42`) or `spaceId` (`personal:*`/`shared:*`) to the canonical `space_id`. */
 export function toSpaceId(ownerOrSpaceId: string): string {
   if (!ownerOrSpaceId) throw new Error("spaceId is required");
   if (ownerOrSpaceId.startsWith("personal:") || ownerOrSpaceId.startsWith("shared:")) return ownerOrSpaceId;
   return `personal:${ownerOrSpaceId}`;
 }
 
-/** База каталога: каждая операция — транзакция с `mb.tenant` и `mb.space`, по ним работает защита строк. */
+/** Catalog database: each operation is a transaction with `mb.tenant` and `mb.space`, which row-level security enforces on. */
 export class SpaceDb {
   readonly pool: pg.Pool;
   constructor(url: string) {
@@ -65,16 +65,16 @@ export class SpaceDb {
 export interface ObjectStoreOptions {
   readonly bucket: string;
   readonly config: S3ClientConfig;
-  /** Адрес хранилища, доступный устройствам пользователей, для ссылок загрузки и скачивания. */
+  /** Storage endpoint reachable by user devices, used for upload and download links. */
   readonly publicEndpoint?: string;
 }
 
-/** Объекты пространства в бакете с версионированием: `space/{tenant}/{owner}/{путь}` (design, решение 10). */
+/** Space objects in the versioned bucket: `space/{tenant}/{owner}/{path}` (design, decision 10). */
 export class ObjectStore {
   private readonly s3: S3Client;
   private readonly signer: S3Client;
   constructor(private readonly opts: ObjectStoreOptions) {
-    // Контрольные суммы SDK по умолчанию попадают в подписанные ссылки и ломают загрузку с устройства: только при необходимости.
+    // Default SDK checksums end up in presigned URLs and break device uploads: only compute when required.
     const base = { forcePathStyle: true, region: "us-east-1", requestChecksumCalculation: "WHEN_REQUIRED", responseChecksumValidation: "WHEN_REQUIRED" } as const;
     this.s3 = new S3Client({ ...base, ...opts.config });
     this.signer = opts.publicEndpoint ? new S3Client({ ...base, ...opts.config, endpoint: opts.publicEndpoint }) : this.s3;
@@ -122,7 +122,7 @@ export class ObjectStore {
     await this.s3.send(new DeleteObjectCommand({ Bucket: this.opts.bucket, Key: key }));
   }
 
-  /** Ссылка на загрузку ровно этого объекта; подпись покрывает ключ, другой объект по ней не записать. */
+  /** Upload URL for this exact object; the signature covers the key, so another object cannot be written with it. */
   uploadUrl(key: string, expiresSec: number): Promise<string> {
     return getSignedUrl(this.signer, new PutObjectCommand({ Bucket: this.opts.bucket, Key: key }), { expiresIn: expiresSec });
   }

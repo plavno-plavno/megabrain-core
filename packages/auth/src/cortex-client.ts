@@ -17,7 +17,7 @@ import {
 } from "@megabrain/contracts/cortex";
 import type { z } from "zod";
 
-/** Cortex ответил отказом: решение о правах, повторять бессмысленно. */
+/** Cortex returned a denial: authorization decision, retrying is pointless. */
 export class CortexRefusedError extends Error {
   constructor(
     readonly code: CortexErrorCode,
@@ -29,7 +29,7 @@ export class CortexRefusedError extends Error {
   }
 }
 
-/** Cortex недоступен (сеть, таймаут, 5xx): временная ситуация. */
+/** Cortex is unavailable (network, timeout, 5xx): transient condition. */
 export class CortexUnavailableError extends Error {
   constructor(message: string) {
     super(message);
@@ -44,7 +44,7 @@ export interface CortexClientOptions {
   readonly fetch?: typeof fetch;
 }
 
-/** Клиент внутреннего API cortex для runtime (`docs/contracts/cortex.md`). */
+/** Internal cortex API client for runtime (`docs/contracts/cortex.md`). */
 export class CortexClient {
   private readonly f: typeof fetch;
   private readonly timeoutMs: number;
@@ -70,12 +70,12 @@ export class CortexClient {
     return this.call("GET", `/users/${encodeURIComponent(userId)}/contacts`, UserContacts);
   }
 
-  /** Токен доступа к подключённому ящику пользователя (Gmail или Outlook). */
+  /** Access token for the user's connected mailbox (Gmail or Outlook). */
   getMailboxToken(userId: string): Promise<MailboxToken> {
     return this.call("GET", `/users/${encodeURIComponent(userId)}/mailbox-token`, MailboxToken);
   }
 
-  /** Номер и код подтверждения для отправки в WhatsApp. */
+  /** Phone number and verification code for WhatsApp delivery. */
   getPhoneVerification(userId: string, verificationId: string): Promise<PhoneVerification> {
     return this.call("GET", `/users/${encodeURIComponent(userId)}/phone-verifications/${encodeURIComponent(verificationId)}`, PhoneVerification);
   }

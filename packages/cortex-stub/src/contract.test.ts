@@ -2,7 +2,7 @@ import { CORTEX_CONTRACT_CASES } from "@megabrain/contracts/cortex-contract";
 import { afterAll, beforeAll, describe, it } from "vitest";
 import { startStub, type RunningStub } from "./testing.js";
 
-// Задача 4.1: контрактные тесты cortex (общие с настоящим cortex) против заглушки.
+// Task 4.1: cortex contract tests (shared with the real cortex) against the stub.
 describe("cortex-stub: контракт cortex для runtime", () => {
   let stub: RunningStub;
   beforeAll(async () => {

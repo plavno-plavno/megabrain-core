@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Проверка состояния стенда (задача 1.2): каждый сервис и поисковые атрибуты namespace.
+# Testbed health check (task 1.2): each service and namespace search attributes.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 set -a; . ./.env; set +a

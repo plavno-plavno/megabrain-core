@@ -33,11 +33,11 @@
    - Крупный результат возвращать как есть: больше 64 КБ activity сама вынесет его в хранилище и отдаст модели ссылку с выжимкой.
    - Секреты брать через `SecretReader` в момент вызова и вырезать из результата и ошибок (`redactSecrets`).
 
-2. **Очередь класса.** В `packages/contracts/src/tool-classes.ts`, таблица `REGISTRY_QUEUES`, указать очередь: `"text.stats": "docs"`. Очереди: `llm`, `mcp`, `web-fetch`, `docs`, `space`, `system`, `device`, `notify`. Таблица — чистые данные пакета контрактов, её читают и workflow, и воркеры.
+2. **Очередь класса.** В `packages/contracts/src/tool-classes.ts`, таблица `REGISTRY_QUEUES`, указать очередь: `"text.stats": "docs"`. Очереди: `llm`, `mcp`, `web-fetch`, `docs`, `space`, `system`, `device`, `notify`, `sandbox`. Таблица — чистые данные пакета контрактов, её читают и workflow, и воркеры. Для инструментов, которым законно требуется больший таймаут, чем дефолт очереди (например `page.create` на очереди `system`), используется `TOOL_ACTIVITY_OVERRIDES` в `packages/workflows/src/agent/dispatch.ts`.
 
 3. **Регистрация в воркере очереди.** В процессе воркера этой очереди добавить обработчик в `createToolActivities({ handlers: [..., textStatsTool()] })`.
 
-4. **Реестр cortex.** Инструмент становится доступен агентам только после того, как в реестре инструментов cortex у него есть версия, класс очереди и класс риска (cortex, `tool-registry`). Для заглушки — строка в `toolRisk` файла `packages/cortex-stub/fixtures/stub.json`.
+4. **Реестр cortex.** Инструмент становится доступен агентам только после того, как в реестре инструментов cortex у него есть версия, класс очереди и класс риска (cortex, `tool-registry`). Низкоуровневые платформенные инструменты песочницы (`page.write_files@1`, `page.load_data@1`, `page.build@1`, `page.behave@1`, `page.check@1`, `page.review@1`, `page.snapshot@1`) помечаются `systemOnly: true` и выдаются исключительно системному агенту `page-builder`, а `page.create@1` автоподключается ко всем клиентским запускам. Для заглушки — строки в `toolRisk` и `systemOnlyTools` файла `packages/cortex-stub/fixtures/stub.json`.
 
 5. **Спека агента** ссылается на инструмент: `{ "ref": "registry:text.stats@1" }`, при необходимости с `approval`.
 

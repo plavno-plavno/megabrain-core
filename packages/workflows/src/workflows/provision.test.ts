@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { toolTaskQueue } from "../agent/dispatch.js";
 import type { ProvisioningActivities } from "./provision.js";
 
-// Задача 9.2: подготовка пользователя — пространство, затем harness; повтор и сбой между шагами.
+// Task 9.2: user provisioning — space, then harness; retry and failure between steps.
 describe("harness: подготовка пользователя", () => {
   let env: TestWorkflowEnvironment;
   beforeAll(async () => {
@@ -44,7 +44,7 @@ describe("harness: подготовка пользователя", () => {
     expect(result.first).toEqual({ spaceCreated: true, harnessWorkflowId: "harness/acme/user:42", harnessStarted: true });
     expect(result.again.spaceCreated).toBe(false);
     expect(result.again.harnessStarted).toBe(false);
-    expect(spaceCalls).toBe(2); // по одному на каждую подготовку: сбой второго шага не повторяет первый
-    expect(harnessCalls).toBe(3); // сбой, успех, повторная подготовка
+    expect(spaceCalls).toBe(2); // one per provisioning: failure on the second step does not retry the first
+    expect(harnessCalls).toBe(3); // failure, success, re-provisioning
   }, 120_000);
 });

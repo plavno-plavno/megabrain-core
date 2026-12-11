@@ -1,5 +1,5 @@
-// Записывает эталонные истории цикла агента в test-histories/agentWorkflow/ (docs/workflow-versioning.md).
-// Запуск после `pnpm build`: pnpm --filter @megabrain/workflows histories:record-agent
+// Records golden histories of the agent loop into test-histories/agentWorkflow/ (docs/workflow-versioning.md).
+// Run after `pnpm build`: pnpm --filter @megabrain/workflows histories:record-agent
 import { mkdir, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { historyToJSON } from "@temporalio/common/proto-utils";
@@ -25,7 +25,7 @@ async function until(fn: () => boolean): Promise<void> {
 }
 
 try {
-  // 1. Запуск фермы: инструмент, согласование, ответ.
+  // 1. Farm run: tool, approval, response.
   const farmId = "record-farm-approval";
   const farm = await t.env.client.workflow.start("agentWorkflow", { taskQueue: t.taskQueue, workflowId: farmId, args: [runInput({ runId: "run-rec-1", kind: "farm", task: "создай заказ" })] });
   await until(() => t.published.some((e) => e.type === "approval.request"));
@@ -34,7 +34,7 @@ try {
   await farm.result();
   await writeFile(`${outDir}${encodeURIComponent(farmId)}.json`, historyToJSON(await farm.fetchHistory()) + "\n");
 
-  // 2. Harness: две реплики, одна с инструментом.
+  // 2. Harness: two user turns, one with a tool.
   const hId = "harness/acme/user:record";
   const h = await t.env.client.workflow.start("agentWorkflow", { taskQueue: t.taskQueue, workflowId: hId, args: [runInput({ runId: "run-rec-2", kind: "harness", task: undefined })] });
   await h.signal(userMessageSignal, { clientMessageId: "m1", text: "какой остаток A-1?" });

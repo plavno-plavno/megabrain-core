@@ -16,7 +16,7 @@
 | Токен | `aud` | Срок | Основные claims |
 |---|---|---|---|
 | Сессионный | `megabrain-session` | 1 час | `sub` (пользователь), `tenant`, `roles`, `pv` (версия политики), `sid`, `device_id` (если вход с зарегистрированного устройства) |
-| Полномочий | `megabrain-run` | 5 минут | `sub`, `tenant`, `run_id`, `agent {id, version}`, `tools` **или** `tools_hash`, `limits`, `pv` |
+| Полномочий | `megabrain-run` | 5 минут | `sub`, `tenant`, `run_id`, `agent {id, version}`, `tools` **или** `tools_hash`, `limits`, `pv`, опционально `space_id`, `space_role`, `can_run_agents`, `space_access` |
 
 Инструмент в `tools`: `{ key, approval, risk }`. `key` — как в `specTools`: `web.fetch@1`, `mcp:erp/po.create`. `risk` — `read`, `write`, `external`, `irreversible` (чтение, запись, внешняя отправка, необратимое).
 
@@ -30,8 +30,8 @@
 |---|---|---|---|
 | GET | `/agents/{agentId}` | `{ id, status, currentVersion }` | 404 `not_found` |
 | GET | `/agents/{agentId}/versions/{version}` | `{ agentId, version, spec }` | 404 `version_not_found` |
-| GET | `/users/{userId}/agents` | `{ agents: [{ id, title, description, version }] }` | — |
-| POST | `/runs` `{ runId, userId, agentId, version, parentRunId? }` | `{ token, expiresAt }` | 403 `user_disabled`, `agent_stopped`, `forbidden`; 404 `version_not_found` |
+| GET | `/users/{userId}/agents` | `{ agents: [{ id, title, description, version, origin?, kind? }] }` | — |
+| POST | `/runs` `{ runId, userId, agentId, version, parentRunId?, spaceId?, threadId?, clientFacing?, dataSources? }` | `{ token, expiresAt }` | 403 `user_disabled`, `agent_stopped`, `forbidden`; 404 `version_not_found` |
 | POST | `/runs/{runId}/renew` `{ token }` | `{ token, expiresAt }` — та же версия агента | 403 `user_disabled`, `agent_stopped` |
 | POST | `/runs/{runId}/upgrade` `{ token, version }` | `{ token, expiresAt }` — новая версия | 403 `forbidden`; 404 `version_not_found`; 409 `version_not_published` |
 | GET | `/runs/{runId}/permissions?hash=…` | `{ hash, tools }` | 409 `permissions_outdated` |
@@ -63,3 +63,9 @@
 7. **Повторный запрос набора прав после пересчёта:** cortex требует отдать набор, соответствующий хэшу, либо отказ «набор устарел». В контракте отказ — 409 `permissions_outdated`.
 
 Контрактные тесты (`CORTEX_CONTRACT_CASES`) проходят против заглушки cortex в задаче 4.1 и против настоящего cortex в задаче 14.1.
+
+## Системный агент `page-builder` и инструменты `page.*` (`generic-page-agent`)
+
+- **`POST /internal/v1/tools`:** поддерживает очередь `sandbox` и опциональный признак `systemOnly: boolean`. Все 8 платформенных инструментов (`page.create@1` на `system`, 6 инструментов сборки/проверок на `sandbox`, `page.review@1` на `llm`) имеют фиксированный класс риска `read` (`approval: "never"`).
+- **Автоподключение `page.create@1`:** при `POST /internal/v1/runs` с `clientFacing = true` (либо fallback `agentId === "harness" || Boolean(spaceId)`) для несистемного агента при активном `page-builder` cortex включает `page.create@1` в `tools` и `"page-builder"` в claim `can_run_agents`. Не-клиентские запуски (`watch`/CI/headless) и сам `page-builder` инструмент не получают.
+- **Контролируемое исключение из `narrowToParent` для `page-builder`:** при `POST /internal/v1/runs` для `agentId = "page-builder"` с `parentRunId` cortex проверяет владельца, отсутствие рекурсии (`parent.agentId !== "page-builder"`), наличие `page.create@1` в правах родителя и статус `page-builder === "active"`, после чего (без пересечения с инструментами родителя) выдаёт ровно 7 системных `page.*@1` (runtime добавляет `skill.load` и `image.analyze`), claim `space_access: { read: dataSources, writePrefix: "artifacts/page-builder/{runId}/" }` и (в Space) `space_role: "agent"`. Инструменты `space.read@1`, `space.save_artifact@1`, `page.create@1`, `fs.*`, `mcp:*` и `web.fetch` в дочерний токен не выдаются.

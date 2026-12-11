@@ -12,8 +12,8 @@ import {
 import { toolTaskQueue, workflowsPath } from "@megabrain/workflows";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-// Задача 6.6 на стенде: вызов MCP-подключения с секретом из хранилища секретов (OpenBao) и
-// вырезанием секрета из ошибок; секрета нет ни в результате, ни в истории workflow.
+// Task 6.6 on staging: calling an MCP connection with a secret from the secret store (OpenBao) and
+// stripping the secret from errors; the secret appears in neither the result nor the workflow history.
 const address = process.env.TEMPORAL_ADDRESS ?? "127.0.0.1:7233";
 const namespace = process.env.MB_TENANT ?? "acme";
 const vaultAddress = process.env.MB_VAULT_ADDR ?? "http://127.0.0.1:18200";
@@ -58,7 +58,7 @@ describe("tool-execution: MCP-подключение с секретом", () =>
     await native.close();
   });
 
-  // Воркер нельзя запустить повторно после runUntil, поэтому на каждый вызов — свежие воркеры.
+  // A worker cannot be restarted after runUntil, so fresh workers are created for each call.
   const probe = async (tool: string, input: unknown) => {
     const worker = await Worker.create({
       connection: native,

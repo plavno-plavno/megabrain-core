@@ -6,7 +6,7 @@ import { classifyModelError } from "../../model/ai-sdk.js";
 import type { SpaceClient } from "../space.js";
 import { ToolError, type ToolCallContext, type ToolHandler } from "../types.js";
 
-/** Поддерживаемые растровые форматы изображений (определяются по сигнатуре байтов). */
+/** Supported raster image formats (detected by byte signature). */
 export type ImageMediaType = "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp";
 
 export const ImageAnalyzeInput = z.object({
@@ -20,7 +20,7 @@ export interface ImageBytes {
   readonly name: string;
 }
 
-/** Получение байтов изображения по пути пространства; права доступа проверяет Space-сервис. */
+/** Fetches image bytes by space path; access permissions are checked by the Space service. */
 export type ImageSource = (path: string, ctx: ToolCallContext) => Promise<ImageBytes>;
 
 export interface VisionModelRef {
@@ -60,7 +60,7 @@ const VISION_MODEL_RE = /(qwen3\.8|qwen.*vl|deepseek-flash|deepseek-v4|deepseek-
 const matches = (bytes: Uint8Array, offset: number, sig: readonly number[]): boolean =>
   bytes.byteLength >= offset + sig.length && sig.every((b, i) => bytes[offset + i] === b);
 
-/** Определяет тип растрового изображения по сигнатуре заголовка (без доверия расширению файла). */
+/** Detects raster image type by header signature (without trusting the file extension). */
 export function detectImageMediaType(bytes: Uint8Array): ImageMediaType | undefined {
   if (matches(bytes, 0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return "image/png";
   if (matches(bytes, 0, [0xff, 0xd8, 0xff])) return "image/jpeg";
@@ -70,7 +70,7 @@ export function detectImageMediaType(bytes: Uint8Array): ImageMediaType | undefi
   return undefined;
 }
 
-/** Источник изображений из Space-сервиса: временная ссылка на скачивание проверяет права доступа запуска. */
+/** Image source from the Space service: a temporary download link verifies run access permissions. */
 export function spaceImageSource(space: SpaceClient, opts: { maxBytes?: number; fetch?: typeof fetch } = {}): ImageSource {
   const maxBytes = opts.maxBytes ?? DEFAULT_MAX_IMAGE_BYTES;
   const doFetch = opts.fetch ?? fetch;
@@ -93,7 +93,7 @@ export function spaceImageSource(space: SpaceClient, opts: { maxBytes?: number; 
   };
 }
 
-/** Приоритетный список моделей зрения (явная настройка, `armada`, затем остальные vision-модели включая DeepSeek Flash / V4). */
+/** Prioritized list of vision models (explicit setting, `armada`, then remaining vision models including DeepSeek Flash / V4). */
 export function selectVisionModelRefs(connections: readonly LlmConnectionInfo[], explicit?: VisionModelRef): VisionModelRef[] {
   if (explicit) return [explicit];
   const refs: VisionModelRef[] = [];
@@ -121,12 +121,12 @@ export function selectVisionModelRefs(connections: readonly LlmConnectionInfo[],
   return refs.length > 0 ? refs : [DEFAULT_VISION_REF];
 }
 
-/** Выбор подключения и модели с поддержкой зрения: приоритет у явной настройки и открытого подключения `armada`. */
+/** Selects a vision-capable connection and model: prioritizes explicit setting and an open `armada` connection. */
 export function selectVisionModelRef(connections: readonly LlmConnectionInfo[], explicit?: VisionModelRef): VisionModelRef {
   return selectVisionModelRefs(connections, explicit)[0] ?? DEFAULT_VISION_REF;
 }
 
-/** Встроенный системный инструмент `image.analyze`: распознавание изображений и скриншотов через визуальную LLM. */
+/** Built-in system tool `image.analyze`: recognizes images and screenshots via a vision LLM. */
 export function imageAnalyzeTool(deps: ImageAnalyzeOptions): ToolHandler {
   const maxChars = deps.maxChars ?? DEFAULT_MAX_CHARS;
   const maxOutputTokens = deps.maxOutputTokens ?? 2048;

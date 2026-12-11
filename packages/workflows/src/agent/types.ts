@@ -1,4 +1,4 @@
-/** Типы цикла агента (спека `agent-workflow`; design, решения 2, 4, 7, 8). Только данные: код workflow детерминирован. */
+/** Agent loop types (spec `agent-workflow`; design, decisions 2, 4, 7, 8). Data only: workflow code is deterministic. */
 import type { AgentEvent, ApprovalPolicy, StreamEventDraft } from "@megabrain/contracts";
 
 export type RunKind = "harness" | "farm";
@@ -10,12 +10,12 @@ export interface ModelRefData {
   readonly reasoning?: "none" | "low" | "medium" | "high";
 }
 
-/** Инструмент, доступный запуску: пересечение спеки и токена, с действующей политикой согласования. */
+/** Tool available to the run: intersection of spec and token, with effective approval policy. */
 export interface RunTool {
   readonly key: string;
   readonly description: string;
   readonly inputSchema: Record<string, unknown>;
-  /** Сочетание политики спеки и токена (`combineApproval`). */
+  /** Combined policy from spec and token (`combineApproval`). */
   readonly approval: ApprovalPolicy;
   readonly risk: RiskClassName;
   readonly source: "registry" | "mcp" | "system" | "local";
@@ -27,7 +27,7 @@ export interface RunLimitsData {
   readonly timeoutMs: number;
 }
 
-/** Всё, что нужно циклу для запуска: результат `prepareRun`. Токен полномочий сюда не входит (design, решение 8). */
+/** Everything the loop needs to run: output of `prepareRun`. Capability token is excluded (design, decision 8). */
 export interface RunSetup {
   readonly agent: { readonly id: string; readonly version: number };
   readonly model: ModelRefData;
@@ -67,7 +67,7 @@ export type ToolOutcomeData =
 
 export type ApprovalScope = "call" | "session";
 
-/** Ожидающий запрос согласования; переносится через Continue-As-New. */
+/** Pending approval request; carried across Continue-As-New. */
 export interface PendingApproval {
   readonly requestId: string;
   readonly toolCallId: string;
@@ -79,38 +79,38 @@ export interface PendingApproval {
 
 export type CallStatus = "new" | "waiting" | "approved" | "rejected" | "done";
 
-/** Вызов инструмента внутри хода: состояние переживает Continue-As-New. */
+/** Tool call within a turn: state survives Continue-As-New. */
 export interface CallState {
   readonly call: ToolCallData;
   status: CallStatus;
   result?: ChatMessageData;
 }
 
-/** Незавершённый ход — переносится, если Continue-As-New случился во время ожидания согласования. */
+/** Unfinished turn — carried over if Continue-As-New occurred while awaiting approval. */
 export interface TurnState {
   steps: number;
   tokens: number;
-  /** Активное время хода без ожидания согласований, мс. */
+  /** Active turn duration excluding approval wait time, ms. */
   activeMs: number;
   responseSeq: number;
   localRead: boolean;
   calls: CallState[];
-  /** Расход запуска на начало хода: расход хода — разница (для события `turn.completed`). */
+  /** Run usage at turn start: turn usage is the delta (for the `turn.completed` event). */
   usageStart?: UsageData;
 }
 
 export interface QueuedMessage {
   readonly clientMessageId: string;
   readonly text: string;
-  /** Файлы пространства владельца, приложенные к реплике. */
+  /** Owner's Space files attached to the utterance. */
   readonly attachments?: readonly string[];
   readonly deviceId?: string;
 }
 
-/** Состояние, переносимое через Continue-As-New; `format` — версия формата (design, решение 13). */
+/** State carried across Continue-As-New; `format` is the format version (design, decision 13). */
 export interface CarriedState {
   readonly format: 1;
-  /** Диалог целиком или ссылкой в хранилище. */
+  /** Full conversation inline or as a storage reference. */
   readonly messages?: readonly ChatMessageData[];
   readonly transcriptRef?: string;
   readonly queue: readonly QueuedMessage[];
@@ -123,14 +123,14 @@ export interface CarriedState {
   readonly turn?: TurnState;
   readonly pending: readonly PendingApproval[];
   readonly agentVersion: number;
-  /** Версия, в переходе на которую cortex отказал (не повторять, пока действующая не сменится). */
+  /** Version to which cortex refused migration (do not retry until the active version changes). */
   readonly versionRefused?: number;
-  /** Текущий диалог harness'а и архив прежних (спека `harness`, «Несколько диалогов пользователя»). */
+  /** Harness's current conversation and archive of previous ones (spec `harness`, "Multiple user conversations"). */
   readonly conversation?: { readonly id: string; readonly updatedMs: number };
   readonly archive?: readonly ArchivedConversation[];
 }
 
-/** Диалог в архиве harness'а: текст лежит в хранилище по ссылке. */
+/** Archived harness conversation: transcript is stored externally by reference. */
 export interface ArchivedConversation {
   readonly id: string;
   readonly title: string;
@@ -146,17 +146,21 @@ export interface AgentRunInput {
   readonly userId: string;
   readonly agentId: string;
   readonly agentVersion: number;
-  /** Человекочитаемое имя агента для атрибуции в общем пространстве. */
+  /** Human-readable agent name for attribution in a shared Space. */
   readonly agentTitle?: string;
-  /** Идентификатор общего пространства (`spc_...`) и треда при запуске из Space. */
+  /** Shared Space ID (`spc_...`) and thread ID when launched from Space. */
   readonly spaceId?: string;
   readonly threadId?: string;
-  /** Задача агента фермы — первое сообщение. */
+  /** Farm agent task — the initial message. */
   readonly task?: string;
-  /** Поток, куда идут события запуска: для harness'а — его собственный, для фермы — поток harness'а или треда. */
+  /** Short task title for the thread card (defaults to `task` if omitted). */
+  readonly taskTitle?: string;
+  /** Stream where run events go: its own for the harness, or the harness or thread stream for the farm. */
   readonly streamKey?: string;
-  /** Запуск-родитель (harness или SpaceThreadWorkflow), которому сообщить итог. */
+  /** Parent run (harness or SpaceThreadWorkflow) to report the outcome to. */
   readonly parent?: { readonly workflowId: string; readonly taskId: string };
+  /** Platform-delegated silent child run (e.g., `page-builder` started by `page.create@1`). */
+  readonly delegated?: { readonly parentRunId: string; readonly silent?: boolean };
   readonly carried?: CarriedState;
 }
 
@@ -169,9 +173,18 @@ export interface AgentRunResult {
   readonly reason?: string;
 }
 
+export interface ThreadPublishMeta {
+  readonly tenant: string;
+  readonly title: string;
+  readonly mentionedUserIds?: readonly string[];
+  readonly autoReadUserId?: string;
+}
+
 export interface StreamPublish {
   readonly streamKey: string;
   readonly events: readonly StreamEventDraft[];
-  /** События `mb.agent.events`: уходят в исходящую очередь вместе с публикацией в поток, без отдельного вызова. */
+  /** `mb.agent.events` events: sent to the outbox along with stream publication, without a separate call. */
   readonly agentEvents?: readonly AgentEvent[];
+  /** Thread message metadata for background index projection, counters, and Space Pub/Sub without a separate activity. */
+  readonly threadMeta?: ThreadPublishMeta;
 }

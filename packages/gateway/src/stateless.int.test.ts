@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { openClient, startTestGateway, type TestGateway } from "./testing.js";
 
-// Задача 8.8: шлюз без состояния — два экземпляра, один перезапускается посреди диалога.
+// Task 8.8: stateless gateway — two instances, one restarts mid-conversation.
 describe("client-gateway: Шлюз без состояния диалога", () => {
   let t: TestGateway;
   beforeAll(async () => {
@@ -22,18 +22,18 @@ describe("client-gateway: Шлюз без состояния диалога", ()
     const firstDelta = await desk.waitFor((m) => m.type === "assistant.delta");
     const cursor = "cursor" in firstDelta ? firstDelta.cursor : "";
 
-    // Экземпляр шлюза десктопа упал посреди ответа.
+    // Desktop gateway instance crashed mid-response.
     await t.gateway.close();
     await t.stream.publish(key, { type: "assistant.delta", responseId: "r1", text: "т" });
     await t.stream.publish(key, { type: "assistant.message", responseId: "r1", text: "Ответ" });
 
-    // Десктоп переподключается ко второму экземпляру со своим курсором.
+    // Desktop reconnects to the second instance with its cursor.
     const desk2 = await openClient(second.url, await t.sessionToken("user:42", "dev-1"));
     desk2.send({ type: "stream.resume", cursor });
     const final = await desk2.waitFor((m) => m.type === "assistant.message");
     expect(final).toMatchObject({ text: "Ответ" });
     expect(desk2.received.filter((m) => m.type === "assistant.delta").map((m) => ("text" in m ? m.text : ""))).toEqual(["т"]);
-    // Второе устройство всё время было на втором экземпляре и получило весь ответ.
+    // The second device stayed on the second instance the whole time and received the entire response.
     await phone.waitFor((m) => m.type === "assistant.message");
     expect(phone.received.filter((m) => m.type === "assistant.delta")).toHaveLength(2);
     expect(t.runtime.messages.map((m) => m.text)).toEqual(["начали"]);

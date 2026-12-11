@@ -1,9 +1,9 @@
 /**
- * Долгоживущий workflow треда общего пространства (collaborative-spaces).
+ * Long-lived shared space thread workflow (collaborative-spaces).
  *
- * Идентификатор: `thread/{tenant}/{spaceId}/{threadId}`.
- * Сообщения без `@agent` сохраняются в историю и публикуются в поток треда без вызова LLM.
- * Упоминание `@agent` авторизует и запускает дочерний `AgentWorkflow` на очереди фермы со стримом в тред.
+ * Identifier: `thread/{tenant}/{spaceId}/{threadId}`.
+ * Messages without `@agent` are saved to history and published to the thread stream without calling an LLM.
+ * Mentioning `@agent` authorizes and starts a child `AgentWorkflow` on the farm queue streaming to the thread.
  */
 import {
   allHandlersFinished,
@@ -47,6 +47,7 @@ export interface SpaceThreadCarried {
   readonly format: 1;
   readonly title: string;
   readonly updatedAt: string;
+  readonly nextSeq?: number;
   readonly messages?: readonly ShownMessage[];
   readonly transcriptRef?: string;
   readonly seenMessageIds: readonly string[];
@@ -89,6 +90,7 @@ export interface SpaceThreadActivities {
     userId: string;
     agentId: string;
     prompt: string;
+    taskTitle?: string;
     attachments?: readonly string[];
     clientMessageId: string;
   }): Promise<{ runId: string; agentId: string; agentVersion: number; agentTitle: string }>;
@@ -107,7 +109,7 @@ const SA_SPACE_KEY = defineSearchAttributeKey("space", SearchAttributeType.KEYWO
 const SA_STATUS_KEY = defineSearchAttributeKey("status", SearchAttributeType.KEYWORD);
 const INLINE_TRANSCRIPT_BYTES = 256 * 1024;
 
-/** Типизированные поисковые атрибуты Temporal для старта `spaceThreadWorkflow`. */
+/** Typed Temporal search attributes for starting `spaceThreadWorkflow`. */
 export function spaceThreadSearchAttributes(tenant: string, spaceId: string, owner: string) {
   return [
     { key: SA_TENANT_KEY, value: tenant },
@@ -131,16 +133,47 @@ function sizeOf(value: unknown): number {
   return JSON.stringify(value).length;
 }
 
+function isRawUserRef(name: string | undefined, id: string | undefined): boolean {
+  return !name || name === id || /^user:\d+$/.test(name);
+}
+
 function formatThreadPrompt(history: readonly ShownMessage[], latest: ThreadMessageInput): string {
+  const knownNames = new Map<string, string>();
+  for (const m of history) {
+    if (m.author?.kind === "user" && m.author.id && !isRawUserRef(m.author.name, m.author.id)) {
+      knownNames.set(m.author.id, m.author.name);
+    }
+  }
+  if (!isRawUserRef(latest.userName, latest.userId)) {
+    knownNames.set(latest.userId, latest.userName);
+  }
   const recent = history.slice(-20);
   const contextLines = recent.slice(0, -1).map((m) => {
-    const who = m.author?.name ?? m.author?.id ?? m.role;
+    const who =
+      m.author?.kind === "agent" && (m.author.id === "harness" || m.author.name === "harness")
+        ? "Оркестратор"
+        : ((m.author?.id ? knownNames.get(m.author.id) : undefined) ?? m.author?.name ?? m.author?.id ?? m.role);
     const files = m.attachments?.length ? ` [вложения: ${m.attachments.join(", ")}]` : "";
     return `[${who}]: ${m.text}${files}`;
   });
   const current = withAttachments(latest.text, latest.attachments);
   if (contextLines.length === 0) return current;
-  return `Контекст переписки в треде:\n${contextLines.join("\n")}\n\nТекущий запрос (${latest.userName}):\n${current}`;
+  const latestLabel = !isRawUserRef(latest.userName, latest.userId)
+    ? latest.userName
+    : (knownNames.get(latest.userId) ?? latest.userName);
+  return `Контекст переписки в треде:\n${contextLines.join("\n")}\n\nТекущий запрос (${latestLabel}):\n${current}`;
+}
+
+function extractMentionedUserIds(mentions: readonly string[] | undefined): string[] {
+  if (!mentions?.length) return [];
+  const out = new Set<string>();
+  for (const m of mentions) {
+    if (m.startsWith("agent:")) continue;
+    if (m.startsWith("user:user:")) out.add(m.slice("user:".length));
+    else if (m.startsWith("member:")) out.add(m.slice("member:".length));
+    else if (m.startsWith("user:")) out.add(m);
+  }
+  return [...out];
 }
 
 export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<SpaceThreadResult> {
@@ -196,6 +229,8 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
     ready = true;
   }
 
+  let nextSeq = c?.nextSeq ?? messages.length;
+
   const needsContinueAsNew = () => {
     const info = workflowInfo();
     return info.continueAsNewSuggested || info.targetWorkerDeploymentVersionChanged;
@@ -206,8 +241,17 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
 
     while (queue.length > 0) {
       const msg = queue.shift() as ThreadMessageInput;
+      const seq = ++nextSeq;
       const ts = new Date(Date.now()).toISOString();
       updatedAt = ts;
+      if (!isRawUserRef(msg.userName, msg.userId)) {
+        for (let i = 0; i < messages.length; i++) {
+          const prev = messages[i]!;
+          if (prev.author?.kind === "user" && prev.author.id === msg.userId && isRawUserRef(prev.author.name, prev.author.id)) {
+            messages[i] = { ...prev, author: { ...prev.author, name: msg.userName } };
+          }
+        }
+      }
       const author: AuthorAttribution = { kind: "user", id: msg.userId, name: msg.userName };
       const shown: ShownMessage = {
         role: "user",
@@ -218,6 +262,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
         threadId: input.threadId,
         author,
         ts,
+        seq,
       };
       messages.push(shown);
 
@@ -232,8 +277,16 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
             author,
             text: msg.text,
             ...(msg.attachments?.length ? { attachments: [...msg.attachments] } : {}),
+            seq,
+            ts,
           },
         ],
+        threadMeta: {
+          tenant: input.tenant,
+          title: input.title,
+          mentionedUserIds: extractMentionedUserIds(msg.mentions),
+          autoReadUserId: msg.userId,
+        },
       });
 
       const agentMention = msg.mentions?.find((m) => m.startsWith("agent:"));
@@ -248,6 +301,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
             userId: msg.userId,
             agentId,
             prompt: formatThreadPrompt(messages, msg),
+            taskTitle: msg.text.trim() || (msg.attachments?.length ? msg.attachments.join(", ") : agentId),
             ...(msg.attachments?.length ? { attachments: msg.attachments } : {}),
             clientMessageId: msg.clientMessageId,
           });
@@ -263,6 +317,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
           if (isCancellation(e)) throw e;
           const errText = `Не удалось запустить агента ${agentId}: ${e instanceof Error ? e.message : String(e)}`;
           const errAuthor: AuthorAttribution = { kind: "agent", id: agentId, name: agentId };
+          const errSeq = ++nextSeq;
           const errTs = new Date(Date.now()).toISOString();
           updatedAt = errTs;
           messages.push({
@@ -273,6 +328,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
             threadId: input.threadId,
             author: errAuthor,
             ts: errTs,
+            seq: errSeq,
           });
           await activities.publishStream({
             streamKey: workflowId,
@@ -284,8 +340,14 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
                 threadId: input.threadId,
                 author: errAuthor,
                 text: errText,
+                seq: errSeq,
+                ts: errTs,
               },
             ],
+            threadMeta: {
+              tenant: input.tenant,
+              title: input.title,
+            },
           });
         }
       }
@@ -304,6 +366,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
       };
       const text = r.text || (r.status === "cancelled" ? "Запуск отменён." : r.status === "failed" ? "Не удалось получить ответ модели." : "");
       if (text) {
+        const seq = ++nextSeq;
         const ts = new Date(Date.now()).toISOString();
         updatedAt = ts;
         messages.push({
@@ -315,6 +378,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
           runId: r.taskId,
           author,
           ts,
+          seq,
         });
         await activities.publishStream({
           streamKey: workflowId,
@@ -327,8 +391,14 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
               runId: r.taskId,
               author,
               text,
+              seq,
+              ts,
             },
           ],
+          threadMeta: {
+            tenant: input.tenant,
+            title: input.title,
+          },
         });
       }
     }
@@ -355,6 +425,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
         format: 1,
         title: input.title,
         updatedAt,
+        nextSeq,
         ...(inline ? { messages } : { transcriptRef: transcriptRef as string }),
         seenMessageIds: [...seenMessageIds].slice(-500),
         activeRuns: [...activeRuns.values()],

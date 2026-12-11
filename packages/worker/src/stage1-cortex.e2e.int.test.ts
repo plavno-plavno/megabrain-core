@@ -13,9 +13,9 @@ import { startCortexEventsConsumer } from "./cortex-events.js";
 import { createRuntime, type Runtime } from "./runtime.js";
 
 /**
- * Группа 12 stage-1-first-launch: сквозная проверка с НАСТОЯЩИМ cortex на стенде (не заглушкой).
- * Запуск: infra/stand/scripts/e2e-stage1.sh (создаёт технические аккаунты, передаёт токены через окружение).
- * Без MB_E2E_CORTEX_URL файл пропускается.
+ * Group 12 stage-1-first-launch: end-to-end verification against the REAL cortex on the stand (not a stub).
+ * Run: infra/stand/scripts/e2e-stage1.sh (creates service accounts and passes tokens via environment).
+ * Skipped if MB_E2E_CORTEX_URL is not set.
  */
 const CORTEX = process.env.MB_E2E_CORTEX_URL;
 const env = (k: string) => {
@@ -23,20 +23,20 @@ const env = (k: string) => {
   if (!v) throw new Error(`${k} is required`);
   return v;
 };
-const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret", prefix: `test/${process.pid}-${Date.now()}/` };  // свой префикс: тесты не трогают тексты стенда (platform/)
+const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret", prefix: `test/${process.pid}-${Date.now()}/` };  // dedicated prefix: tests do not touch stand texts (platform/)
 const VAULT = { address: "http://127.0.0.1:18200", token: "dev-root" };
 const TENANT = process.env.MB_E2E_TENANT ?? "acme";
 const QUEUE = "harness-e2e";
-/** Отдельный namespace стенда: очереди не пересекаются с dev-стеком клиента в `acme`. */
+/** Dedicated stand namespace: queues do not overlap with the client's dev stack in `acme`. */
 const NAMESPACE = process.env.MB_E2E_NAMESPACE ?? "e2e";
 
-/** Журнал прогона: каждый шаг сценария с результатом — печатается в конце (docs/e2e-stage-1.md в cortex). */
+/** Run log: each scenario step with its result — printed at the end (docs/e2e-stage-1.md in cortex). */
 const journal: string[] = [];
 const step = (s: string) => {
   journal.push(`- ${new Date().toISOString().slice(11, 19)} ${s}`);
 };
 
-/** Переключаемый прокси к cortex: «остановленный cortex» для runtime и шлюза (задача 12.3). */
+/** Switchable proxy to cortex: simulates a "stopped cortex" for runtime and gateway (task 12.3). */
 async function cortexProxy(target: string) {
   let up = true;
   const t = new URL(target);
@@ -71,7 +71,7 @@ describe.skipIf(!CORTEX)("stage-1: сквозная проверка с cortex (
   let author: { id: number; ref: string; token: string };
   let runRole: number;
   const runAgents = new Set<string>(["harness"]);
-  /** Права роли запуска: harness, агенты e2e и инструменты подключения (набор только растёт). */
+  /** Launch role permissions: harness, e2e agents, and connection tools (set only grows). */
   const grant = async (agentId?: string) => {
     if (agentId) runAgents.add(agentId);
     await ok("PUT", `/api/v1/roles/${runRole}/grants`, admin, {
@@ -135,11 +135,11 @@ describe.skipIf(!CORTEX)("stage-1: сквозная проверка с cortex (
   const statusOf = async (id: string) => (await rt.client.workflow.getHandle(id).describe()).status.name;
   const blobs = new S3BlobStore({ bucket: s3.bucket, prefix: s3.prefix, config: { endpoint: s3.endpoint, credentials: { accessKeyId: s3.accessKeyId, secretAccessKey: s3.secretAccessKey } } });
 
-  /** Загрузка версии из CI (технический аккаунт) и публикация администратором. */
+  /** Version upload from CI (service account) and publication by an administrator. */
   const uploadAndPublish = async (spec: Record<string, unknown>) => {
     const r = await ok<{ agentId: string; version: number }>("POST", "/internal/v1/agents/versions", env("MB_E2E_CI_TOKEN"), { spec });
     await blobs.putText(`blob://specs/${r.agentId}/${r.version}/instructions.md`, "Ты агент проверки.");
-    // Публикует владелец агента (автор), как в жизни; оператор без права agent:publish не может.
+    // Published by the agent owner (author), as in production; an operator without agent:publish permission cannot.
     await ok("POST", `/api/v1/agents/${r.agentId}/versions/${r.version}/publish`, author.token, {});
     return r;
   };
@@ -153,7 +153,7 @@ describe.skipIf(!CORTEX)("stage-1: сквозная проверка с cortex (
     limits: { maxSteps: 20, maxTokens: 100000, timeout: "10m" },
     ...extra,
   });
-  /** Запуск агента так же, как его запускает run_agent: токен полномочий cortex → кэш → workflow. */
+  /** Launches the agent the same way run_agent does: cortex capability token -> cache -> workflow. */
   const startRun = async (userRef: string, agentId: string, version: number, task: string) => {
     const runId = `run/${TENANT}/e2e-${randomUUID().slice(0, 8)}`;
     const issued = await api<{ token: string; code?: string }>("POST", "/internal/v1/runs", env("MB_E2E_RUNTIME_TOKEN"), { runId, userId: userRef, agentId, version });
@@ -179,19 +179,19 @@ describe.skipIf(!CORTEX)("stage-1: сквозная проверка с cortex (
     proxy = await cortexProxy(CORTEX as string);
     admin = await login(env("MB_E2E_OPERATOR_EMAIL"), env("MB_E2E_OPERATOR_PASSWORD"));
 
-    // Подключение ERP с сервисной учётной записью: в cortex — только ссылка на секрет.
+    // ERP connection with a service account: cortex stores only a secret reference.
     await ok("POST", "/api/v1/connections", admin, { id: conn, title: "ERP e2e", url: mcp.url, transport: "streamable-http", auth: { mode: "service_account", secretRef: `megabrain/e2e/${conn}#token` } });
     await ok("POST", `/api/v1/connections/${conn}/tools/refresh`, admin, {});
     await ok("PUT", `/api/v1/connections/${conn}/tools/stock.get/risk-class`, admin, { riskClass: "read" });
     await ok("PUT", `/api/v1/connections/${conn}/tools/po.create/risk-class`, admin, { riskClass: "irreversible" });
 
-    // Роль запуска: право на harness, агентов e2e и инструменты подключения.
+    // Launch role: permission for harness, e2e agents, and connection tools.
     const role = await ok<{ id: number }>("POST", "/api/v1/roles", admin, { name: `e2e-run-${tag}`, description: "e2e" });
     runRole = role.id;
     const a = await newUser([await roleId("agent-author"), runRole]);
     author = { id: a.id, ref: a.ref, token: await login(a.email, a.password) };
     await grant();
-    // Персональный агент (harness) установки: без опубликованной версии подготовка не стартует harness.
+    // Installation's personal agent (harness): preparation does not start the harness without a published version.
     const h = await api<{ currentVersion: number | null }>("GET", "/internal/v1/agents/harness", env("MB_E2E_RUNTIME_TOKEN"));
     if (h.status === 404) {
       await uploadAndPublish(agentSpec("harness", { tools: [{ ref: `mcp:${conn}`, allow: ["stock.get"] }] }));
@@ -208,7 +208,7 @@ describe.skipIf(!CORTEX)("stage-1: сквозная проверка с cortex (
         temporalAddress: "127.0.0.1:7233",
         namespace: NAMESPACE,
         buildId: "e2e",
-        // Своя база Redis: отметки обработанных событий cortex не пересекаются с dev-стеком клиента.
+        // Dedicated Redis DB: cortex processed-event markers do not overlap with the client's dev stack.
         redisUrl: "redis://127.0.0.1:16379/1",
         cortexUrl: proxy.url,
         cortexToken: env("MB_E2E_RUNTIME_TOKEN"),
@@ -322,7 +322,7 @@ describe.skipIf(!CORTEX)("stage-1: сквозная проверка с cortex (
     const agentId = `e2e-down-${tag}`;
     await grant(agentId);
     const up = await uploadAndPublish(agentSpec(agentId));
-    // Ключи cortex уже в кэше шлюза (первое соединение); запуск прошёл подготовку и ждёт согласования.
+    // Cortex keys are already in the gateway cache (first connection); the run passed preparation and is awaiting approval.
     await (await openClient(gw.url, dev.access_token)).close();
     const run = await startRun(u.ref, agentId, up.version, "создай заказ");
     await delay(3_000);
@@ -330,7 +330,7 @@ describe.skipIf(!CORTEX)("stage-1: сквозная проверка с cortex (
     proxy.set(false);
     step("12.3 cortex недоступен для runtime и шлюза");
     try {
-      // Пересчёт прав при недоступном cortex: работаем по действующему токену, запуск не падает.
+      // Permission recalculation while cortex is unavailable: continues with the active token, the run does not fail.
       await rt.client.workflow.getHandle(run.runId).signal("permissionsChanged", { eventId: `e2e-${tag}` });
       await delay(5_000);
       expect(await statusOf(run.runId)).toBe("RUNNING");
@@ -362,7 +362,7 @@ describe.skipIf(!CORTEX)("stage-1: сквозная проверка с cortex (
     await expect(openClient(gw.url, dev.access_token)).rejects.toThrow(/403|401/);
 
     await ok("POST", `/api/v1/devices/${dev.deviceId}/restore`, admin, {});
-    await delay(1_100); // новый токен — строго позже времени отзыва (iat в секундах)
+    await delay(1_100); // new token — strictly later than the revocation time (iat in seconds)
     const again = await registerDevice(await login(u.email, u.password), dev.deviceId);
     const c2 = await openClient(gw.url, again.access_token);
     step("12.5 устройство восстановлено, новый вход: шлюз принял новую сессию");
@@ -391,10 +391,10 @@ describe.skipIf(!CORTEX)("stage-1: сквозная проверка с cortex (
     await rt.client.workflow.getHandle(run.runId).cancel().catch(() => undefined);
   }, 120_000);
 
-  // 12.7: те же действия через консоль администратора (браузер), runtime реагирует как на вызовы API.
+  // 12.7: same actions via the admin console (browser); runtime reacts the same as to API calls.
   const ADMIN_URL = process.env.MB_E2E_ADMIN_URL;
   it.skipIf(!ADMIN_URL || !process.env.MB_E2E_CORTEX_DIR)("12.7 консоль администратора: отключение, отзыв и восстановление, остановка, закрытие", async () => {
-    // Playwright берётся из cortex (в core его нет): нужен только запуск браузера и страница.
+    // Playwright is imported from cortex (not present in core): only browser launch and page are needed.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const { chromium } = createRequire(`${process.env.MB_E2E_CORTEX_DIR}/package.json`)("playwright") as { chromium: { launch(): Promise<any> } };
     const u = await newUser([await roleId("employee"), runRole]);
@@ -417,7 +417,7 @@ describe.skipIf(!CORTEX)("stage-1: сквозная проверка с cortex (
         await page.getByTestId("confirm-ok").click();
       };
 
-      // Остановка агента при идущем запуске.
+      // Stopping the agent during an active run.
       const run = await startRun(u.ref, agentId, up.version, "создай заказ");
       await delay(2_000);
       await page.getByTestId("nav-agents").click();
@@ -432,7 +432,7 @@ describe.skipIf(!CORTEX)("stage-1: сквозная проверка с cortex (
       await page.getByTestId("agent-resume").click();
       await page.getByTestId("agent-status").filter({ hasText: "работает" }).waitFor();
 
-      // Закрытие подключения при идущем запуске.
+      // Closing the connection during an active run.
       const run2 = await startRun(u.ref, agentId, up.version, "создай заказ");
       await delay(2_000);
       await page.getByTestId("nav-connections").click();
@@ -447,7 +447,7 @@ describe.skipIf(!CORTEX)("stage-1: сквозная проверка с cortex (
       await page.getByTestId("connection-open").click();
       await page.getByTestId("connection-status").filter({ hasText: "открыто" }).waitFor();
 
-      // Отзыв и восстановление устройства при открытом соединении.
+      // Revoking and restoring a device while a connection is open.
       const c = await openClient(gw.url, dev.access_token);
       const closed = new Promise<number>((r) => c.ws.once("close", (code) => r(code)));
       await page.getByTestId("nav-devices").click();
@@ -461,7 +461,7 @@ describe.skipIf(!CORTEX)("stage-1: сквозная проверка с cortex (
       await row.getByTestId("device-status").filter({ hasText: "ожидает входа" }).waitFor();
       step("12.7 устройство восстановлено из консоли — ожидает нового входа");
 
-      // Отключение пользователя при идущем запуске.
+      // Disabling a user during an active run.
       const run3 = await startRun(u.ref, agentId, up.version, "создай заказ");
       await delay(2_000);
       await page.getByTestId("nav-users").click();

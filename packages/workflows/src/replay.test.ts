@@ -5,9 +5,9 @@ import { historyFromJSON } from "@temporalio/common/proto-utils";
 import { Worker } from "@temporalio/worker";
 import { describe, expect, it } from "vitest";
 
-// Проверка воспроизведения сохранённых историй (design, решение 13). Правила изменения кода цикла и как
-// записывать новые истории — docs/workflow-versioning.md. Тест падает на несовместимом изменении.
-// Каждая история из test-histories/<тип workflow>/ должна воспроизводиться текущим кодом без расхождений.
+// Replay check for saved histories (design, decision 13). Rules for modifying loop code and how
+// to record new histories — docs/workflow-versioning.md. Test fails on an incompatible change.
+// Every history in test-histories/<workflow type>/ must replay with the current code without mismatches.
 const historiesDir = fileURLToPath(new URL("../test-histories/", import.meta.url));
 const workflowsPath = fileURLToPath(new URL("./workflows/index.ts", import.meta.url));
 
@@ -18,7 +18,7 @@ async function loadHistories(): Promise<HistoryAndWorkflowId[]> {
     for (const file of await readdir(`${historiesDir}${type.name}`)) {
       if (!file.endsWith(".json")) continue;
       const history = historyFromJSON(JSON.parse(await readFile(`${historiesDir}${type.name}/${file}`, "utf8")));
-      // Имя файла — ID исходного workflow (encodeURIComponent): код может зависеть от ID, воспроизводить нужно с ним.
+      // Filename is the original workflow ID (encodeURIComponent): code may depend on the ID, so replay must use it.
       result.push({ workflowId: decodeURIComponent(file.slice(0, -".json".length)), history });
     }
   }

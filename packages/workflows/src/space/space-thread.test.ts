@@ -146,6 +146,11 @@ describe("collaborative-spaces: SpaceThreadWorkflow", () => {
         "thread.message",
         "thread.message",
       ]);
+      expect(testEnv.published.flatMap((p) => p.events).map((e) => ("seq" in e ? e.seq : undefined))).toEqual([1, 2]);
+      expect(testEnv.published.map((p) => ({ threadMeta: p.threadMeta }))).toEqual([
+        { threadMeta: { tenant: "acme", title: "Общий тред", mentionedUserIds: [], autoReadUserId: "u1" } },
+        { threadMeta: { tenant: "acme", title: "Общий тред", mentionedUserIds: [], autoReadUserId: "u2" } },
+      ]);
 
       await handle.signal(cancelSignal, { reason: "done" });
       await handle.result();
@@ -301,6 +306,60 @@ describe("collaborative-spaces: SpaceThreadWorkflow", () => {
 
       const childRes = await childHandle.result();
       expect(childRes).toEqual({ archived: true, messageCount: 0 });
+    } finally {
+      await testEnv.teardown();
+    }
+  }, 30_000);
+
+  it("подставляет реальные имена пользователей и Оркестратора в контекст треда и передаёт чистый taskTitle", async () => {
+    const testEnv = await createThreadEnv();
+    try {
+      const workflowId = spaceThreadWorkflowId("acme", "spc_1", "thr_names");
+      const handle = await testEnv.env.client.workflow.start("spaceThreadWorkflow", {
+        workflowId,
+        taskQueue: testEnv.taskQueue,
+        args: [{ tenant: "acme", spaceId: "spc_1", threadId: "thr_names", title: "Имена", createdBy: "user:2" }],
+      });
+
+      await handle.signal(threadMessageSignal, {
+        clientMessageId: "m1",
+        userId: "user:2",
+        userName: "user:2",
+        text: "привет",
+        mentions: ["agent:harness"],
+      });
+      await waitUntil(async () => (await handle.query(threadSnapshotQuery)).activeRuns.length === 1);
+      await handle.signal(taskResultSignal, {
+        taskId: testEnv.dispatchCalls[0] ? (await handle.query(threadSnapshotQuery)).activeRuns[0]!.runId : "r1",
+        agentId: "harness",
+        status: "completed",
+        text: "Привет! Чем помочь?",
+        artifacts: [],
+      });
+      await waitUntil(async () => (await handle.query(threadSnapshotQuery)).messageCount === 2);
+
+      await handle.signal(threadMessageSignal, {
+        clientMessageId: "m2",
+        userId: "user:2",
+        userName: "Иван Сотрудник",
+        text: "@sales-report покажи выручку",
+        mentions: ["agent:sales-report"],
+      });
+      await waitUntil(async () => testEnv.dispatchCalls.length === 2);
+
+      const secondDispatch = testEnv.dispatchCalls[1] as { prompt: string; taskTitle?: string };
+      expect(secondDispatch.taskTitle).toBe("@sales-report покажи выручку");
+      expect(secondDispatch.prompt).toContain("[Иван Сотрудник]: привет");
+      expect(secondDispatch.prompt).toContain("[Оркестратор]: Привет! Чем помочь?");
+      expect(secondDispatch.prompt).toContain("Текущий запрос (Иван Сотрудник):");
+      expect(secondDispatch.prompt).not.toContain("[user:2]:");
+      expect(secondDispatch.prompt).not.toContain("[harness]:");
+
+      const snap = await handle.query(threadSnapshotQuery);
+      expect(snap.messages[0]?.author?.name).toBe("Иван Сотрудник");
+
+      await handle.signal(cancelSignal, { reason: "done" });
+      await handle.result();
     } finally {
       await testEnv.teardown();
     }

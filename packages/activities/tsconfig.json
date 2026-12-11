@@ -20,6 +20,9 @@
     },
     {
       "path": "../stream"
+    },
+    {
+      "path": "../page-skills"
     }
   ]
 }

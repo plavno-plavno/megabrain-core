@@ -1,6 +1,6 @@
 /**
- * Текст страницы без разметки: заголовок и видимый текст. Скрипты, стили и служебные блоки удаляются —
- * та же нормализация нужна наблюдениям для сравнения хэшей (design, решение 11).
+ * Plain page text without markup: title and visible text. Scripts, styles, and boilerplate blocks are stripped —
+ * the same normalization is needed by watches for hash comparison (design, decision 11).
  */
 export function htmlToText(html: string): { title: string; text: string } {
   const title = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1]?.trim() ?? "";

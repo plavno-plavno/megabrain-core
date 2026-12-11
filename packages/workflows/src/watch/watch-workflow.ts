@@ -1,6 +1,6 @@
 /**
- * Наблюдение (спека `watches`; концепт 10.4, 10.5; design, решение 11). Между проверками workflow спит на durable-таймере
- * и воркер не занимает; модель вызывается, только если изменился хэш нормализованного содержимого.
+ * Watch (spec `watches`; concept 10.4, 10.5; design, decision 11). Between checks, the workflow sleeps on a durable timer
+ * without occupying a worker; the model is called only when the normalized content hash changes.
  */
 import {
   allHandlersFinished,
@@ -58,7 +58,7 @@ export interface WatchInput {
   readonly carried?: WatchCarried;
 }
 
-/** Проверок в одном отрезке исполнения; дальше — Continue-As-New (концепт: `checks % 500`). */
+/** Checks per execution run; beyond this, Continue-As-New (concept: `checks % 500`). */
 const CHECKS_PER_RUN = 500;
 const SA_STATUS_PATCH = "observability-sa-status";
 const SA_STATUS_KEY = defineSearchAttributeKey("status", SearchAttributeType.KEYWORD);
@@ -112,7 +112,7 @@ export async function watchWorkflow(input: WatchInput): Promise<WatchState> {
   });
   setHandler(wakeSignal, () => undefined);
 
-  // События mb.agent.events уходят вместе с task.update (спека `agent-events`); id детерминирован.
+  // mb.agent.events events are sent along with task.update (spec `agent-events`); id is deterministic.
   let eventSeq = 0;
   let agentEvents: AgentEvent[] = [];
   type WatchEventBody<T> = T extends unknown ? Omit<T, "schema" | "id" | "time" | "tenant" | "user" | "agent" | "watchId"> : never;
@@ -138,7 +138,7 @@ export async function watchWorkflow(input: WatchInput): Promise<WatchState> {
       events: [{ type: "task.update", taskId: spec.id, kind: "watch", title: spec.title, status: s === "active" ? "running" : s === "paused" ? "paused" : s === "matched" ? "completed" : s === "cancelled" ? "cancelled" : s === "expired" ? "expired" : "failed", ...(summary ? { summary } : {}) }],
     });
   };
-  /** Сбой доставки уведомления не меняет итог наблюдения: фиксируется, итог виден в клиенте (спека `notifications`). */
+  /** Notification delivery failure does not alter the watch outcome: it is recorded, and the outcome is visible in the client (spec `notifications`). */
   const sendNotification = async (notificationId: string, body: string): Promise<void> => {
     try {
       await notify.notifyOwner({ tenant: spec.owner.tenant, userId: spec.owner.userId, notificationId, title: spec.title, body, ...(spec.onMatch.channel ? { channel: spec.onMatch.channel } : {}) });
@@ -171,11 +171,11 @@ export async function watchWorkflow(input: WatchInput): Promise<WatchState> {
     try {
       snap = await web.checkWatchTarget({ watchId: spec.id, url: spec.target.url, check: checks + 1 });
     } catch (e) {
-      // Сбой самой activity (таймаут, воркер недоступен) — ошибка проверки, а не конец наблюдения.
+      // Failure of the activity itself (timeout, worker unavailable) is a check error, not the end of the watch.
       snap = { ok: false, error: e instanceof Error ? e.message : "check failed" };
     }
     if (snap.retryAfterMs !== undefined) {
-      // Общий лимит запросов к домену: проверка отложена, не считается ни проверкой, ни ошибкой.
+      // Shared domain rate limit: check is deferred and counts as neither a check nor an error.
       await condition(() => cancelled, Math.max(1_000, snap.retryAfterMs + Math.floor(Math.random() * 5_000)));
       continue;
     }
@@ -203,7 +203,7 @@ export async function watchWorkflow(input: WatchInput): Promise<WatchState> {
       }
     }
 
-    // Durable-таймер с разбросом: ресурсы не заняты, проверки разных наблюдений не совпадают по времени.
+    // Durable timer with jitter: resources are not held, and checks across different watches do not align in time.
     const interval = durationToMs(spec.schedule.interval);
     const jitter = spec.schedule.jitter ? Math.floor(Math.random() * durationToMs(spec.schedule.jitter)) : 0;
     const wakeAt = Math.min(Date.now() + interval + jitter, Date.parse(spec.exit.expiresAt));

@@ -2,15 +2,15 @@ import type { Redis } from "ioredis";
 import type { LocalToolName, WorkspaceRoot } from "@megabrain/contracts";
 
 /**
- * Реестр присутствия устройств (design, решение 5): шлюз пишет, какие устройства подключены и что объявили
- * в `client.hello`; activity хода читает его и собирает локальные инструменты. Запись живёт недолго
- * и продлевается, пока соединение открыто, — упавший шлюз не оставляет «вечных» устройств.
+ * Device presence registry (design decision 5): gateways record connected devices and their `client.hello`
+ * capabilities; the turn activity reads it to collect local tools. Records are short-lived and renewed while
+ * the connection stays open, preventing crashed gateways from leaving stale devices behind.
  */
 export interface DevicePresence {
   readonly deviceId: string;
   readonly capabilities: readonly LocalToolName[];
   readonly roots: readonly WorkspaceRoot[];
-  /** Экземпляр шлюза и соединение — куда доставлять `device.call`. */
+  /** Gateway instance and connection ID where `device.call` should be delivered. */
   readonly gatewayId: string;
   readonly connectionId: string;
   readonly updatedAt: number;
@@ -27,13 +27,13 @@ export class PresenceRegistry {
     return `${this.prefix}${tenant}:${userId}`;
   }
 
-  /** Записывает или полностью заменяет объявление устройства (повторный `client.hello`). */
+  /** Writes or fully replaces a device announcement (repeated `client.hello`). */
   async announce(tenant: string, userId: string, p: DevicePresence): Promise<void> {
     const key = this.key(tenant, userId);
     await this.redis.multi().hset(key, p.deviceId, JSON.stringify(p)).hexpire(key, this.ttlSec, "FIELDS", 1, p.deviceId).expire(key, this.ttlSec * 2).exec();
   }
 
-  /** Продлевает запись открытого соединения. */
+  /** Renews the TTL of an open connection record. */
   async touch(tenant: string, userId: string, deviceId: string, connectionId: string): Promise<void> {
     const key = this.key(tenant, userId);
     const raw = await this.redis.hget(key, deviceId);
@@ -41,7 +41,7 @@ export class PresenceRegistry {
     await this.redis.multi().hexpire(key, this.ttlSec, "FIELDS", 1, deviceId).expire(key, this.ttlSec * 2).exec();
   }
 
-  /** Удаляет устройство, если запись принадлежит этому соединению (новое соединение не затирается старым). */
+  /** Removes the device if the record belongs to this connection (prevents an old connection from overwriting a new one). */
   async leave(tenant: string, userId: string, deviceId: string, connectionId: string): Promise<void> {
     const key = this.key(tenant, userId);
     const raw = await this.redis.hget(key, deviceId);
@@ -59,7 +59,7 @@ export class PresenceRegistry {
   }
 }
 
-/** Присутствие участника в общем пространстве (`mb:space-presence:{tenant}:{spaceId}`). */
+/** Member presence in a shared space (`mb:space-presence:{tenant}:{spaceId}`). */
 export interface SpaceMemberPresence {
   readonly userId: string;
   readonly userName?: string;
@@ -69,7 +69,7 @@ export interface SpaceMemberPresence {
   readonly updatedAt: number;
 }
 
-/** Реестр присутствия участников в Space; TTL каждого поля продлевается активным соединением. */
+/** Space member presence registry; each field's TTL is renewed by an active connection. */
 export class SpacePresenceRegistry {
   constructor(
     private readonly redis: Redis,

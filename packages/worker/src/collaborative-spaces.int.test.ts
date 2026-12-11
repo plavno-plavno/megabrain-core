@@ -238,7 +238,7 @@ describe("collaborative-spaces: сквозной сценарий MVP Space на
   }, 60_000);
 
   it("общение без LLM, роли на файлы, @agent со вложением и без fs.*, pin артефакта и мгновенный отзыв участника", async () => {
-    // 1. Создание треда и подписка всех участников (+ presence).
+    // 1. Thread creation and subscribing all members (+ presence).
     ownerClient.send({ type: "threads.create", requestId: "tc-1", spaceId, title: "MVP поток" });
     const created = (await ownerClient.waitFor((m) => m.type === "thread.created" && m.requestId === "tc-1")) as Extract<
       ServerMessage,
@@ -252,7 +252,7 @@ describe("collaborative-spaces: сквозной сценарий MVP Space на
     }
     await until(async () => (await spacePresence.list("acme", spaceId)).length === 3);
 
-    // 2. Переписка коллег без LLM и запрет записи для viewer.
+    // 2. Peer messaging without LLM and write denial for viewer.
     ownerClient.send({ type: "user.message", clientMessageId: "m-1", spaceId, threadId, text: "Привет команда!" });
     editorClient.send({ type: "user.message", clientMessageId: "m-2", spaceId, threadId, text: "Привет!" });
     for (const c of [ownerClient, editorClient, viewerClient]) {
@@ -265,7 +265,7 @@ describe("collaborative-spaces: сквозной сценарий MVP Space на
     const viewerMsgErr = await viewerClient.waitFor((m) => m.type === "error" && m.ref === "user.message");
     expect(viewerMsgErr).toMatchObject({ type: "error", code: "forbidden" });
 
-    // 3. Работа с файлами по ролям: editor загружает, viewer только читает.
+    // 3. Role-based file access: editor uploads, viewer is read-only.
     const bytes = Buffer.from(fileContent, "utf8");
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     editorClient.send({ type: "files.upload", requestId: "fu-1", spaceId, name: fileName, size: bytes.length, mediaType: "text/plain" });
@@ -294,7 +294,7 @@ describe("collaborative-spaces: сквозной сценарий MVP Space на
     await viewerClient.waitFor((m) => m.type === "error" && m.code === "forbidden" && m.ref === "fu-v");
     await viewerClient.waitFor((m) => m.type === "error" && m.code === "forbidden" && m.ref === "fdel-v");
 
-    // 4. Вызов @agent со вложением: читает файл из Space, сохраняет артефакт, fs.* не выдаётся.
+    // 4. Invoking @agent with an attachment: reads file from Space, saves artifact, fs.* is not granted.
     ownerClient.send({
       type: "user.message",
       clientMessageId: "m-agent",
@@ -323,7 +323,7 @@ describe("collaborative-spaces: сквозной сценарий MVP Space на
       expect(tools).not.toContain("fs_read");
     }
 
-    // 5. Закрепление артефакта owner-ом и запрет для viewer.
+    // 5. Pinning an artifact by owner and denying it for viewer.
     const artRow = await db.as("acme", `shared:${spaceId}`, async (q) => {
       const r = await q.query<{ id: string }>("SELECT id FROM artifacts ORDER BY created_at DESC LIMIT 1");
       return r.rows[0];
@@ -344,7 +344,7 @@ describe("collaborative-spaces: сквозной сценарий MVP Space на
       tags: ["mvp"],
     });
 
-    // 6. Исключение участника (space.member_removed) → отзыв подписки и отказ на новые запросы.
+    // 6. Removing a member (space.member_removed) → revokes subscription and rejects new requests.
     const pub = new KafkaEventPublisher(["127.0.0.1:19092"]);
     const rmEvent = {
       id: `ev-${randomUUID()}`,

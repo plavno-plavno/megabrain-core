@@ -11,8 +11,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startCortexEventsConsumer } from "./cortex-events.js";
 import { createRuntime, type Runtime } from "./runtime.js";
 
-// Задача 4.5 на стенде: события cortex из Redpanda доходят до затронутых workflow и шлюзов, повтор безопасен.
-const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret", prefix: `test/${process.pid}-${Date.now()}/` };  // свой префикс: тесты не трогают тексты стенда (platform/)
+// Task 4.5 on the test bench: cortex events from Redpanda reach affected workflows and gateways; retries are safe.
+const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret", prefix: `test/${process.pid}-${Date.now()}/` };  // own prefix: tests do not touch test-bench texts (platform/)
 
 describe("run-authorization: Реакция на события отзыва (стенд)", () => {
   const tag = randomUUID().slice(0, 8);
@@ -23,7 +23,7 @@ describe("run-authorization: Реакция на события отзыва (с
   const model = new ScriptedLanguageModel((o: LanguageModelV4CallOptions): ScriptedReply => {
     const last = o.prompt[o.prompt.length - 1];
     if (last?.role === "user") {
-      // Агент фермы застревает на согласовании — так его можно застать идущим.
+      // Farm agent pauses on approval — this keeps it observable while running.
       if ((o.tools ?? []).some((t) => "name" in t && t.name === "mcp_erp_po_create")) return { toolCalls: [{ id: `p-${randomUUID().slice(0, 6)}`, name: "mcp_erp_po_create", input: { qty: 1 } }] };
       return { text: ["ок"] };
     }
@@ -91,7 +91,7 @@ describe("run-authorization: Реакция на события отзыва (с
 
   it("run-authorization: Изменение ролей и Событие доставлено повторно — harness получает сигнал пересчёта; повтор события ничего не меняет", async () => {
     await rt.client.workflow.execute("provisionUserWorkflow", { taskQueue: `harness-${tag}`, workflowId: `provision/acme/user:7/${tag}`, args: [{ tenant: "acme", userId: "user:7" }] });
-    await delay(1_500); // видимость поисковых атрибутов
+    await delay(1_500); // search attribute visibility
     const pub = publisher();
     const e = event({ type: "user.roles_changed", userId: "user:7" });
     await pub.publish(e as never);
@@ -103,7 +103,7 @@ describe("run-authorization: Реакция на события отзыва (с
   }, 60_000);
 
   it("run-authorization: Закрыто подключение — идущие workflow клиента получают сигнал пересчёта прав", async () => {
-    // harness user:7 запущен предыдущим тестом.
+    // harness user:7 was started by the previous test.
     const before = (await signals("harness/acme/user:7")).filter((s) => s === "permissionsChanged").length;
     const pub = publisher();
     await pub.publish(event({ type: "connection.closed", connectionId: "mcp:erp" }) as never);
@@ -113,7 +113,7 @@ describe("run-authorization: Реакция на события отзыва (с
 
   it("run-authorization: Остановлен агент — идущие запуски агента отменяются", async () => {
     const runId = `run/acme/stop-${tag}`;
-    // Токен полномочий — до старта workflow и в общий кэш, как при run_agent.
+    // Capability token — before starting the workflow and into the shared cache, same as run_agent.
     const res = await fetch(`${stub.baseUrl}/internal/v1/runs`, { method: "POST", headers: { authorization: `Bearer ${stub.technicalToken}`, "content-type": "application/json" }, body: JSON.stringify({ runId, userId: "user:42", agentId: "supplier-monitor", version: 8 }) });
     await rt.redis.set(`mb:run-token:${runId}`, ((await res.json()) as { token: string }).token, "EX", 3600);
     await rt.client.workflow.start("agentWorkflow", {
@@ -134,7 +134,7 @@ describe("run-authorization: Реакция на события отзыва (с
     await until(async () => (await statusOf(runId)) === "COMPLETED");
     const result = (await rt.client.workflow.getHandle(runId).result()) as { status: string };
     expect(result.status).toBe("cancelled");
-    // Задача 14.4: время от события cortex до остановки запуска.
+    // Task 14.4: latency from cortex event to run termination.
     const stopped = (await rt.client.workflow.getHandle(runId).describe()).closeTime?.getTime() ?? Date.now();
     console.log(`[14.4] agent.stopped → запуск остановлен за ${stopped - sent} мс`);
     expect(stopped - sent).toBeLessThan(10_000);
@@ -143,7 +143,7 @@ describe("run-authorization: Реакция на события отзыва (с
 
   it("run-authorization: Отключён пользователь — его harness останавливается", async () => {
     await rt.client.workflow.execute("provisionUserWorkflow", { taskQueue: `harness-${tag}`, workflowId: `provision/acme/user:42/${tag}`, args: [{ tenant: "acme", userId: "user:42" }] });
-    // Наблюдение владельца тоже должно остановиться (спека `watches`, «Владелец отключён»).
+    // The owner's watch must also stop (spec `watches`, "Owner disabled").
     const watchId = `watch/acme/disabled-${tag}`;
     await rt.client.workflow.start("watchWorkflow", {
       taskQueue: `harness-${tag}`,
@@ -252,12 +252,12 @@ describe("run-authorization: Реакция на события отзыва (с
     const client7 = await openClient(gw.url, await tokenFor("user:7"));
     const client42 = await openClient(gw.url, await tokenFor("user:42"));
     try {
-      // Прогреваем кэш ролей и подписку user:7 в spc-events.
+      // Warm up the role cache and user:7 subscription in spc-events.
       client7.send({ type: "space.subscribe", spaceId: "spc-events", threadId: `thr-${tag}` });
       client42.send({ type: "space.subscribe", spaceId: "spc-events", threadId: `thr-${tag}` });
       await until(async () => (await spacePresence.list("acme", "spc-events")).length === 2);
 
-      // 1. space.member_removed → отменяет запуск user:7, чистит кэш и отписывает поток на шлюзе.
+      // 1. space.member_removed → cancels user:7's run, clears cache, and unsubscribes the stream on the gateway.
       const runRm = `run/acme/spc-rm-${tag}`;
       await startBlockedSpaceRun(runRm, "user:7", "spc-events");
       await delay(1_500);
@@ -269,7 +269,7 @@ describe("run-authorization: Реакция на события отзыва (с
       client7.send({ type: "threads.list", requestId: "after-rm", spaceId: "spc-events" });
       await client7.waitFor((m) => m.type === "error" && m.code === "forbidden" && m.ref === "after-rm");
 
-      // 2. space.member_role_changed (на не-viewer) + 3. space.roster_changed → сигнал permissionsChanged в agentWorkflow.
+      // 2. space.member_role_changed (to non-viewer) + 3. space.roster_changed → permissionsChanged signal to agentWorkflow.
       const runKeep = `run/acme/spc-keep-${tag}`;
       await startBlockedSpaceRun(runKeep, "user:42", "spc-events");
       await delay(1_500);
@@ -279,7 +279,7 @@ describe("run-authorization: Реакция на события отзыва (с
       await publishBoth({ type: "space.roster_changed", spaceId: "spc-events" });
       await until(async () => (await signals(runKeep)).filter((s) => s === "permissionsChanged").length >= 2);
 
-      // 4. space.archived → останавливает и agentWorkflow, и SpaceThreadWorkflow треда, и отписывает оставшегося участника.
+      // 4. space.archived → stops both agentWorkflow and the thread's SpaceThreadWorkflow, and unsubscribes the remaining member.
       const threadId = `thr-arch-${tag}`;
       const threadWfId = spaceThreadWorkflowId("acme", "spc-events", threadId);
       await rt.client.workflow.start("spaceThreadWorkflow", {

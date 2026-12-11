@@ -1,9 +1,9 @@
 /**
- * Чтение секретов из хранилища с API Vault (на стенде — OpenBao), движок KV v2.
- * Секрет запрашивается в момент вызова и не кэшируется дольше `ttlMs` (концепт 7.2).
+ * Reads secrets from a Vault-compatible store (OpenBao in staging/test), KV v2 engine.
+ * The secret is fetched on invocation and not cached longer than `ttlMs` (concept 7.2).
  */
 export interface SecretReader {
-  /** Ссылка `путь#поле`. */
+  /** Reference `path#field`. */
   read(ref: string): Promise<string>;
 }
 

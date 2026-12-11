@@ -23,3 +23,5 @@
 5. Десктоп-клиент: `MB_CORTEX_URL=http://127.0.0.1:3100 MB_GATEWAY_URL=ws://127.0.0.1:18443/v1/connect pnpm start` (megabrain-client).
 
 Хранилище пространства (`fs.upload`) в стек не входит.
+
+Для локальной отладки генерации страниц (`page-builder`) воркер поднимает очередь `tools-sandbox` в режиме `MB_SANDBOX_MODE=process` (используется установленный `packages/page-sandbox` с headless Electron `45.7.0`, `--no-sandbox --ozone-platform=headless`); для проверки в air-gap контейнере задайте `MB_SANDBOX_MODE=container` и `MB_SANDBOX_RUNTIME=runsc-sandbox`.

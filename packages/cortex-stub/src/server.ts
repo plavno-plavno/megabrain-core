@@ -1,13 +1,15 @@
 import { randomUUID } from "node:crypto";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { decodeJwt } from "jose";
-import type { AgentSpec } from "@megabrain/contracts";
+import { HARNESS_AGENT_ID, type AgentSpec } from "@megabrain/contracts";
 import {
   AuthorizeRunRequest,
   CAPABILITY_TOKEN_AUDIENCE,
   CORTEX_INTERNAL_PREFIX,
   CortexEvent,
   JWKS_PATH,
+  PAGE_BUILDER_AGENT_ID,
+  PAGE_CREATE_TOOL_KEY,
   RenewRunRequest,
   SESSION_TOKEN_AUDIENCE,
   toolsHash,
@@ -19,7 +21,7 @@ import { z } from "zod";
 import type { StubConfig } from "./config.js";
 import type { EventPublisher } from "./events.js";
 import { signToken, type SigningKey } from "./keys.js";
-import { grantedTools, narrowToParent } from "./permissions.js";
+import { grantedTools, narrowToParent, withPlatformAutoAttach } from "./permissions.js";
 
 interface RunRecord {
   readonly runId: string;
@@ -28,7 +30,9 @@ interface RunRecord {
   version: number;
   readonly parentRunId?: string;
   readonly spaceId?: string;
-  /** Набор прав последнего выданного токена — по нему отвечает `GET /permissions`. */
+  readonly clientFacing: boolean;
+  readonly dataSources?: readonly string[];
+  /** Permission set of the last issued token — returned by `GET /permissions`. */
   tools: GrantedTool[];
 }
 
@@ -36,12 +40,12 @@ export interface StubDeps {
   readonly config: StubConfig;
   readonly key: SigningKey;
   readonly events: EventPublisher;
-  /** Часы в секундах; подменяются в тестах. */
+  /** Clock in seconds; overridable in tests. */
   readonly now?: () => number;
 }
 
 export interface StubState {
-  /** Версия политики клиента: растёт при каждом изменении прав. */
+  /** Client policy version: increments on every permission change. */
   pv: number;
   readonly runs: Map<string, RunRecord>;
 }
@@ -50,7 +54,7 @@ function fail(reply: FastifyReply, status: number, code: CortexErrorCode, messag
   return reply.code(status).send({ code, message });
 }
 
-/** HTTP-сервер заглушки cortex: JWKS, внутренний API для runtime и служебные операции `/stub/*` для тестов. */
+/** HTTP server for the cortex stub: JWKS, internal API for runtime, and `/stub/*` utility endpoints for tests. */
 export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: StubState } {
   const { config, key, events } = deps;
   const now = deps.now ?? (() => Math.floor(Date.now() / 1000));
@@ -87,10 +91,26 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
     const agent = config.agents[run.agentId];
     const spec = agent?.versions[String(run.version)] as AgentSpec | undefined;
     if (!spec) throw new Error(`no spec ${run.agentId}@${run.version}`);
+    const isSystem = agent?.kind === "system";
+    const pageBuilder = config.agents[PAGE_BUILDER_AGENT_ID];
+    const pageBuilderActive = pageBuilder?.status === "active" && pageBuilder.currentVersion !== null;
     const parent = run.parentRunId ? state.runs.get(run.parentRunId)?.tools : undefined;
-    const tools = filterSpaceTools(run.spaceId, narrowToParent(grantedTools(config, run.userId, spec), parent));
+    const base = filterSpaceTools(
+      run.spaceId,
+      narrowToParent(grantedTools(config, run.userId, spec), parent, {
+        agentId: run.agentId,
+        isSystem,
+        systemOnlyTools: config.systemOnlyTools,
+      }),
+    );
+    const { tools, canRunAgents } = withPlatformAutoAttach(base, {
+      clientFacing: run.clientFacing,
+      isSystem,
+      pageBuilderActive,
+    });
     run.tools = tools;
-    const spaceRole = run.spaceId ? config.spaces[run.spaceId]?.members[run.userId] : undefined;
+    const memberRole = run.spaceId ? config.spaces[run.spaceId]?.members[run.userId] : undefined;
+    const spaceRole = run.spaceId ? (isSystem ? "agent" : memberRole) : undefined;
     const iat = now();
     const exp = iat + config.capabilityTtlSec;
     const inline = tools.length <= config.toolsHashThreshold;
@@ -108,31 +128,55 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
       limits: spec.limits,
       pv: state.pv,
       ...(run.spaceId && spaceRole ? { space_id: `shared:${run.spaceId}`, space_role: spaceRole } : {}),
+      ...(canRunAgents?.length ? { can_run_agents: canRunAgents } : {}),
+      ...(isSystem && run.agentId === PAGE_BUILDER_AGENT_ID
+        ? { space_access: { read: [...(run.dataSources ?? [])], writePrefix: `artifacts/${PAGE_BUILDER_AGENT_ID}/${run.runId}/` } }
+        : {}),
     });
     return { token, expiresAt: new Date(exp * 1000).toISOString() };
   };
 
-  /** Причина, по которой запуск пользователя U агента A больше не разрешён, или `undefined`. */
-  const refusal = (userId: string, agentId: string, spaceId?: string): { status: number; code: CortexErrorCode } | undefined => {
+  /** Reason why user U is no longer authorized to run agent A, or `undefined`. */
+  const refusal = (
+    userId: string,
+    agentId: string,
+    spaceId?: string,
+    opts?: { parentRunId?: string; clientFacing?: boolean },
+  ): { status: number; code: CortexErrorCode } | undefined => {
     const user = config.users[userId];
     if (!user) return { status: 404, code: "not_found" };
     if (user.status !== "active") return { status: 403, code: "user_disabled" };
     const agent = config.agents[agentId];
     if (!agent) return { status: 404, code: "not_found" };
     if (agent.status !== "active") return { status: 403, code: "agent_stopped" };
-    if (!user.canRun.includes(agentId)) return { status: 403, code: "forbidden" };
+    const isSystem = agent.kind === "system";
+    if (isSystem && agentId === PAGE_BUILDER_AGENT_ID) {
+      if (opts?.parentRunId) {
+        const parent = state.runs.get(opts.parentRunId);
+        if (!parent || parent.userId !== userId) return { status: 404, code: "not_found" };
+        if (parent.agentId === PAGE_BUILDER_AGENT_ID || config.agents[parent.agentId]?.kind === "system") {
+          return { status: 403, code: "forbidden" };
+        }
+        if (!parent.tools.some((t) => t.key === PAGE_CREATE_TOOL_KEY)) return { status: 403, code: "forbidden" };
+        if ((spaceId ?? null) !== (parent.spaceId ?? null)) return { status: 403, code: "forbidden" };
+      } else if (!opts?.clientFacing) {
+        return { status: 403, code: "forbidden" };
+      }
+    } else if (!user.canRun.includes(agentId)) {
+      return { status: 403, code: "forbidden" };
+    }
     if (spaceId) {
       const sp = config.spaces[spaceId];
       if (!sp) return { status: 404, code: "not_found" };
       if (sp.status !== "active") return { status: 409, code: "conflict" };
       const role = sp.members[userId];
       if (!role || role === "viewer") return { status: 403, code: "forbidden" };
-      if (!sp.agents.includes(agentId)) return { status: 403, code: "forbidden" };
+      if (!isSystem && agentId !== HARNESS_AGENT_ID && !sp.agents.includes(agentId)) return { status: 403, code: "forbidden" };
     }
     return undefined;
   };
 
-  /** Токен, предъявленный при продлении, должен принадлежать этому запуску (подпись проверять не нужно: он наш). */
+  /** The token presented on renewal must belong to this run (no signature check needed: we issued it). */
   const tokenBelongsTo = (token: string, runId: string): boolean => {
     try {
       return decodeJwt(token).run_id === runId;
@@ -162,8 +206,15 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
       api.get<{ Params: { userId: string } }>("/users/:userId/agents", async (req) => {
         const user = config.users[req.params.userId];
         const agents = Object.entries(config.agents)
-          .filter(([id, a]) => user?.status === "active" && user.canRun.includes(id) && a.status === "active" && a.currentVersion !== null)
-          .map(([id, a]) => ({ id, title: a.title, description: a.description, version: a.currentVersion as number }));
+          .filter(([id, a]) => user?.status === "active" && (a.kind === "system" || user.canRun.includes(id)) && a.status === "active" && a.currentVersion !== null)
+          .map(([id, a]) => ({
+            id,
+            title: a.title,
+            description: a.description,
+            version: a.currentVersion as number,
+            origin: a.origin,
+            kind: a.kind,
+          }));
         return { agents };
       });
 
@@ -252,8 +303,12 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
       api.post("/runs", async (req, reply) => {
         const body = AuthorizeRunRequest.safeParse(req.body);
         if (!body.success) return fail(reply, 400, "invalid_request", body.error.message);
-        const { runId, userId, agentId, version, parentRunId, spaceId } = body.data;
-        const refused = refusal(userId, agentId, spaceId);
+        const { runId, userId, agentId, version, parentRunId, spaceId, clientFacing: rawClientFacing, dataSources } = body.data;
+        const clientFacing = rawClientFacing ?? (agentId === HARNESS_AGENT_ID || Boolean(spaceId));
+        const refused = refusal(userId, agentId, spaceId, {
+          ...(parentRunId ? { parentRunId } : {}),
+          clientFacing,
+        });
         if (refused) return fail(reply, refused.status, refused.code, `run is not allowed: ${refused.code}`);
         if (!config.agents[agentId]?.versions[String(version)]) return fail(reply, 404, "version_not_found", "agent version not found");
         const run: RunRecord = {
@@ -261,8 +316,10 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
           userId,
           agentId,
           version,
+          clientFacing,
           ...(parentRunId ? { parentRunId } : {}),
           ...(spaceId ? { spaceId } : {}),
+          ...(dataSources ? { dataSources } : {}),
           tools: [],
         };
         state.runs.set(runId, run);
@@ -274,7 +331,10 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
         if (!body.success) return fail(reply, 400, "invalid_request", body.error.message);
         const run = state.runs.get(req.params.runId);
         if (!run || !tokenBelongsTo(body.data.token, run.runId)) return fail(reply, 404, "not_found", "run not found");
-        const refused = refusal(run.userId, run.agentId, run.spaceId);
+        const refused = refusal(run.userId, run.agentId, run.spaceId, {
+          ...(run.parentRunId ? { parentRunId: run.parentRunId } : {}),
+          clientFacing: run.clientFacing,
+        });
         if (refused) return fail(reply, refused.status, refused.code, `renewal refused: ${refused.code}`);
         return issueCapability(run);
       });
@@ -284,7 +344,10 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
         if (!body.success) return fail(reply, 400, "invalid_request", body.error.message);
         const run = state.runs.get(req.params.runId);
         if (!run || !tokenBelongsTo(body.data.token, run.runId)) return fail(reply, 404, "not_found", "run not found");
-        const refused = refusal(run.userId, run.agentId, run.spaceId);
+        const refused = refusal(run.userId, run.agentId, run.spaceId, {
+          ...(run.parentRunId ? { parentRunId: run.parentRunId } : {}),
+          clientFacing: run.clientFacing,
+        });
         if (refused) return fail(reply, refused.status, refused.code, `upgrade refused: ${refused.code}`);
         const agent = config.agents[run.agentId];
         if (!agent?.versions[String(body.data.version)]) return fail(reply, 404, "version_not_found", "agent version not found");
@@ -306,7 +369,7 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
     { prefix: CORTEX_INTERNAL_PREFIX },
   );
 
-  // --- Служебные операции заглушки: то, что в настоящем cortex делают вход и админ-интерфейс ---
+  // --- Stub utility operations: what login and the admin UI do in the real cortex ---
 
   app.post("/stub/session", async (req, reply) => {
     const body = z.object({ userId: z.string(), deviceId: z.string().optional() }).safeParse(req.body);
@@ -331,7 +394,7 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
     return { token, expiresAt: new Date(exp * 1000).toISOString() };
   });
 
-  /** Применяет событие к данным заглушки (как сделал бы cortex) и публикует его в `mb.cortex.events`. */
+  /** Applies an event to the stub data (as cortex would) and publishes it to `mb.cortex.events`. */
   app.post("/stub/events", async (req, reply) => {
     state.pv += 1;
     const draft = { id: randomUUID(), time: new Date(now() * 1000).toISOString(), tenant: config.tenant, pv: state.pv, ...(req.body as object) };
@@ -389,7 +452,7 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
     return event;
   });
 
-  /** Меняет права пользователя без события — чтобы проверить запасной предел задержки отзыва. */
+  /** Updates user permissions without emitting an event — to test the fallback revocation delay limit. */
   app.patch<{ Params: { userId: string } }>("/stub/users/:userId", async (req, reply) => {
     const user = config.users[req.params.userId];
     if (!user) return fail(reply, 404, "not_found", "user not found");
@@ -400,7 +463,7 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
     return { pv: state.pv };
   });
 
-  /** Публикует новую версию агента. */
+  /** Publishes a new agent version. */
   app.post<{ Params: { agentId: string } }>("/stub/agents/:agentId/publish", async (req, reply) => {
     const agent = config.agents[req.params.agentId];
     const version = z.object({ version: z.number().int().positive() }).parse(req.body).version;

@@ -1,5 +1,5 @@
-// Проверка dev-stack без десктоп-клиента: вход в настоящий cortex по паролю, регистрация устройства,
-// соединение со шлюзом, реплика и ответ модели.
+// Verifies dev-stack without the desktop client: password login to real cortex, device registration,
+// gateway connection, prompt turn, and model response.
 //   MB_SMOKE_EMAIL=… MB_SMOKE_PASSWORD=… node --experimental-strip-types scripts/dev-smoke.ts
 import { randomUUID } from "node:crypto";
 import { openClient } from "@megabrain/gateway";
@@ -10,7 +10,7 @@ const email = process.env.MB_SMOKE_EMAIL;
 const password = process.env.MB_SMOKE_PASSWORD;
 if (!email || !password) throw new Error("MB_SMOKE_EMAIL and MB_SMOKE_PASSWORD are required");
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any -- ответы cortex читаются без схемы
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- cortex responses are read untyped
 type Json = Record<string, any>;
 const post = async (path: string, body: unknown, token?: string): Promise<Json> => {
   const res = await fetch(new URL(path, cortex), {

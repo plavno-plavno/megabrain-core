@@ -566,6 +566,7 @@ describe("collaborative-spaces: Сообщения Space, тредов и атр
       { type: "threads.list", requestId: "r1", spaceId: "spc_01" },
       { type: "threads.create", requestId: "r2", spaceId: "spc_01", title: "Разбор отчёта" },
       { type: "threads.read", requestId: "r3", spaceId: "spc_01", threadId: "thr_01" },
+      { type: "threads.delete", requestId: "r3d", spaceId: "spc_01", threadId: "thr_01" },
       { type: "artifacts.pin", requestId: "r4", spaceId: "spc_01", artifactId: "art-1", pinned: true, tags: ["q4", "finance"] },
       {
         type: "user.message",
@@ -646,6 +647,12 @@ describe("collaborative-spaces: Сообщения Space, тредов и атр
         messages: [{ role: "user", id: "m-1", text: "Привет", author: userAuthor }],
       },
       {
+        type: "thread.deleted",
+        requestId: "r3d",
+        spaceId: "spc_01",
+        threadId: "thr_01",
+      },
+      {
         type: "artifact.pinned",
         requestId: "r4",
         spaceId: "spc_01",
@@ -659,5 +666,148 @@ describe("collaborative-spaces: Сообщения Space, тредов и атр
     for (const m of msgs) expect(ServerMessage.safeParse(m).success, m.type).toBe(true);
     expect(StreamEvent.safeParse(msgs[0]).success).toBe(true);
     expect(StreamEvent.safeParse(msgs[1]).success).toBe(true);
+  });
+
+  it("thread-read-state: новые сообщения уведомлений, счётчиков и прочтения проходят валидацию", () => {
+    const clientCmds = [
+      JSON.stringify({ type: "spaces.unread.sync", requestId: "u1" }),
+      JSON.stringify({ type: "thread.mark_read", requestId: "u2", spaceId: "spc_01", threadId: "thr_01", seq: 42 }),
+      JSON.stringify({ type: "thread.readers", requestId: "u3", spaceId: "spc_01", threadId: "thr_01", seq: 10 }),
+      JSON.stringify({ type: "thread.notify_mode", requestId: "u4", spaceId: "spc_01", threadId: "thr_01", mode: "mentions" }),
+    ];
+    for (const raw of clientCmds) expect(parseClientMessage(raw).ok, raw).toBe(true);
+
+    const serverMsgs = [
+      {
+        type: "spaces.unread.snapshot",
+        requestId: "u1",
+        spaces: [{ spaceId: "spc_01", unreadCount: 5, unreadMentions: 1, latestMsgAt: "2026-12-10T10:00:00.000Z" }],
+      },
+      {
+        type: "thread.activity",
+        spaceId: "spc_01",
+        threadId: "thr_01",
+        seq: 42,
+        messageId: "m-42",
+        ts: "2026-12-10T10:01:00.000Z",
+        author: { kind: "user", id: "user:2", name: "Bob" },
+        preview: "Привет @alice",
+        mentionedUserIds: ["user:1"],
+      },
+      {
+        type: "thread.read_watermark",
+        spaceId: "spc_01",
+        threadId: "thr_01",
+        readerUserId: "user:2",
+        readerLastReadSeq: 42,
+        maxReadSeq: 42,
+        maxReadByUser: "user:2",
+        secondReadSeq: 40,
+      },
+      {
+        type: "thread.readers.result",
+        requestId: "u3",
+        spaceId: "spc_01",
+        threadId: "thr_01",
+        seq: 10,
+        readers: [{ userId: "user:2", readAt: "2026-12-10T10:02:00.000Z" }],
+      },
+      {
+        type: "thread.notify_mode.updated",
+        requestId: "u4",
+        spaceId: "spc_01",
+        threadId: "thr_01",
+        mode: "mentions",
+      },
+      {
+        type: "threads.listing",
+        requestId: "u5",
+        spaceId: "spc_01",
+        threads: [
+          {
+            id: "thr_01",
+            spaceId: "spc_01",
+            title: "Финансы",
+            updatedAt: "2026-12-10T10:00:00.000Z",
+            messageCount: 10,
+            latestSeq: 10,
+            unreadCount: 2,
+            unreadMentions: 1,
+            lastReadSeq: 8,
+            otherReadWatermark: 9,
+            notifyMode: "all",
+            lastPreview: "Готово",
+          },
+        ],
+      },
+    ];
+    for (const m of serverMsgs) expect(ServerMessage.safeParse(m).success, m.type).toBe(true);
+  });
+});
+
+describe("page-generation: page.progress и tool.finished.artifact.page", () => {
+  const baseProgress = {
+    type: "page.progress" as const,
+    cursor: "1700000000000-0",
+    runId: "run/acme/page-1234",
+    parentRunId: "harness/acme/user:42",
+    phase: "check" as const,
+    iteration: 2,
+    maxIterations: 5,
+    message: "Проверяем вёрстку на 3 экранах",
+    checks: { errors: 0, warnings: 1 },
+    review: { overall: 4.5, pass: true },
+  };
+
+  it("валидирует page.progress как StreamEvent и ServerMessage с Space-путём и raster data URI", () => {
+    expect(StreamEvent.safeParse({ ...baseProgress, thumbnail: "artifacts/page-builder/run-1/thumb.png" }).success).toBe(true);
+    expect(ServerMessage.safeParse({ ...baseProgress, thumbnail: "data:image/png;base64,iVBORw0KGgo=" }).success).toBe(true);
+    expect(StreamEvent.safeParse({ ...baseProgress, thumbnail: "data:image/webp;base64,UklGRg==" }).success).toBe(true);
+  });
+
+  it("отклоняет SVG, http(s) URL, пути вне artifacts/, миниатюру > 512 КБ и review.overall > 5", () => {
+    expect(StreamEvent.safeParse({ ...baseProgress, thumbnail: "data:image/svg+xml;base64,PHN2Zz4=" }).success).toBe(false);
+    expect(StreamEvent.safeParse({ ...baseProgress, thumbnail: "https://evil.example/a.png" }).success).toBe(false);
+    expect(StreamEvent.safeParse({ ...baseProgress, thumbnail: "inbox/secret.png" }).success).toBe(false);
+    const over512k = `data:image/png;base64,${"A".repeat(700_004)}`;
+    expect(StreamEvent.safeParse({ ...baseProgress, thumbnail: over512k }).success).toBe(false);
+    expect(StreamEvent.safeParse({ ...baseProgress, review: { overall: 5.5, pass: true } }).success).toBe(false);
+  });
+
+  it("валидирует tool.finished.artifact с опциональным page и сохраняет обратную совместимость", () => {
+    const withPage = {
+      type: "tool.finished" as const,
+      cursor: "1700000000001-0",
+      toolCallId: "tc-1",
+      tool: "page.create@1",
+      outcome: "ok" as const,
+      artifact: {
+        path: "artifacts/page-builder/run-1/q4-report.html",
+        title: "Отчёт Q4",
+        mediaType: "text/html",
+        page: {
+          sha256: "a".repeat(64),
+          status: "passed" as const,
+          electron: "45.7.0",
+          reportPath: "artifacts/page-builder/run-1/q4-report.report.json",
+          kind: "report",
+        },
+      },
+    };
+    expect(StreamEvent.safeParse(withPage).success).toBe(true);
+
+    const withoutPage = {
+      type: "tool.finished" as const,
+      cursor: "1700000000002-0",
+      toolCallId: "tc-2",
+      tool: "space.save_artifact@1",
+      outcome: "ok" as const,
+      artifact: {
+        path: "artifacts/sales-report/run-2/summary.md",
+        title: "Сводка",
+        mediaType: "text/markdown",
+      },
+    };
+    expect(StreamEvent.safeParse(withoutPage).success).toBe(true);
   });
 });

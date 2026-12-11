@@ -21,7 +21,7 @@ import {
 import type { TokenVerifier } from "@megabrain/auth";
 import { toSpaceId, type ObjectStore, type SpaceDb } from "./store.js";
 
-/** Кто вызывает: пространство, пользователь, роль, и (для запуска) идентификаторы запуска и агента. */
+/** Caller identity: space, user, role, and (for a run) run and agent IDs. */
 export interface Caller {
   readonly tenant: string;
   readonly spaceId: string;
@@ -91,13 +91,14 @@ const canMemberRead = (c: Caller): boolean => c.role === "owner" || c.role === "
 const canMemberWrite = (c: Caller): boolean => c.role === "owner" || c.role === "editor";
 
 /**
- * Space-сервис (спека `user-space`; API — `docs/api/space.md`). Каждый вызов сверяется и с токеном полномочий,
- * и с актуальными грантами в базе; чужие ресурсы отвечают 404, чтобы не раскрывать их существование.
+ * Space service (`user-space` spec; API — `docs/api/space.md`). Every call checks both the capability token
+ * and current grants in the database; foreign resources return 404 to avoid leaking their existence.
  */
 export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
   const { db, objects } = opts;
   const now = opts.now ?? (() => new Date());
-  const app = Fastify({ logger: false, bodyLimit: 12 * 1024 * 1024 });
+  // 16 MiB bodyLimit gives headroom for JSON-escaped 10 MiB single-file HTML artifacts.
+  const app = Fastify({ logger: false, bodyLimit: 16 * 1024 * 1024 });
 
   app.setErrorHandler((e, _req, reply) => {
     if (e instanceof HttpError) return reply.code(e.status).send({ code: e.code, message: e.message });
@@ -147,7 +148,7 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
     };
   };
 
-  /** Право на чтение пути: участники Space (owner/editor/viewer) — всё; агент — папка запуска или активный грант. */
+  /** Path read permission: Space members (owner/editor/viewer) — everything; agent — run directory or active grant. */
   const canRead = async (q: pg.PoolClient, c: Caller, path: string): Promise<boolean> => {
     if (canMemberRead(c)) return true;
     if (c.runId && c.agentId && path.startsWith(runFolder(c))) return true;
@@ -176,7 +177,7 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
     }
   };
 
-  /** Новая версия файла: прежняя версия остаётся доступной участникам с правом чтения (спека «Версии файлов»). */
+  /** New file version: the previous version remains accessible to members with read permission ("File Versions" spec). */
   const storeFile = async (
     q: pg.PoolClient,
     c: { tenant: string; spaceId: string; user: string },
@@ -211,7 +212,7 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
             "INSERT INTO spaces (tenant, space_id, kind, owner_user, owner) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (tenant, space_id) DO NOTHING",
             [b.tenant, spaceId, kind, ownerUser, ownerUser],
           );
-      // Повторная подготовка не создаёт второе пространство, но квоту применяет.
+      // Repeated provisioning does not create a second space, but applies the quota.
       if (r.rowCount === 0 && b.quotaBytes) await q.query("UPDATE spaces SET quota_bytes = $1", [b.quotaBytes]);
       return { created: r.rowCount === 1 };
     });
@@ -264,7 +265,7 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
       return currentFile(q, b.path);
     });
     if (!row) throw notFound();
-    // Для PDF, DOCX, XLSX из клиента рядом лежит извлечённый текст (`.derived/{путь}.txt`): модель читает его.
+    // For PDF, DOCX, XLSX from the client, extracted text sits nearby (`.derived/{path}.txt`): the model reads it.
     const derived = b.versionId || isTextual(row.media_type) ? undefined : await db.as(c.tenant, c.spaceId, (q) => currentFile(q, `.derived/${row.path}.txt`));
     if (!derived && /^image\//i.test(row.media_type) && !/svg/i.test(row.media_type)) {
       throw new HttpError(422, "binary_image", `File ${row.path} is an image (${row.media_type}); use image.analyze to inspect its contents.`);
@@ -294,7 +295,7 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
       const r = await q.query("UPDATE files SET deleted_at = now() WHERE path = $1 AND current AND deleted_at IS NULL", [path]);
       if (r.rowCount === 0) throw notFound();
     });
-    await objects.remove(objects.key(c.tenant, c.spaceId, path)); // версии остаются в бакете
+    await objects.remove(objects.key(c.tenant, c.spaceId, path)); // versions remain in the bucket
     return { path, deleted: true as const };
   });
 
@@ -316,7 +317,7 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
     return db.as(c.tenant, c.spaceId, async (q) => {
       const existing = (await q.query<{ id: string; object_key: string; max_bytes: string; expires_at: Date }>("SELECT * FROM uploads WHERE idempotency_key = $1", [b.idempotencyKey])).rows[0];
       if (existing) {
-        // Повтор вызова с тем же ключом — та же загрузка.
+        // Retrying the call with the same key returns the same upload.
         return { uploadId: existing.id, url: await objects.uploadUrl(existing.object_key, ttl), expiresAt: existing.expires_at.toISOString(), maxBytes: Number(existing.max_bytes) };
       }
       await checkQuota(q, b.maxBytes);
@@ -338,7 +339,7 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
       const up = (await q.query<{ id: string; target_path: string; object_key: string; max_bytes: string; file_id: string | null }>("SELECT * FROM uploads WHERE id = $1 FOR UPDATE", [req.params.uploadId])).rows[0];
       if (!up) throw notFound();
       if (up.file_id) {
-        // Повторное подтверждение (ответ устройства потерян, вызов повторён) — та же запись каталога.
+        // Repeated confirmation (device response lost, call retried) yields the same catalog entry.
         return toEntry((await q.query<FileRow>("SELECT * FROM files WHERE id = $1", [up.file_id])).rows[0] as FileRow);
       }
       const head = await objects.head(up.object_key);
@@ -511,7 +512,7 @@ function grantOut(g: { id: string; run_id: string; resource: string; permission:
   return { id: g.id, runId: g.run_id, resource: g.resource, permission: "read" as const, expiresAt: g.expires_at.toISOString(), revokedAt: g.revoked_at?.toISOString() ?? null };
 }
 
-/** Удаляет из `inbox/` файлы старше срока хранения роли (спека «Квоты пространства»). */
+/** Deletes files from `inbox/` older than the role retention period ("Space Quotas" spec). */
 export async function purgeExpiredInbox(db: SpaceDb, objects: ObjectStore, tenant: string, owner: string, now = new Date()): Promise<string[]> {
   const removed = await db.as(tenant, owner, async (q) => {
     const s = (await q.query<{ inbox_retention_days: number }>("SELECT inbox_retention_days FROM spaces")).rows[0];

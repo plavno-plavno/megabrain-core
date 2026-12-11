@@ -1,12 +1,12 @@
 #!/bin/sh
-# Первый запуск: сертификаты, домен, наполнение. Дальше — только samba в переднем плане.
-# Пароли приходят из .env стенда через переменные окружения и нигде не печатаются.
+# First run: certificates, domain, seeding. Thereafter — samba in foreground only.
+# Passwords come from the stand .env via environment variables and are never printed.
 set -eu
 : "${DIRECTORY_ADMIN_PASSWORD:?}" "${DIRECTORY_READER_PASSWORD:?}" "${DIRECTORY_USER_PASSWORD:?}"
 TLS=/var/lib/samba/private/stand-tls
 if [ ! -f /var/lib/samba/private/sam.ldb ]; then
   mkdir -p "$TLS"
-  # Свой УЦ и сертификат сервера: cortex проверяет его по CA из настроек (ldaps://127.0.0.1 или dc.corp.local).
+  # Custom CA and server certificate: cortex verifies it against the configured CA (ldaps://127.0.0.1 or dc.corp.local).
   openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=megabrain stand CA" -keyout "$TLS/ca-key.pem" -out "$TLS/ca.pem" 2>/dev/null
   openssl req -newkey rsa:2048 -nodes -subj "/CN=dc.corp.local" -keyout "$TLS/key.pem" -out "$TLS/req.pem" 2>/dev/null
   printf 'subjectAltName=DNS:dc.corp.local,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$TLS/ext.cnf"

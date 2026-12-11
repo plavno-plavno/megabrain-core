@@ -44,7 +44,8 @@
 
 - `harness` — workflow harness'ов и наблюдений, развёртывание `megabrain-harness`;
 - `farm` — workflow запусков агентов фермы, развёртывание `megabrain-farm`;
-- `tools` — очереди activity (`tools-llm`, `tools-mcp`, `tools-web-fetch`, `tools-docs`, `tools-space`, `tools-device`, `tools-notify`, `tools-system`), ретранслятор `mb.agent.events` и потребитель `mb.cortex.events`.
+- `tools` — очереди activity (`tools-llm`, `tools-mcp`, `tools-web-fetch`, `tools-docs`, `tools-space`, `tools-device`, `tools-notify`, `tools-system`, `tools-sandbox`), ретранслятор `mb.agent.events` и потребитель `mb.cortex.events`;
+- `sandbox` — выделенный процесс только для очереди `tools-sandbox` (для горизонтального масштабирования изолированных сессий `@megabrain/page-sandbox` на узлах с gVisor `runsc-sandbox`).
 
 | Переменная | Обязательна | Что задаёт |
 |---|---|---|
@@ -63,6 +64,10 @@
 | `MB_KAFKA_BROKERS` | нет | Redpanda; без неё события `mb.agent.events` копятся в Redis, события cortex не принимаются |
 | `MB_SMTP_HOST`, `MB_SMTP_PORT`, `MB_SMTP_FROM`, `MB_SMTP_SECURE`, `MB_SMTP_USER`, `MB_SMTP_PASS` | нет | SMTP клиента для уведомлений по e-mail |
 | `MB_WHATSAPP_PHONE_ID`, `MB_WHATSAPP_TOKEN_REF`, `MB_WHATSAPP_TEMPLATE`, `MB_WHATSAPP_CODE_TEMPLATE`, `MB_WHATSAPP_LANG` | нет | WhatsApp Business Platform: номер, ссылка на токен в хранилище секретов, утверждённые шаблоны уведомления и кода подтверждения номера (категория «аутентификация», по умолчанию `megabrain_verification_code`) |
+| `MB_SANDBOX_MODE` | нет | Режим песочницы `tools-sandbox`: `process` (локальный headless Electron `45.7.0`, по умолчанию) или `container` (air-gap контейнер gVisor `--network none`, `--read-only`) |
+| `MB_SANDBOX_MAX_CONCURRENT` | нет | Максимальное число одновременных сессий песочницы на воркер (по умолчанию `4`) |
+| `MB_SANDBOX_IMAGE`, `MB_SANDBOX_RUNTIME`, `MB_SANDBOX_RUN_SCRIPT` | для `container` | Образ `@megabrain/page-sandbox`, рантайм gVisor (`runsc-sandbox`) и путь к `deploy/run-sandbox.sh` |
+| `MB_SANDBOX_DIR` | нет | Переопределение каталога `packages/page-sandbox` для режима `process` |
 
 ## Откат
 

@@ -1,8 +1,8 @@
 import type { Redis } from "ioredis";
 
 /**
- * Общий лимит запросов к одному домену со всех наблюдений (спека `watches`, «Сетевые ограничения и вежливость»):
- * скользящее окно в Redis. Свободного слота нет — ждём, пока он появится.
+ * Shared per-domain request rate limit across all watches (spec `watches`, "Network limits and politeness"):
+ * sliding window in Redis. If no slot is free, wait until one opens.
  */
 export class DomainRateLimiter {
   constructor(
@@ -13,8 +13,8 @@ export class DomainRateLimiter {
   ) {}
 
   /**
-   * Занимает слот для домена, ожидая не дольше `maxWaitMs`. Возвращает 0, если слот занят, иначе — через сколько мс
-   * появится свободный (проверку стоит отложить, а не держать activity).
+   * Claims a slot for the domain, waiting at most `maxWaitMs`. Returns 0 if the slot was claimed, otherwise ms
+   * until a free slot opens (the check should be deferred rather than holding the activity).
    */
   async tryAcquire(host: string, maxWaitMs: number, onWait?: () => void, signal?: AbortSignal): Promise<number> {
     const deadline = Date.now() + maxWaitMs;
@@ -28,7 +28,7 @@ export class DomainRateLimiter {
     }
   }
 
-  /** Занимает слот для домена; возвращает, сколько пришлось ждать, мс. */
+  /** Acquires a domain slot; returns wait time in ms. */
   async acquire(host: string, signal?: AbortSignal): Promise<number> {
     const started = Date.now();
     for (;;) {
@@ -39,12 +39,12 @@ export class DomainRateLimiter {
     }
   }
 
-  /** -1 — слот занят; иначе — сколько мс до освобождения ближайшего. */
+  /** -1 — slot claimed; otherwise — ms until the next one frees up. */
   private async take(host: string): Promise<number> {
     const key = this.prefix + host.toLowerCase();
     const now = Date.now();
     const member = `${now}-${Math.random().toString(36).slice(2)}`;
-    // Атомарно: убрать старые, посчитать, добавить, если есть место.
+    // Atomically: prune expired, count, and add if there is room.
       return (await this.redis.eval(
         `redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1] - ARGV[2])
          if redis.call('ZCARD', KEYS[1]) < tonumber(ARGV[3]) then

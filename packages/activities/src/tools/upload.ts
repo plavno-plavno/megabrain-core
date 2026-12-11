@@ -5,14 +5,14 @@ import type { SpaceClient } from "./space.js";
 import { ToolError } from "./types.js";
 
 /**
- * `fs.upload` с Space-сервисом (design, решение 10): перед отправкой `device.call` берётся ссылка загрузки
- * ровно одного объекта в `inbox/`; после `device.result` с размером и хэшем загрузку подтверждает платформа.
- * Ключ операции `workflowId/toolCallId` делает повтор вызова той же загрузкой — в каталоге одна запись.
+ * `fs.upload` with Space service (design, decision 10): before sending `device.call`, an upload URL for
+ * a single object in `inbox/` is acquired; after `device.result` with size and hash, the platform confirms the upload.
+ * The `workflowId/toolCallId` operation key makes retries reuse the same upload — keeping a single catalog entry.
  */
 export function uploadFlow(deps: { space: SpaceClient; redis: Redis; maxBytes?: number }) {
   const key = (callId: string) => `mb:upload:${callId}`;
   return {
-    /** Аргументы `device.call` для `fs.upload`: ссылка загрузки и целевой путь. */
+    /** `device.call` arguments for `fs.upload`: upload URL and target path. */
     async prepareArgs(args: Record<string, unknown>, ctx: { workflowId: string; toolCallId: string }): Promise<Record<string, unknown>> {
       const path = String(args.path ?? "");
       const name = path.split("/").pop();
@@ -25,7 +25,7 @@ export function uploadFlow(deps: { space: SpaceClient; redis: Redis; maxBytes?: 
       await deps.redis.set(key(deviceCallId(ctx.workflowId, ctx.toolCallId)), up.uploadId, "EX", 86_400);
       return { root: args.root, path, uploadUrl: up.url, targetPath: `inbox/${name}`, expiresAt: up.expiresAt, maxBytes: up.maxBytes };
     },
-    /** Activity: подтверждение загрузки после ответа устройства. */
+    /** Activity: confirm upload after device response. */
     async confirmUpload(input: { runId: string; workflowId: string; toolCallId: string; result: FsUploadResult }): Promise<unknown> {
       const uploadId = await deps.redis.get(key(deviceCallId(input.workflowId, input.toolCallId)));
       if (!uploadId) throw new ToolError("upload_unknown", "upload was not prepared");

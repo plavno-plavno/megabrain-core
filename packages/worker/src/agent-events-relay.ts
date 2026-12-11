@@ -4,7 +4,7 @@ import { AGENT_EVENTS_TOPIC } from "@megabrain/contracts";
 import { AGENT_EVENTS_OUTBOX } from "@megabrain/activities";
 import type { Redis } from "ioredis";
 
-/** Отправка пачки событий в шину; ошибка — шина недоступна, пачка остаётся в очереди. */
+/** Sends a batch of events to the bus; on error the bus is unavailable and the batch stays in the queue. */
 export type SendEvents = (events: readonly { key: string; value: string }[]) => Promise<void>;
 
 export function kafkaSender(brokers: string[]): { send: SendEvents; close(): Promise<void> } {
@@ -28,14 +28,14 @@ export interface RelayOptions {
 }
 
 /**
- * Ретранслятор `mb.agent.events` (спека `agent-events`): читает исходящую очередь Redis группой потребителей и
- * отправляет в Redpanda. Запись удаляется только после подтверждения шины — доставка «хотя бы один раз»,
- * идентификатор события при повторе тот же. Шина недоступна — события ждут в очереди, ход агента не задерживается.
+ * `mb.agent.events` relay (spec `agent-events`): reads the Redis outbox via a consumer group and
+ * sends to Redpanda. An entry is deleted only after bus acknowledgement — at-least-once delivery,
+ * same event ID on retry. When the bus is unavailable, events wait in the outbox without blocking the agent turn.
  */
 export function startAgentEventsRelay(o: RelayOptions): { close(): Promise<void> } {
   const key = o.key ?? AGENT_EVENTS_OUTBOX;
   const group = o.group ?? "relay";
-  // Имя стабильно между перезапусками процесса на том же хосте: свои недоставленные записи он досылает сразу.
+  // Name is stable across process restarts on the same host: it resends its own undelivered entries immediately.
   const consumer = o.consumer ?? `relay-${hostname()}`;
   const reader = o.redis.duplicate();
   let stopped = false;
@@ -44,7 +44,7 @@ export function startAgentEventsRelay(o: RelayOptions): { close(): Promise<void>
     await reader.xgroup("CREATE", key, group, "0", "MKSTREAM").catch((e: Error) => {
       if (!e.message.includes("BUSYGROUP")) throw e;
     });
-    // Сначала свои недоставленные (после перезапуска), затем новые.
+    // Own undelivered entries first (after restart), then new ones.
     let cursor = "0";
     while (!stopped) {
       try {
@@ -54,7 +54,7 @@ export function startAgentEventsRelay(o: RelayOptions): { close(): Promise<void>
         const entries = res?.[0]?.[1] ?? [];
         if (entries.length === 0) {
           if (cursor === "0") cursor = ">";
-          // Чужие зависшие записи (упавший ретранслятор) — забрать через минуту простоя.
+          // Stale entries from other consumers (crashed relay) — claim after one minute of idle time.
           if (cursor === ">") {
             const claimed = (await reader.xautoclaim(key, group, consumer, 60_000, "0-0", "COUNT", 100)) as [string, [string, string[]][]];
             if (claimed[1].length > 0) cursor = "0";
@@ -70,7 +70,7 @@ export function startAgentEventsRelay(o: RelayOptions): { close(): Promise<void>
         await reader.multi().xack(key, group, ...ids).xdel(key, ...ids).exec();
       } catch (e) {
         if (stopped) break;
-        // Шина или Redis недоступны: те же записи будут отправлены снова.
+        // Bus or Redis unavailable: the same entries will be sent again.
         cursor = "0";
         await new Promise((r) => setTimeout(r, o.retryMs ?? 1_000));
         void e;

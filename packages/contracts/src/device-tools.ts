@@ -1,19 +1,19 @@
 /**
- * Аргументы и результаты локальных инструментов этапа 1 (`device.call` / `device.result`).
- * Файл адресуется парой «открытая папка + относительный путь»: клиент сам проверяет, что путь
- * не выходит за пределы папки (спека клиента `local-access-security`).
+ * Arguments and results for stage 1 local tools (`device.call` / `device.result`).
+ * A file is addressed as an "open folder + relative path" pair: the client verifies that the path
+ * does not escape the folder (client spec `local-access-security`).
  */
 import { z } from "zod";
 import type { LocalToolName } from "./protocol.js";
 
 const rootId = z.string().min(1).max(200);
-/** Путь относительно открытой папки, через `/`. Пустая строка — сама папка. */
+/** Path relative to the open folder, using `/`. Empty string refers to the folder itself. */
 const relPath = z.string().max(4096);
 
 export const FsListArgs = z.object({
   root: rootId,
   path: relPath.default(""),
-  /** Курсор следующей страницы из прошлого ответа. */
+  /** Next-page cursor from the previous response. */
   page: z.string().max(200).optional(),
 });
 export const FsEntry = z.object({
@@ -32,7 +32,7 @@ export const FsSearchArgs = z.object({
   root: rootId,
   query: z.string().min(1).max(1000),
   path: relPath.default(""),
-  /** Искать в содержимом, а не только в именах. */
+  /** Search within file contents, not only filenames. */
   content: z.boolean().default(false),
   limit: z.number().int().min(1).max(200).default(50),
 });
@@ -46,15 +46,15 @@ export const FsSearchResult = z.object({
 export const FsReadArgs = z.object({
   root: rootId,
   path: relPath.min(1),
-  /** Смещение в символах извлечённого текста. */
+  /** Character offset in the extracted text. */
   offset: z.number().int().nonnegative().default(0),
-  /** Сколько символов вернуть; клиент ограничивает сверху своим пределом. */
+  /** Number of characters to return; capped by the client's upper limit. */
   length: z.number().int().positive().max(262_144).optional(),
 });
 export const FsReadResult = z.object({
   text: z.string(),
   offset: z.number().int().nonnegative(),
-  /** Полная длина извлечённого текста, если известна. */
+  /** Total length of the extracted text, if known. */
   total: z.number().int().nonnegative().optional(),
   truncated: z.boolean(),
   mediaType: z.string().max(200).optional(),
@@ -63,15 +63,15 @@ export const FsReadResult = z.object({
 export const FsUploadArgs = z.object({
   root: rootId,
   path: relPath.min(1),
-  /** Временная ссылка Space-сервиса на загрузку ровно одного объекта (PUT). */
+  /** Temporary Space service URL to upload a single object (PUT). */
   uploadUrl: z.url(),
-  /** Путь объекта в пространстве пользователя, только внутри `inbox/`. */
+  /** Object path in the user's space, restricted to `inbox/`. */
   targetPath: z.string().startsWith("inbox/").max(1024),
-  /** Срок действия ссылки (ISO 8601). */
+  /** URL expiration time (ISO 8601). */
   expiresAt: z.iso.datetime(),
   maxBytes: z.number().int().positive(),
 });
-/** Клиент сообщает только размер и хэш; загрузку в Space подтверждает платформа (design, решение 10). */
+/** Client reports only size and hash; the platform confirms the upload to Space (design, decision 10). */
 export const FsUploadResult = z.object({
   size: z.number().int().nonnegative(),
   sha256: z.string().regex(/^[0-9a-f]{64}$/),

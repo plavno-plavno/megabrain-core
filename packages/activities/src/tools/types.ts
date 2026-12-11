@@ -1,22 +1,27 @@
-/** Инструменты, исполняемые activity (спека `tool-execution`). */
+/** Tools executed by the activity (spec `tool-execution`). */
 
 export interface ToolCallContext {
   readonly runId: string;
   readonly workflowId: string;
   readonly toolCallId: string;
-  /** Ключ операции `workflowId/toolCallId`: по нему инструмент с побочным эффектом отсекает повтор. */
+  /** Operation key `workflowId/toolCallId`: used by side-effecting tools to deduplicate retries. */
   readonly idempotencyKey: string;
   readonly tenant: string;
   readonly userId: string;
   readonly agentId: string;
-  /** Устройство текущей реплики — для локальных инструментов (спека `device-tools-bridge`). */
+  /** Current replica's device — for local tools (spec `device-tools-bridge`). */
   readonly deviceId?: string;
+  /** Shared Space and thread context when invoked inside a collaborative Space. */
+  readonly spaceId?: string;
+  readonly threadId?: string;
+  /** Parent conversation/thread stream key for publishing durable progress events (e.g. `page.progress`). */
+  readonly streamKey?: string;
   readonly signal: AbortSignal;
-  /** Признак жизни долгого вызова. */
+  /** Liveness heartbeat for a long-running call. */
   heartbeat(details?: unknown): void;
 }
 
-/** Ошибка инструмента, которую получает модель как результат вызова (а не сбой activity). */
+/** Tool error returned to the model as the call result (rather than an activity failure). */
 export class ToolError extends Error {
   constructor(
     readonly code: string,
@@ -28,7 +33,7 @@ export class ToolError extends Error {
 }
 
 export interface ToolHandler {
-  /** Ключ без версии (`web.fetch`) или префикс подключения (`mcp:erp`). */
+  /** Unversioned key (`web.fetch`) or connection prefix (`mcp:erp`). */
   readonly name: string;
   execute(key: string, input: unknown, ctx: ToolCallContext): Promise<unknown>;
 }
@@ -37,16 +42,19 @@ export interface ExecuteToolInput {
   readonly runId: string;
   readonly workflowId: string;
   readonly toolCallId: string;
-  /** Ключ инструмента платформы: `web.fetch@1`, `mcp:erp/stock.get`. */
+  /** Platform tool key: `web.fetch@1`, `mcp:erp/stock.get`. */
   readonly tool: string;
   readonly input: unknown;
   readonly tenant: string;
   readonly userId: string;
   readonly agentId: string;
   readonly deviceId?: string;
+  readonly spaceId?: string;
+  readonly threadId?: string;
+  readonly streamKey?: string;
 }
 
-/** Результат вызова для модели. Крупный результат вынесен в хранилище: в истории — ссылка и выжимка. */
+/** Call result for the model. Large results are offloaded to storage: history stores a reference and summary. */
 export type ToolOutcome =
   | { readonly ok: true; readonly output: unknown }
   | { readonly ok: true; readonly ref: string; readonly summary: string; readonly size: number }

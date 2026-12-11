@@ -2,11 +2,11 @@ import type { Redis } from "ioredis";
 import type { DeviceCall } from "@megabrain/contracts";
 
 /**
- * Мост локальных инструментов (design, решение 6; спека `device-tools-bridge`).
- * Activity очереди `device` записывает вызов (`callId` → ID workflow и activity) и публикует `device.call`
- * в канал устройства; шлюз, у которого открыто соединение устройства, отправляет его клиенту. Результат
- * принимает любой экземпляр шлюза: забирает запись атомарно и завершает activity — повторный результат записи
- * уже не находит.
+ * Local tools bridge (design decision 6; `device-tools-bridge` spec).
+ * A `device` queue activity records the call (`callId` → workflow and activity IDs) and publishes `device.call`
+ * to the device channel; the gateway holding the device's open connection forwards it to the client. Any gateway
+ * instance can receive the result: it pops the record atomically and completes the activity — a duplicate result
+ * no longer finds the record.
  */
 export interface PendingDeviceCall {
   readonly callId: string;
@@ -36,7 +36,7 @@ export class DeviceBridge {
     return `${this.prefix}pending:${deviceId}`;
   }
 
-  /** Регистрирует вызов и доставляет его шлюзам. Срок записи — до дедлайна вызова. */
+  /** Registers a call and delivers it to gateways. Record TTL matches the call deadline. */
   async dispatch(p: PendingDeviceCall): Promise<void> {
     const ttlMs = Math.max(1_000, Date.parse(p.call.deadline) - Date.now());
     await this.redis
@@ -48,7 +48,7 @@ export class DeviceBridge {
       .exec();
   }
 
-  /** Неотвеченные вызовы устройства — для повторной отправки адресату после переподключения. */
+  /** Unanswered device calls, used to resend to the target device after reconnection. */
   async pendingFor(deviceId: string): Promise<DeviceCall[]> {
     await this.redis.zremrangebyscore(this.pendingKey(deviceId), "-inf", Date.now());
     const ids = await this.redis.zrange(this.pendingKey(deviceId), 0, -1);
@@ -58,8 +58,8 @@ export class DeviceBridge {
   }
 
   /**
-   * Забирает вызов для завершения результатом — ровно один раз (`GETDEL`). Возвращает `undefined`,
-   * если результат повторный, поздний или пришёл не от адресата (запись тогда не трогается).
+   * Claims a call to complete with a result — exactly once (`GETDEL`). Returns `undefined`
+   * if the result is duplicate, late, or from a non-target device (leaving the record untouched).
    */
   async take(callId: string, from: { tenant: string; userId: string; deviceId: string }): Promise<PendingDeviceCall | undefined> {
     const raw = await this.redis.get(this.callKey(callId));

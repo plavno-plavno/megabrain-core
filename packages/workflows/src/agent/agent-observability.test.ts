@@ -77,7 +77,7 @@ describe("agent-observability: события и статусы workflow", () =>
       args: [runInput({ kind: "farm" })],
     });
     expect(res.status).toBe("completed");
-    // 11 (шаг 1) + 10 (классификатор) + 13 (шаг 2) = 34
+    // 11 (step 1) + 10 (classifier) + 13 (step 2) = 34
     expect(res.usage.totalTokens).toBe(34);
     const autoDecided = t.agentEvents.find((e) => e.type === "approval.decided");
     expect(autoDecided).toMatchObject({ type: "approval.decided", decidedBy: "auto", decision: "approved", tool: "web.fetch@1" });

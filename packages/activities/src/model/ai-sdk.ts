@@ -11,7 +11,7 @@ import {
 } from "./port.js";
 import { ToolNameMap } from "./tool-names.js";
 
-/** Возвращает модель AI SDK по ссылке из спеки; провайдеры подключает воркер (секреты — только там). */
+/** Resolves an AI SDK model by its spec reference; providers are wired by the worker (secrets live only there). */
 export type LanguageModelResolver = (ref: ModelRequest["model"]) => LanguageModelV4 | Promise<LanguageModelV4>;
 
 const MAX_RETRY_AFTER_MS = 300_000;
@@ -26,8 +26,8 @@ function retryAfterMs(headers: Record<string, string> | undefined): number | und
 }
 
 /**
- * Решение о повторе по ошибке провайдера: 408, 429 и 5xx — повторяемые (с учётом `Retry-After`),
- * остальные 4xx — нет. Сетевые ошибки без ответа — повторяемые.
+ * Retry decision for a provider error: 408, 429, and 5xx are retryable (respecting `Retry-After`),
+ * other 4xx are not. Network errors without a response are retryable.
  */
 export function classifyModelError(e: unknown): ModelError {
   if (e instanceof ModelError) return e;
@@ -74,7 +74,7 @@ function toModelMessages(messages: readonly ChatMessage[], names: ToolNameMap): 
   });
 }
 
-/** Реализация `ModelPort` на AI SDK: один шаг модели за вызов, повторы клиента выключены. */
+/** AI SDK implementation of `ModelPort`: one model step per call, client retries disabled. */
 export class AiSdkModelPort implements ModelPort {
   constructor(private readonly resolve: LanguageModelResolver) {}
 
@@ -101,7 +101,7 @@ export class AiSdkModelPort implements ModelPort {
         ...(req.responseSchema ? { output: Output.object({ schema: jsonSchema(req.responseSchema) }) } : {}),
         ...(req.maxOutputTokens ? { maxOutputTokens: req.maxOutputTokens } : {}),
         ...(reasoning && reasoning !== "none"
-          ? // Ключ параметров — по провайдеру; чужие ключи AI SDK игнорирует.
+          ? // Options key is per-provider; AI SDK ignores unrelated keys.
             { providerOptions: { deepseek: { reasoningEffort: reasoning === "medium" ? "high" : reasoning }, openai: { reasoningEffort: reasoning } } }
           : {}),
         maxRetries: 0,
@@ -118,7 +118,7 @@ export class AiSdkModelPort implements ModelPort {
       if (streamError) throw streamError;
       const toolCalls: ToolCallRequest[] = (await result.toolCalls).map((c) => ({
         id: c.toolCallId,
-        // Имя, которого модели не давали, передаётся как есть: цикл отклонит такой вызов проверкой по спеке.
+        // A tool name not provided to the model is passed through as-is: the loop will reject it via spec validation.
         tool: names.key(c.toolName) ?? c.toolName,
         input: c.input,
       }));

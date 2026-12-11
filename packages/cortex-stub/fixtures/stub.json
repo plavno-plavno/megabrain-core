@@ -88,7 +88,7 @@
           "limits": {
             "maxSteps": 30,
             "maxTokens": 200000,
-            "timeout": "10m"
+            "timeout": "15m"
           },
           "capabilities": {
             "canCreateWatch": true,
@@ -206,6 +206,56 @@
           }
         }
       }
+    },
+    "page-builder": {
+      "status": "active",
+      "origin": "platform",
+      "kind": "system",
+      "title": "Конструктор страниц",
+      "description": "Системный агент платформы: генерирует и проверяет автономные HTML-страницы (отчёты, презентации, дашборды, диаграммы, дорожные карты, сравнения, спецификации).",
+      "currentVersion": 1,
+      "versions": {
+        "1": {
+          "id": "page-builder",
+          "version": 1,
+          "owner": {
+            "tenant": "acme",
+            "createdBy": "platform"
+          },
+          "model": {
+            "provider": "deepseek",
+            "id": "deepseek-chat"
+          },
+          "instructions": "blob://specs/page-builder/1/instructions.md",
+          "skills": [
+            { "name": "page-report", "description": "Аналитические и исследовательские отчёты, сводки, разборы инцидентов", "ref": "blob://specs/page-builder/1/skills/page-report.md" },
+            { "name": "page-presentation", "description": "Интерактивные презентации 16:9 с клавиатурной навигацией и заметками докладчика", "ref": "blob://specs/page-builder/1/skills/page-presentation.md" },
+            { "name": "page-analytics", "description": "Аналитические дашборды и исследователи данных с живыми фильтрами и ECharts SVG", "ref": "blob://specs/page-builder/1/skills/page-analytics.md" },
+            { "name": "page-diagrams", "description": "SVG-блок-схемы, диаграммы последовательностей, состояний и архитектуры", "ref": "blob://specs/page-builder/1/skills/page-diagrams.md" },
+            { "name": "page-timeline", "description": "Дорожные карты, диаграммы Ганта и хронологии событий", "ref": "blob://specs/page-builder/1/skills/page-timeline.md" },
+            { "name": "page-comparison", "description": "Взвешенные матрицы сравнения с локальной автонормализацией весов", "ref": "blob://specs/page-builder/1/skills/page-comparison.md" },
+            { "name": "page-spec", "description": "Технические спецификации, RFC и планы реализации", "ref": "blob://specs/page-builder/1/skills/page-spec.md" }
+          ],
+          "tools": [
+            { "ref": "registry:page.write_files@1", "approval": "never" },
+            { "ref": "registry:page.load_data@1", "approval": "never" },
+            { "ref": "registry:page.build@1", "approval": "never" },
+            { "ref": "registry:page.behave@1", "approval": "never" },
+            { "ref": "registry:page.check@1", "approval": "never" },
+            { "ref": "registry:page.review@1", "approval": "never" },
+            { "ref": "registry:page.snapshot@1", "approval": "never" }
+          ],
+          "capabilities": {
+            "canCreateWatch": false,
+            "canRunAgents": []
+          },
+          "limits": {
+            "maxSteps": 80,
+            "maxTokens": 4000000,
+            "timeout": "15m"
+          }
+        }
+      }
     }
   },
   "toolRisk": {
@@ -216,7 +266,15 @@
     "mcp:erp/stock.get": "read",
     "mcp:erp/items.search": "read",
     "mcp:erp/po.create": "irreversible",
-    "space.delete@1": "irreversible"
+    "space.delete@1": "irreversible",
+    "page.create@1": "read",
+    "page.write_files@1": "read",
+    "page.load_data@1": "read",
+    "page.build@1": "read",
+    "page.behave@1": "read",
+    "page.check@1": "read",
+    "page.review@1": "read",
+    "page.snapshot@1": "read"
   },
   "approvalByRisk": {
     "read": "never",

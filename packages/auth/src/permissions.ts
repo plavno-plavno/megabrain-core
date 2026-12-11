@@ -2,7 +2,7 @@ import { toolsHash, type CapabilityTokenClaims, type GrantedTool, type Authorize
 import { CortexRefusedError, CortexUnavailableError, type CortexClient } from "./cortex-client.js";
 import type { TokenVerifier } from "./verifier.js";
 
-/** Права запуска в развёрнутом виде: проверка вызова одинакова для перечня и хэша. */
+/** Expanded run permissions: call verification is identical for explicit lists and hashes. */
 export class RunGrant {
   readonly tools: ReadonlyMap<string, GrantedTool>;
   constructor(
@@ -27,8 +27,8 @@ export class RunGrant {
 }
 
 /**
- * Запрос прав заново для harness'а по его прежнему токену. Только для `harness/{tenant}/{user}`: у harness'а нет
- * родителя, поэтому новый запрос не шире прежнего. Подпись не проверяется — значения перепроверяет cortex.
+ * Re-requesting permissions for a harness using its previous token. Only for `harness/{tenant}/{user}`: a harness
+ * has no parent, so the new request is no broader than the previous one. Signature is not verified — cortex re-validates values.
  */
 function harnessRequest(runId: string, token: string): AuthorizeRunRequest | undefined {
   let c: { sub?: unknown; tenant?: unknown; run_id?: unknown; agent?: { id?: unknown; version?: unknown } };
@@ -42,7 +42,7 @@ function harnessRequest(runId: string, token: string): AuthorizeRunRequest | und
   return { runId, userId: c.sub, agentId: c.agent.id, version: c.agent.version };
 }
 
-/** Права запуска отозваны cortex: запуск должен прекратить вызовы инструментов и завершиться с причиной. */
+/** Run permissions revoked by cortex: the run must stop calling tools and terminate with the reason. */
 export class RunRevokedError extends Error {
   constructor(
     readonly runId: string,
@@ -53,7 +53,7 @@ export class RunRevokedError extends Error {
   }
 }
 
-/** Набор прав по хэшу не совпал с токеном: вызовы отклоняются, расхождение фиксируется. */
+/** Permission set by hash did not match the token: calls are rejected and the mismatch is recorded. */
 export class PermissionsMismatchError extends Error {
   constructor(
     readonly runId: string,
@@ -65,7 +65,7 @@ export class PermissionsMismatchError extends Error {
   }
 }
 
-/** Где хранится актуальный токен запуска. Общий для воркеров (Redis) или в памяти (тесты, один процесс). */
+/** Where the current run token is stored. Shared across workers (Redis) or in-memory (tests, single process). */
 export interface TokenStore {
   get(runId: string): Promise<string | undefined>;
   set(runId: string, token: string, ttlMs: number): Promise<void>;
@@ -89,22 +89,22 @@ export interface PermissionCacheOptions {
   readonly cortex: CortexClient;
   readonly verifier: TokenVerifier;
   readonly store?: TokenStore;
-  /** За сколько до истечения продлевать токен, мс. */
+  /** How far before expiration to renew the token, ms. */
   readonly renewMarginMs?: number;
   readonly now?: () => number;
-  /** Вызывается при расхождении хэша — для журнала и событий. */
+  /** Called on hash mismatch — for logging and events. */
   readonly onMismatch?: (err: PermissionsMismatchError) => void;
 }
 
 /**
- * Кэш полномочий воркера (design, решение 8): токены не попадают в историю workflow; activity берёт актуальный
- * токен отсюда, кэш продлевает его у cortex до истечения и применяет суженные права.
+ * Worker permission cache (design, decision 8): tokens are excluded from workflow history; activities read
+ * the current token from here, while the cache renews it with cortex before expiration and applies narrowed permissions.
  */
 export class PermissionCache {
   private readonly store: TokenStore;
   private readonly renewMarginMs: number;
   private readonly now: () => number;
-  /** Наборы прав по хэшу (спека `run-authorization`, «Набор прав перечнем или хэшем»). */
+  /** Permission sets by hash (`run-authorization` spec, "Permission set as list or hash"). */
   private readonly byHash = new Map<string, GrantedTool[]>();
   private readonly inflight = new Map<string, Promise<RunGrant>>();
 
@@ -115,8 +115,8 @@ export class PermissionCache {
   }
 
   /**
-   * Получает токен при старте запуска (спека «Токен полномочий на запуск»). Отказ cortex — `CortexRefusedError`,
-   * недоступность — `CortexUnavailableError`; в обоих случаях запуск не стартует.
+   * Acquires the token at run start ("Run authorization token" spec). Cortex refusal throws `CortexRefusedError`,
+   * unavailability throws `CortexUnavailableError`; in both cases the run does not start.
    */
   async authorize(req: AuthorizeRunRequest): Promise<RunGrant> {
     const { token } = await this.opts.cortex.authorizeRun(req);
@@ -125,7 +125,7 @@ export class PermissionCache {
     return grant;
   }
 
-  /** Актуальные права запуска; продлевает токен, если он близок к истечению. */
+  /** Current run permissions; renews the token if it is close to expiration. */
   async get(runId: string): Promise<RunGrant> {
     const pending = this.inflight.get(runId);
     if (pending) return pending;
@@ -134,7 +134,7 @@ export class PermissionCache {
     return p;
   }
 
-  /** Полномочия для новой версии агента в точке Continue-As-New (спека `agent-spec`). */
+  /** Permissions for the new agent version at Continue-As-New (`agent-spec` spec). */
   async upgrade(runId: string, version: number): Promise<RunGrant> {
     const current = await this.get(runId);
     const { token } = await this.opts.cortex.upgradeRun(runId, current.token, version);
@@ -143,7 +143,7 @@ export class PermissionCache {
     return grant;
   }
 
-  /** Принудительный пересчёт прав — по событию отзыва (`user.roles_changed`, `connection.closed`). */
+  /** Forced permission recalculation — triggered on revocation events (`user.roles_changed`, `connection.closed`). */
   async refresh(runId: string): Promise<RunGrant> {
     const token = await this.store.get(runId);
     if (!token) throw new RunRevokedError(runId, "unknown_run");
@@ -161,7 +161,7 @@ export class PermissionCache {
     try {
       claims = await this.opts.verifier.verifyCapability(token);
     } catch {
-      claims = undefined; // истёк — нужно продление
+      claims = undefined; // expired — renewal needed
     }
     if (claims && claims.exp * 1000 - this.now() > this.renewMarginMs) {
       return new RunGrant(token, claims, await this.resolveTools(claims));
@@ -176,8 +176,8 @@ export class PermissionCache {
       await this.remember(grant);
       return grant;
     } catch (e) {
-      // Личный агент долго простаивал: токен истёк дольше, чем cortex продлевает. Права запрашиваются заново
-      // тем же путём, что при старте: cortex снова проверяет пользователя, агента и версию.
+      // Personal agent was idle too long: the token expired past cortex's renewal window. Permissions are re-requested
+      // via the same startup path: cortex re-validates the user, agent, and version.
       const again = e instanceof CortexRefusedError && e.status === 401 ? harnessRequest(runId, token) : undefined;
       if (again) {
         try {
@@ -194,7 +194,7 @@ export class PermissionCache {
         await this.store.delete(runId);
         throw new RunRevokedError(runId, e.code);
       }
-      // Cortex кратко недоступен: пока текущий токен действует, работаем по нему (спека «Продление токена»).
+      // Cortex is briefly unavailable: while the current token is valid, keep using it ("Token renewal" spec).
       if (e instanceof CortexUnavailableError && current && current.exp * 1000 > this.now()) {
         return new RunGrant(token, current, await this.resolveTools(current));
       }

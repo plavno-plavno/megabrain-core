@@ -9,20 +9,20 @@ export const RUN_REVOKED_ERROR_TYPE = "RunRevoked";
 
 export interface ToolActivityDeps {
   readonly handlers: readonly ToolHandler[];
-  /** Сверка вызова с токеном полномочий (спека `run-authorization`, «Локальная проверка токена»). */
+  /** Verifying a call against the authorization token (spec `run-authorization`, "Local token verification"). */
   readonly permissions: Pick<PermissionCache, "get">;
   readonly blobs: BlobStore;
-  /** Результат больше порога (байт JSON) уходит в хранилище (design, решение 13: 64 КБ). */
+  /** Result exceeding the threshold (JSON bytes) is offloaded to storage (design, decision 13: 64 KB). */
   readonly largeResultBytes?: number;
-  /** Длина выжимки крупного результата, символов. */
+  /** Summary length for a large result, in characters. */
   readonly summaryChars?: number;
-  /** Секреты, которые нельзя вернуть модели: значения вырезаются из результата и ошибок. */
+  /** Secrets that must not be returned to the model: values are redacted from results and errors. */
   readonly secrets?: () => readonly string[];
 }
 
 /**
- * Activity исполнения инструмента. Регистрируется на воркерах каждой очереди своего класса;
- * какую очередь выбрать, решает workflow по `routeTool`.
+ * Tool execution activity. Registered on workers of each queue in its class;
+ * the workflow decides which queue to pick via `routeTool`.
  */
 export function createToolActivities(deps: ToolActivityDeps) {
   const byName = new Map(deps.handlers.map((h) => [h.name, h]));
@@ -43,7 +43,7 @@ export function createToolActivities(deps: ToolActivityDeps) {
       const handler = handlerFor(input.tool);
       if (!route || !handler) return { ok: false, error: { code: "tool_unavailable", message: `tool ${input.tool} is not available` } };
 
-      // Инструменты реестра и подключений разрешает только токен полномочий запуска.
+      // Registry and connection tools are authorized only by the run's authorization token.
       if (route.source === "registry" || route.source === "mcp") {
         try {
           const grant = await deps.permissions.get(input.runId);
@@ -54,7 +54,7 @@ export function createToolActivities(deps: ToolActivityDeps) {
           if (e instanceof RunRevokedError) {
             throw ApplicationFailure.create({ type: RUN_REVOKED_ERROR_TYPE, message: e.message, nonRetryable: true });
           }
-          if (e instanceof CortexUnavailableError) throw e; // повтор по политике activity
+          if (e instanceof CortexUnavailableError) throw e; // retry per activity policy
           throw e;
         }
       }
@@ -70,6 +70,9 @@ export function createToolActivities(deps: ToolActivityDeps) {
           userId: input.userId,
           agentId: input.agentId,
           ...(input.deviceId ? { deviceId: input.deviceId } : {}),
+          ...(input.spaceId ? { spaceId: input.spaceId } : {}),
+          ...(input.threadId ? { threadId: input.threadId } : {}),
+          ...(input.streamKey ? { streamKey: input.streamKey } : {}),
           signal: ctx.cancellationSignal,
           heartbeat: (d) => ctx.heartbeat(d),
         });
@@ -83,7 +86,7 @@ export function createToolActivities(deps: ToolActivityDeps) {
           return { ok: false, error: { code: e.code, message: redactSecrets(e.message, secrets) } };
         }
         if (e instanceof ApplicationFailure || e instanceof CompleteAsyncError) throw e;
-        // Временный сбой: activity повторится по своей политике. Текст ошибки — без секретов.
+        // Transient failure: the activity will retry per its policy. Error message has no secrets.
         throw ApplicationFailure.create({
           type: "ToolFailure",
           message: redactSecrets(e instanceof Error ? e.message : String(e), secrets),

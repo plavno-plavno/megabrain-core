@@ -1,5 +1,5 @@
-// Пилот 2.1: tool calling и стриминг DeepSeek через AI SDK (риск 2). Отчёт — docs/pilot/deepseek.md.
-// Запуск: node --env-file=../../.env.local --experimental-strip-types scripts/pilot-deepseek.ts [модель]
+// Pilot 2.1: DeepSeek tool calling and streaming via AI SDK (risk 2). Report: docs/pilot/deepseek.md.
+// Run: node --env-file=../../.env.local --experimental-strip-types scripts/pilot-deepseek.ts [model]
 import { createDeepSeek } from "@ai-sdk/deepseek";
 import { generateText, jsonSchema, streamText, tool, type ToolSet } from "ai";
 
@@ -9,7 +9,7 @@ const deepseek = createDeepSeek({ apiKey, baseURL: `${process.env.DEEPSEEK_BASE_
 const modelId = process.argv[2] ?? "deepseek-flash";
 const model = deepseek(modelId);
 
-// Инструменты без execute: модель только просит вызов, как в нашем цикле (design, решение 2).
+// Tools without execute: the model only requests calls, matching our loop (design, decision 2).
 const tools: ToolSet = {
   "erp_stock_get": tool({
     description: "Остаток позиции на складе по артикулу",

@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// Команды процедуры выката (docs/runbook/deploy.md):
-//   rollout status   <deployment> <buildId>   — сколько идущих workflow закреплено за версией
-//   rollout current  <deployment> <buildId>   — сделать версию текущей (дождавшись её воркеров)
-//   rollout wake     <deployment> <buildId>   — пакетный «будильник» всем идущим workflow версии
-//   rollout drain    <deployment> <buildId>   — будильник и ожидание, пока на версии не останется workflow
+// Rollout procedure commands (docs/runbook/deploy.md):
+//   rollout status   <deployment> <buildId>   — how many running workflows are pinned to the version
+//   rollout current  <deployment> <buildId>   — set the version as current (after waiting for its workers)
+//   rollout wake     <deployment> <buildId>   — batch "wake-up" to all running workflows of the version
+//   rollout drain    <deployment> <buildId>   — wake-up and wait until no workflows remain on the version
 import { setTimeout as delay } from "node:timers/promises";
 import { Client, Connection } from "@temporalio/client";
 import {

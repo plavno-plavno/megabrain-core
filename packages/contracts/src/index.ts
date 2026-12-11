@@ -1,4 +1,4 @@
-/** Контракты megabrain-core: протокол клиент↔шлюз, локальные инструменты, AgentSpec, события, API Space. */
+/** megabrain-core contracts: client↔gateway protocol, local tools, AgentSpec, events, Space API. */
 export const PACKAGE_NAME = "@megabrain/contracts";
 
 export * from "./protocol.js";

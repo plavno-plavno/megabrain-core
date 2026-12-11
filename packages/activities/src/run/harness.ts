@@ -16,34 +16,34 @@ export interface HarnessStarterDeps {
 }
 
 /**
- * Запуск harness'а пользователя (спека `harness`, «Один harness на пользователя»): ровно один workflow
- * `harness/{tenant}/{user}`; повторный запуск возвращает существующий. Токен полномочий — до старта workflow.
+ * Starts the user's harness (spec `harness`, "One harness per user"): strictly one workflow
+ * `harness/{tenant}/{user}`; a repeated start returns the existing one. Capability token is issued before workflow start.
  */
 export async function ensureHarness(deps: HarnessStarterDeps, tenant: string, userId: string): Promise<{ workflowId: string; started: boolean }> {
   const workflowId = harnessId(tenant, userId);
   try {
     const d = await deps.client.workflow.getHandle(workflowId).describe();
     if (d.status.name === "RUNNING") {
-      // Harness идёт, но его токен потерян (например, очищено хранилище токенов): права выдаются заново,
-      // иначе шлюз и инструменты не могут действовать от его имени. Отказ cortex здесь не скрывается.
+      // Harness is running, but its token is lost (e.g. token store was cleared): re-issue permissions,
+      // otherwise the gateway and tools cannot act on its behalf. Cortex failures are not suppressed here.
       if (!(await deps.permissions.get(workflowId).then(() => true, () => false))) {
-        // Версия — та, на которой harness работает сейчас (из его снимка), иначе действующая.
+        // Version is the one the harness is currently running on (from its snapshot), otherwise the active one.
         const snap = await deps.client.workflow
           .getHandle(workflowId)
           .query<{ agent?: { version?: number } }>("snapshot")
           .catch(() => undefined);
         const version = snap?.agent?.version ?? (await deps.cortex.getAgent(HARNESS_AGENT_ID)).currentVersion;
         if (version === null || version === undefined) throw new Error("harness agent has no published version");
-        await deps.permissions.authorize({ runId: workflowId, userId, agentId: HARNESS_AGENT_ID, version });
+        await deps.permissions.authorize({ runId: workflowId, userId, agentId: HARNESS_AGENT_ID, version, clientFacing: true });
       }
       return { workflowId, started: false };
     }
   } catch {
-    // нет такого workflow — запускаем
+    // no such workflow — start it
   }
   const agent = await deps.cortex.getAgent(HARNESS_AGENT_ID);
   if (agent.currentVersion === null) throw new Error("harness agent has no published version");
-  await deps.permissions.authorize({ runId: workflowId, userId, agentId: HARNESS_AGENT_ID, version: agent.currentVersion });
+  await deps.permissions.authorize({ runId: workflowId, userId, agentId: HARNESS_AGENT_ID, version: agent.currentVersion, clientFacing: true });
   try {
     await deps.client.workflow.start("agentWorkflow", {
       taskQueue: deps.harnessTaskQueue,
@@ -65,10 +65,10 @@ export async function ensureHarness(deps: HarnessStarterDeps, tenant: string, us
   }
 }
 
-/** Создание пространства в Space-сервисе (`POST /v1/spaces`), идемпотентно. */
+/** Creates a space in the Space service (`POST /v1/spaces`), idempotent. */
 export type CreateSpace = (tenant: string, userId: string, quotas?: { spaceBytes: number }) => Promise<{ created: boolean }>;
 
-/** Activity workflow подготовки пользователя (design, решение 15). */
+/** Activities for the user provisioning workflow (design, decision 15). */
 export function createProvisioningActivities(deps: HarnessStarterDeps & { createSpace: CreateSpace }) {
   return {
     async createUserSpace(input: { tenant: string; userId: string; quotas?: { spaceBytes: number } }): Promise<{ created: boolean }> {

@@ -7,7 +7,7 @@ import { buildStubServer, type StubState } from "./server.js";
 export interface RunningStub {
   readonly baseUrl: string;
   readonly technicalToken: string;
-  /** Параметры `CortexClient` для этой заглушки: адрес и токен технической учётки. */
+  /** `CortexClient` parameters for this stub: address and service account token. */
   readonly clientOptions: { readonly baseUrl: string; readonly technicalToken: string };
   readonly config: StubConfig;
   readonly state: StubState;
@@ -15,7 +15,7 @@ export interface RunningStub {
   close(): Promise<void>;
 }
 
-/** Поднимает заглушку на свободном порту с данными из `fixtures/stub.json` — для тестов. */
+/** Starts the stub on a free port with data from `fixtures/stub.json` — for tests. */
 export async function startStub(overrides?: (config: StubConfig) => void, now?: () => number): Promise<RunningStub> {
   const config = await loadStubConfig(fileURLToPath(new URL("../fixtures/stub.json", import.meta.url)));
   overrides?.(config);

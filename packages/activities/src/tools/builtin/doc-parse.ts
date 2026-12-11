@@ -3,7 +3,7 @@ import { extractText, getDocumentProxy } from "unpdf";
 import { z } from "zod";
 import { ToolError, type ToolCallContext, type ToolHandler } from "../types.js";
 
-/** Откуда взять документ: ссылка хранилища платформы или файл пространства пользователя. */
+/** Where to fetch the document: platform storage reference or user space file. */
 export const DocParseInput = z.union([
   z.object({ ref: z.string().regex(/^blob:\/\//) }),
   z.object({ path: z.string().min(1) }),
@@ -16,7 +16,7 @@ export interface DocumentBytes {
   readonly mediaType?: string;
 }
 
-/** Получение байтов документа; путь пространства разрешает Space-сервис с правами запуска. */
+/** Fetches document bytes; space paths are resolved by the Space service with run permissions. */
 export type DocumentSource = (input: DocParseInput, ctx: ToolCallContext) => Promise<DocumentBytes>;
 
 export interface DocParseResult {
@@ -34,7 +34,7 @@ function startsWith(bytes: Uint8Array, magic: readonly number[]): boolean {
   return magic.every((b, i) => bytes[i] === b);
 }
 
-/** Встроенный инструмент `doc.parse` в очереди `docs` (задача 6.5): текст из PDF, DOCX и текстовых файлов. */
+/** Built-in `doc.parse` tool on the `docs` queue (task 6.5): extracts text from PDF, DOCX, and plain-text files. */
 export function docParseTool(source: DocumentSource, opts: { maxChars?: number } = {}): ToolHandler {
   const maxChars = opts.maxChars ?? 500_000;
   return {
@@ -69,7 +69,7 @@ export function docParseTool(source: DocumentSource, opts: { maxChars?: number }
   };
 }
 
-/** Источник документов из хранилища платформы (`blob://`). */
+/** Document source from platform storage (`blob://`). */
 export function blobDocumentSource(blobs: { getBytes(ref: string): Promise<Uint8Array> }): DocumentSource {
   return async (input) => {
     if (!("ref" in input)) throw new ToolError("unsupported_source", "space paths need the Space service");

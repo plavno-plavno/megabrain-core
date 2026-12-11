@@ -4,7 +4,7 @@ import { routeTool } from "@megabrain/contracts";
 import { deviceTools } from "./device.js";
 import { ToolError, type ToolCallContext } from "./types.js";
 
-// Задача 10.3: только инструменты этапа 1 и только harness владельца.
+// Task 10.3: stage 1 tools only and owner's harness only.
 const presence = { get: async () => ({ deviceId: "dev-1", capabilities: ["fs.read"], roots: [], gatewayId: "g", connectionId: "c", updatedAt: 0 }) } as unknown as PresenceRegistry;
 const bridge = { dispatch: async () => undefined } as unknown as DeviceBridge;
 const ctx = (over: Partial<ToolCallContext> = {}): ToolCallContext => ({

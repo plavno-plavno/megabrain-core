@@ -1,5 +1,5 @@
-// Пилот 2.2: ModelPort на настоящем DeepSeek — стрим, отмена посреди ответа, классификация ошибки ключа.
-// Запуск: node --env-file=../../.env.local --experimental-strip-types scripts/pilot-model-port.ts
+// Pilot 2.2: ModelPort against real DeepSeek — streaming, mid-response cancellation, key error classification.
+// Run: node --env-file=../../.env.local --experimental-strip-types scripts/pilot-model-port.ts
 import { createDeepSeek } from "@ai-sdk/deepseek";
 import { AiSdkModelPort } from "../dist/model/ai-sdk.js";
 import { ModelError } from "../dist/model/port.js";
@@ -9,7 +9,7 @@ const good = createDeepSeek({ apiKey: process.env.DEEPSEEK_API_KEY as string, ba
 const bad = createDeepSeek({ apiKey: "sk-invalid", baseURL });
 const req = { model: { provider: "deepseek", id: "deepseek-flash", reasoning: "low" as const }, messages: [{ role: "user" as const, content: "Перечисли по одному в строке 40 городов Европы с их странами." }], tools: [] };
 
-// 1. Полный стрим.
+// 1. Full stream.
 {
   const t0 = performance.now();
   let first = 0;
@@ -22,7 +22,7 @@ const req = { model: { provider: "deepseek", id: "deepseek-flash", reasoning: "l
   });
   console.log(`stream: ${deltas} deltas, first ${Math.round(first)} ms, total ${Math.round(performance.now() - t0)} ms, finish ${r.finishReason}, usage ${JSON.stringify(r.usage)}`);
 }
-// 2. Отмена посреди ответа.
+// 2. Mid-response cancellation.
 {
   const ac = new AbortController();
   let deltas = 0;
@@ -37,7 +37,7 @@ const req = { model: { provider: "deepseek", id: "deepseek-flash", reasoning: "l
     console.log(`cancel: rejected after ${Math.round(performance.now() - t0 - 1500)} ms with "${(e as Error).message}", deltas ${after}, deltas after abort ${deltas - after}`);
   }
 }
-// 3. Неверный ключ.
+// 3. Invalid key.
 try {
   await new AiSdkModelPort((m) => bad(m.id)).call(req);
 } catch (e) {

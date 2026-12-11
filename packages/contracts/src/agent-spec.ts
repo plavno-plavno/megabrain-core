@@ -1,15 +1,15 @@
 /**
- * Схема AgentSpec (спека `agent-spec`; концепт 6.2; design, решение 9).
- * Core владеет схемой и структурной проверкой, cortex — хранением, версиями и проверкой по правам.
- * Согласование задаётся полем `approval` по модели eve вместо списка `needsApproval` концепта.
+ * AgentSpec schema (`agent-spec` spec; concept 6.2; design, decision 9).
+ * Core owns the schema and structural validation; cortex owns storage, versioning, and permission checks.
+ * Approval is configured via the eve-model `approval` field instead of the concept's `needsApproval` list.
  */
 import { z } from "zod";
 import { ApprovalPolicy } from "./approval.js";
 
 const name = z.string().regex(/^[a-z0-9][a-z0-9._-]{0,99}$/, "lowercase name: a-z, 0-9, '.', '_', '-'");
-/** Ссылка на объект во внешнем хранилище платформы. */
+/** Reference to an object in external platform storage. */
 export const BlobRef = z.string().regex(/^blob:\/\/\S+$/, "must be a blob:// reference");
-/** Длительность: целое число и единица `ms`, `s`, `m`, `h`, `d`. */
+/** Duration: integer followed by unit `ms`, `s`, `m`, `h`, `d`. */
 export const Duration = z.string().regex(/^[1-9]\d*(ms|s|m|h|d)$/, "duration like 30s, 15m, 2h, 7d");
 
 const DURATION_MS = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 } as const;
@@ -19,19 +19,19 @@ export function durationToMs(value: string): number {
   return Number(m[1]) * DURATION_MS[m[2] as keyof typeof DURATION_MS];
 }
 
-/** Встроенный инструмент реестра: `registry:{имя}@{версия}`. */
+/** Built-in registry tool: `registry:{name}@{version}`. */
 export const RegistryToolRef = z.object({
   ref: z.string().regex(/^registry:[a-z0-9][a-z0-9._-]*@[1-9]\d*$/, "must be registry:{name}@{version}"),
   approval: ApprovalPolicy.optional(),
 });
 
-/** Разрешённый инструмент MCP-подключения: имя или имя с политикой согласования. */
+/** Allowed MCP connection tool: name, or name with an approval policy. */
 export const McpAllowedTool = z.union([
   z.string().min(1).max(200),
   z.object({ name: z.string().min(1).max(200), approval: ApprovalPolicy.optional() }),
 ]);
 
-/** MCP-подключение: `mcp:{подключение}` со списком разрешённых инструментов. */
+/** MCP connection: `mcp:{connection}` with a list of allowed tools. */
 export const McpToolRef = z.object({
   ref: z.string().regex(/^mcp:[a-z0-9][a-z0-9._-]*$/, "must be mcp:{connection}"),
   allow: z.array(McpAllowedTool).min(1).max(500),
@@ -74,15 +74,15 @@ export type AgentSpec = z.infer<typeof AgentSpec>;
 export type AgentSpecInput = z.input<typeof AgentSpec>;
 export type ToolRef = z.infer<typeof ToolRef>;
 
-/** Инструмент спеки в развёрнутом виде: полное имя и действующая по спеке политика (без поля — `never`). */
+/** Expanded spec tool: full name and effective spec policy (defaults to `never` if omitted). */
 export interface SpecTool {
-  /** `web.fetch@1` для встроенных, `mcp:erp/po.create` для инструментов подключений. */
+  /** `web.fetch@1` for built-in tools, `mcp:erp/po.create` for connection tools. */
   readonly key: string;
   readonly source: "registry" | "mcp";
   readonly approval: ApprovalPolicy;
 }
 
-/** Разворачивает ссылки спеки в список инструментов с политиками. */
+/** Expands spec references into a list of tools with their policies. */
 export function specTools(spec: AgentSpec): SpecTool[] {
   const out: SpecTool[] = [];
   for (const t of spec.tools) {
@@ -108,7 +108,7 @@ export type ParseAgentSpecResult =
   | { readonly ok: true; readonly spec: AgentSpec }
   | { readonly ok: false; readonly errors: readonly AgentSpecError[] };
 
-/** Структурная проверка спеки; ошибки называют поле (спека `agent-spec`, «Спека не проходит схему»). */
+/** Structural spec validation; errors identify the field (`agent-spec` spec, "Spec fails schema"). */
 export function parseAgentSpec(data: unknown): ParseAgentSpecResult {
   const res = AgentSpec.safeParse(data);
   if (res.success) return { ok: true, spec: res.data };
@@ -118,7 +118,7 @@ export function parseAgentSpec(data: unknown): ParseAgentSpecResult {
   };
 }
 
-/** Пример спеки из концепта 6.2, переписанный на `approval` по модели eve. */
+/** Example spec from concept 6.2, rewritten to use eve-model `approval`. */
 export const EXAMPLE_AGENT_SPEC: AgentSpecInput = {
   id: "supplier-monitor",
   version: 7,

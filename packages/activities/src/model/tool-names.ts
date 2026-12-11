@@ -1,6 +1,6 @@
 /**
- * Имена инструментов для провайдера. Ключи платформы содержат `:`, `/`, `.`, `@`, а провайдеры допускают
- * только `[a-zA-Z0-9_-]{1,64}`. Перевод однозначный: в таблице хранится соответствие в обе стороны.
+ * Tool names for the provider. Platform keys contain `:`, `/`, `.`, `@`, whereas providers allow
+ * only `[a-zA-Z0-9_-]{1,64}`. Mapping is bijective: bidirectional lookup is stored in a table.
  */
 export class ToolNameMap {
   private readonly toProvider = new Map<string, string>();
@@ -23,7 +23,7 @@ export class ToolNameMap {
     return n;
   }
 
-  /** Ключ платформы по имени от модели; `undefined` — модель назвала инструмент, которого ей не давали. */
+  /** Platform key for a provider-returned tool name; `undefined` if the model named a tool it was not given. */
   key(providerName: string): string | undefined {
     return this.toKey.get(providerName);
   }

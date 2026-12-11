@@ -1,6 +1,6 @@
 #!/bin/sh
-# Создаёт базы temporal и temporal_visibility и применяет схемы версии сервера.
-# Postgres 12+ даёт Advanced Visibility без Elasticsearch.
+# Creates temporal and temporal_visibility databases and applies schemas for the server version.
+# Postgres 12+ provides Advanced Visibility without Elasticsearch.
 set -eu
 TOOL="temporal-sql-tool --plugin postgres12 --ep ${POSTGRES_SEEDS} -u ${POSTGRES_USER} -p ${DB_PORT}"
 for db in temporal temporal_visibility; do

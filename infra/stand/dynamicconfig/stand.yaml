@@ -1,13 +1,13 @@
-# Динамическая конфигурация сервера Temporal для локального стенда.
+# Dynamic configuration of the Temporal server for the local stand.
 limit.maxIDLength:
   - value: 255
     constraints: {}
-# Только для стенда: поисковые атрибуты видны сразу после регистрации.
+# Stand only: search attributes are visible immediately after registration.
 system.forceSearchAttributesCacheRefreshOnRead:
   - value: true
     constraints: {}
-# Только для стенда: обновление атрибутов на каждом чтении множит запросы к Postgres; без запаса
-# большие выборки видимости (уборка после нагрузки, события на весь клиент) упираются в лимит QPS.
+# Stand only: refreshing attributes on every read multiplies Postgres queries; without headroom,
+# large visibility queries (post-load cleanup, client-wide events) hit the QPS limit.
 frontend.persistenceMaxQPS:
   - value: 20000
     constraints: {}

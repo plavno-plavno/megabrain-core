@@ -7,7 +7,7 @@ export interface CreateWorkflowWorkerOptions {
   readonly namespace: string;
   readonly role: WorkerRole;
   readonly buildId: string;
-  /** Переопределения для тестов: другое имя развёртывания или очередь. */
+  /** Test overrides: alternate deployment name or queue. */
   readonly deploymentName?: string;
   readonly taskQueue?: string;
   readonly workflowsPath?: string;
@@ -15,8 +15,8 @@ export interface CreateWorkflowWorkerOptions {
 }
 
 /**
- * Создаёт воркер workflow с включённым Worker Versioning. `defaultVersioningBehavior` обязателен:
- * SDK 1.27 без него падает при старте (пример в документации Temporal его пропускает).
+ * Creates a workflow worker with Worker Versioning enabled. `defaultVersioningBehavior` is required:
+ * SDK 1.27 crashes at startup without it (the Temporal docs example omits it).
  */
 export async function createWorkflowWorker(opts: CreateWorkflowWorkerOptions): Promise<Worker> {
   const spec = DEPLOYMENTS[opts.role];

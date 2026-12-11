@@ -3,8 +3,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { callTools, createAgentTestEnv, reply, runInput, tool, type AgentTestEnv } from "../testing/agent-env.js";
 import { decideApprovalUpdate, snapshotQuery, userMessageSignal } from "./messages.js";
 
-// Задачи 7.5, 5.3, 5.3a: перенос состояния через Continue-As-New, закрепление версии агента,
-// переход на новую версию только с полномочиями на неё. Порог Continue-As-New на тестовом сервере занижен.
+// Tasks 7.5, 5.3, 5.3a: state carryover via Continue-As-New, agent version pinning,
+// upgrading to a new version only with permissions for it. Continue-As-New threshold is lowered on the test server.
 async function until(fn: () => boolean | Promise<boolean>, ms = 30_000): Promise<void> {
   const deadline = Date.now() + ms;
   for (;;) {
@@ -60,7 +60,7 @@ describe("agent-workflow: Длинный диалог", () => {
         await until(() => t.published.filter((e) => e.type === "assistant.message" && e.responseId.startsWith(workflowId)).length >= i);
       }
       expect(t.transcripts.size).toBeGreaterThan(0);
-      // Новый отрезок сначала загружает диалог из хранилища.
+      // The new run segment first loads the conversation from storage.
       await until(async () => (await t.env.client.workflow.getHandle(workflowId).query(snapshotQuery)).messages.some((m) => m.role === "user" && m.content === big));
     } finally {
       await t.env.client.workflow.getHandle(workflowId).terminate().catch(() => undefined);
@@ -86,7 +86,7 @@ describe("agent-workflow: Перенос при ожидающем соглас�
       await handle.signal(userMessageSignal, { clientMessageId: "m0", text: "создай заказ" });
       await until(() => t.published.some((e) => e.type === "approval.request"));
       const req = t.published.find((e) => e.type === "approval.request") as { requestId: string };
-      // Пока ждём решения, сигналы раздувают историю — сервер предлагает перенос.
+      // While waiting for a decision, signals bloat the history — the server suggests Continue-As-New.
       for (let i = 1; (await runCount(t, workflowId)) < 2 && i < 60; i += 1) {
         await handle.signal(userMessageSignal, { clientMessageId: `q${i}`, text: `в очереди ${i}` });
       }
@@ -113,7 +113,7 @@ describe("agent-spec: Смена версии агента", () => {
       currentAgentVersion: () => current,
       onPrepare: (input, setup) => {
         if (input.upgrade && refuseUpgrade) throw ApplicationFailure.nonRetryable("cortex refused version", "CortexRefused");
-        // Версия 7 разрешает stock.get, версия 8 — ещё и po.create.
+        // Version 7 allows stock.get; version 8 also allows po.create.
         return { ...setup, tools: input.version >= 8 ? [tool("mcp:erp/stock.get"), tool("mcp:erp/po.create")] : [tool("mcp:erp/stock.get")] };
       },
     });
@@ -139,7 +139,7 @@ describe("agent-spec: Смена версии агента", () => {
       }
       await until(async () => (await t.env.client.workflow.getHandle(workflowId).query(snapshotQuery)).agent.version === 8);
       expect(t.prepareCalls.some((p) => p.version === 8 && p.upgrade === true)).toBe(true);
-      // Следующий отрезок работает по спеке 8: po.create доступен модели.
+      // The next segment runs under spec 8: po.create is available to the model.
       const before = t.modelCalls.length;
       await handle.signal(userMessageSignal, { clientMessageId: `after-${Date.now()}`, text: "после перехода" });
       await until(async () => t.modelCalls.length > before);
@@ -172,7 +172,7 @@ describe("agent-spec: Смена версии агента", () => {
 });
 
 describe("agent-spec: Смена версии перед ходом harness'а", () => {
-  // Без заниженного порога Continue-As-New: перенос вызывает только смена действующей версии в cortex.
+  // Without a lowered Continue-As-New threshold: rollover is triggered only by an active version change in cortex.
   let current: number | null = 7;
   let refuse = false;
   let t: AgentTestEnv;

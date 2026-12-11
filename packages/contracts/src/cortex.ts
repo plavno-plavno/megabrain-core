@@ -1,27 +1,31 @@
 /**
- * Контракт megabrain-cortex для runtime (задача 3.4; design, решения 8, 9, 14).
+ * megabrain-cortex contract for runtime (task 3.4; design, decisions 8, 9, 14).
  *
- * Владелец контракта — cortex (`openspec/config.yaml`); здесь он записан со стороны потребителя,
- * чтобы core, заглушка cortex и настоящий cortex проверялись одними и теми же схемами и примерами.
- * Расхождения с change `stage-1-first-launch` — в `docs/contracts/cortex.md`.
+ * Contract owner is cortex (`openspec/config.yaml`); it is recorded here from the consumer side
+ * so core, the cortex stub, and real cortex are validated against the same schemas and examples.
+ * Divergences from change `stage-1-first-launch` are documented in `docs/contracts/cortex.md`.
  */
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { ApprovalPolicy } from "./approval.js";
 import { AgentSpec } from "./agent-spec.js";
+import { PAGE_BUILDER_AGENT_ID, PAGE_CREATE_TOOL_KEY, SpacePath } from "./space.js";
+import { PAGE_SYSTEM_TOOL_KEYS } from "./tool-classes.js";
+
+export { PAGE_BUILDER_AGENT_ID, PAGE_CREATE_TOOL_KEY, PAGE_SYSTEM_TOOL_KEYS };
 
 // ---------------------------------------------------------------------------------------------
-// Токены
+// Tokens
 // ---------------------------------------------------------------------------------------------
 
-/** Алгоритм подписи обоих токенов. Ключи публикуются в JWKS с `kid`. */
+/** Signing algorithm for both tokens. Keys are published in JWKS with `kid`. */
 export const TOKEN_ALG = "ES256";
-/** Разные `aud`, чтобы сессионный токен нельзя было предъявить как токен полномочий (cortex, design, решение 3). */
+/** Distinct `aud` values so a session token cannot be presented as an authorization token (cortex, design, decision 3). */
 export const SESSION_TOKEN_AUDIENCE = "megabrain-session";
 export const CAPABILITY_TOKEN_AUDIENCE = "megabrain-run";
 export const JWKS_PATH = "/.well-known/jwks.json";
 
-/** Класс риска инструмента (cortex, `tool-registry`): чтение, запись, внешняя отправка, необратимое. */
+/** Tool risk class (cortex, `tool-registry`): read, write, external send, irreversible. */
 export const RiskClass = z.enum(["read", "write", "external", "irreversible"]);
 export type RiskClass = z.infer<typeof RiskClass>;
 
@@ -32,37 +36,38 @@ const jwtTimes = {
   jti: z.string().min(1),
 };
 
-/** Сессионный токен: проверяет шлюз (спека `client-gateway`, «Аутентификация соединения»). */
+/** Session token: verified by the gateway (`client-gateway` spec, "Connection authentication"). */
 export const SessionTokenClaims = z.object({
   ...jwtTimes,
   aud: z.literal(SESSION_TOKEN_AUDIENCE),
-  /** Пользователь. */
+  /** User. */
   sub: z.string().min(1),
   tenant: z.string().min(1),
   roles: z.array(z.string().min(1)),
-  /** Версия политики клиента на момент выдачи. */
+  /** Client policy version at issuance time. */
   pv: z.number().int().nonnegative(),
-  /** Сессия cortex, к которой привязан токен. */
+  /** Cortex session to which the token is bound. */
   sid: z.string().min(1),
-  /** Зарегистрированное устройство, с которого выполнен вход (cortex, `device-registry`). */
+  /** Registered device from which the login occurred (cortex, `device-registry`). */
   device_id: z.string().min(1).optional(),
 });
 export type SessionTokenClaims = z.infer<typeof SessionTokenClaims>;
 
 /**
- * `POST /internal/v1/tools` — регистрация встроенных инструментов релизом воркеров (cortex, `tool-registry`).
- * Повтор той же пары «имя и версия» с теми же данными безопасен; другой класс очереди — конфликт `409 tool_conflict`.
+ * `POST /internal/v1/tools` — built-in tool registration by a worker release (cortex, `tool-registry`).
+ * Repeating the same "name and version" pair with identical data is safe; a different queue class returns `409 tool_conflict`.
  */
 export const ToolRegistration = z.object({
-  /** Релиз воркеров (Build ID), который регистрирует инструменты. */
+  /** Worker release (Build ID) registering the tools. */
   release: z.string().min(1).max(200),
   tools: z
     .array(
       z.object({
         name: z.string().regex(/^[a-z0-9][a-z0-9._-]*$/).max(100),
         version: z.number().int().positive(),
-        queue: z.enum(["llm", "mcp", "web-fetch", "docs", "space", "system", "device", "notify"]),
+        queue: z.enum(["llm", "mcp", "web-fetch", "docs", "space", "system", "device", "notify", "sandbox"]),
         description: z.string().max(1000).optional(),
+        systemOnly: z.boolean().optional(),
       }),
     )
     .min(1)
@@ -73,8 +78,8 @@ export const ToolRegistrationResult = z.object({ registered: z.number().int(), u
 export type ToolRegistrationResult = z.infer<typeof ToolRegistrationResult>;
 
 /**
- * Workflow подготовки пользователя (cortex `user-provisioning`; core design, решение 15). Запускает cortex
- * клиентом Temporal; код и воркер — в core. Идентификатор детерминирован: повторный старт не создаёт второго.
+ * User provisioning workflow (cortex `user-provisioning`; core design, decision 15). Started by cortex
+ * via Temporal client; code and worker live in core. Deterministic ID: re-starting does not create a duplicate.
  */
 export const PROVISION_WORKFLOW = "provisionUserWorkflow";
 export const PROVISION_TASK_QUEUE = "harness";
@@ -83,14 +88,14 @@ export const ProvisionInput = z.object({
   tenant: z.string().min(1),
   /** `user:{id}`. */
   userId: z.string().min(1),
-  /** Квоты по ролям пользователя: наибольшее значение среди ролей. */
+  /** Quotas across user roles: maximum value among roles. */
   quotas: z.object({ spaceBytes: z.number().int().positive() }).optional(),
 });
 export type ProvisionInput = z.infer<typeof ProvisionInput>;
-/** Шаги подготовки — имена activity; статус «ошибка» называет шаг. */
+/** Provisioning steps — activity names; "error" status identifies the step. */
 export const PROVISION_STEPS = ["createUserSpace", "startHarness"] as const;
 
-/** Разрешённый запуску инструмент: ключ как в `specTools`, политика согласования токена и класс риска. */
+/** Tool allowed for the run: key as in `specTools`, token approval policy, and risk class. */
 export const GrantedTool = z.object({
   key: z.string().min(1).max(300),
   approval: ApprovalPolicy,
@@ -111,8 +116,8 @@ export const CapabilitySpaceRole = z.enum(["owner", "editor", "viewer", "agent"]
 export type CapabilitySpaceRole = z.infer<typeof CapabilitySpaceRole>;
 
 /**
- * Токен полномочий запуска (спека `run-authorization`). Набор прав — перечнем (`tools`) или,
- * если он больше порога, хэшем (`tools_hash`); полный набор тогда отдаёт `GET /runs/{id}/permissions`.
+ * Run authorization token (`run-authorization` spec). Permission set is either a list (`tools`) or,
+ * if above threshold, a hash (`tools_hash`); `GET /runs/{id}/permissions` then serves the full set.
  */
 export const CapabilityTokenClaims = z
   .object({
@@ -128,6 +133,15 @@ export const CapabilityTokenClaims = z
     pv: z.number().int().nonnegative(),
     space_id: z.string().min(1).optional(),
     space_role: CapabilitySpaceRole.optional(),
+    /** Platform-delegated target agents (e.g. `["page-builder"]` on eligible client-facing runs). */
+    can_run_agents: z.array(z.string().min(1)).optional(),
+    /** Scoped Space access for delegated `page-builder` runs. */
+    space_access: z
+      .object({
+        read: z.array(z.string().min(1)),
+        writePrefix: z.string().min(1),
+      })
+      .optional(),
   })
   .refine((c) => (c.tools === undefined) !== (c.tools_hash === undefined), {
     message: "exactly one of tools or tools_hash is required",
@@ -135,7 +149,7 @@ export const CapabilityTokenClaims = z
   });
 export type CapabilityTokenClaims = z.infer<typeof CapabilityTokenClaims>;
 
-/** Короткоживущий ES256-токен участника Space для HTTP-операций с файлами/артефактами. */
+/** Short-lived ES256 token of a Space participant for HTTP file/artifact operations. */
 export const SpaceTokenClaims = z.object({
   ...jwtTimes,
   aud: z.literal(CAPABILITY_TOKEN_AUDIENCE),
@@ -148,8 +162,8 @@ export const SpaceTokenClaims = z.object({
 export type SpaceTokenClaims = z.infer<typeof SpaceTokenClaims>;
 
 /**
- * Хэш набора прав по каноническому виду: инструменты по возрастанию ключа, поля в порядке key, approval, risk.
- * Одна функция у издателя (cortex) и потребителя (core) — спека `run-authorization`, «Набор прав перечнем или хэшем».
+ * Permission set hash over canonical form: tools sorted ascending by key, fields ordered key, approval, risk.
+ * Shared function across issuer (cortex) and consumer (core) — `run-authorization` spec, "Permission set as list or hash".
  */
 export function toolsHash(tools: readonly GrantedTool[]): string {
   const canonical = [...tools]
@@ -159,12 +173,12 @@ export function toolsHash(tools: readonly GrantedTool[]): string {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Внутренний API cortex для runtime (технические учётки, Bearer)
+// Internal cortex API for runtime (service accounts, Bearer)
 // ---------------------------------------------------------------------------------------------
 
 export const CORTEX_INTERNAL_PREFIX = "/internal/v1";
 
-/** Ошибка внутреннего API: HTTP-статус плюс машинный код. */
+/** Internal API error: HTTP status plus machine-readable code. */
 export const CortexErrorCode = z.enum([
   "unauthorized",
   "forbidden",
@@ -183,7 +197,7 @@ export type CortexErrorCode = z.infer<typeof CortexErrorCode>;
 export const CortexError = z.object({ code: CortexErrorCode, message: z.string() });
 export type CortexError = z.infer<typeof CortexError>;
 
-/** `GET /internal/v1/agents/{agentId}` — агент, его статус и текущая версия. */
+/** `GET /internal/v1/agents/{agentId}` — agent, its status, and current version. */
 export const AgentInfo = z.object({
   id: z.string().min(1),
   status: z.enum(["active", "stopped"]),
@@ -191,7 +205,7 @@ export const AgentInfo = z.object({
 });
 export type AgentInfo = z.infer<typeof AgentInfo>;
 
-/** `GET /internal/v1/agents/{agentId}/versions/{version}` — неизменяемая версия спеки. */
+/** `GET /internal/v1/agents/{agentId}/versions/{version}` — immutable spec version. */
 export const AgentVersionResponse = z.object({
   agentId: z.string().min(1),
   version: z.number().int().positive(),
@@ -199,7 +213,7 @@ export const AgentVersionResponse = z.object({
 });
 export type AgentVersionResponse = z.infer<typeof AgentVersionResponse>;
 
-/** `GET /internal/v1/users/{userId}/agents` — опубликованные агенты, которые пользователь вправе запускать. */
+/** `GET /internal/v1/users/{userId}/agents` — published agents the user is allowed to run. */
 export const AvailableAgents = z.object({
   agents: z.array(
     z.object({
@@ -207,40 +221,60 @@ export const AvailableAgents = z.object({
       title: z.string(),
       description: z.string(),
       version: z.number().int().positive(),
+      origin: z.enum(["tenant", "platform"]).optional(),
+      kind: z.enum(["custom", "system"]).optional(),
     }),
   ),
 });
 export type AvailableAgents = z.infer<typeof AvailableAgents>;
 
-/** `POST /internal/v1/runs` — выдать токен полномочий при старте запуска. */
+const hasControl = (s: string): boolean => {
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+};
+
+/** Validated Space path for delegated `dataSources`: only `inbox/`, `docs/`, or `artifacts/`, never `.derived/`. */
+export const DelegatedDataSourcePath = SpacePath.refine((p) => !p.startsWith(".derived/"), "dataSources cannot reference .derived/").refine(
+  (p) => !hasControl(p),
+  "dataSources path must not contain control characters",
+);
+
+/** `POST /internal/v1/runs` — issue a capability token when a run starts. */
 export const AuthorizeRunRequest = z.object({
   runId: z.string().min(1),
   userId: z.string().min(1),
   agentId: z.string().min(1),
   version: z.number().int().positive(),
-  /** Запуск-инициатор: права дочернего запуска не шире его прав. */
+  /** Initiator run: child run permissions cannot exceed its permissions. */
   parentRunId: z.string().min(1).optional(),
   spaceId: z.string().min(1).max(64).optional(),
   threadId: z.string().min(1).max(200).optional(),
+  /** Explicit client-facing flag: enables auto-attaching `page.create@1` when `page-builder` is active. */
+  clientFacing: z.boolean().optional(),
+  /** Read-only Space paths granted to a delegated `page-builder` child run. */
+  dataSources: z.array(DelegatedDataSourcePath).max(100).optional(),
 });
 export type AuthorizeRunRequest = z.infer<typeof AuthorizeRunRequest>;
 
 export const TokenResponse = z.object({ token: z.string().min(1), expiresAt: z.iso.datetime() });
 export type TokenResponse = z.infer<typeof TokenResponse>;
 
-/** `POST /internal/v1/runs/{runId}/renew` — продлить с пересчётом прав на той же версии агента. */
+/** `POST /internal/v1/runs/{runId}/renew` — renew with permission recalculation on the same agent version. */
 export const RenewRunRequest = z.object({ token: z.string().min(1) });
 
-/** `POST /internal/v1/runs/{runId}/upgrade` — полномочия для новой опубликованной версии идущего запуска. */
+/** `POST /internal/v1/runs/{runId}/upgrade` — permissions for a newly published version of a running run. */
 export const UpgradeRunRequest = z.object({ token: z.string().min(1), version: z.number().int().positive() });
 
-/** `GET /internal/v1/runs/{runId}/permissions?hash=...` — полный набор прав для токена с `tools_hash`. */
+/** `GET /internal/v1/runs/{runId}/permissions?hash=...` — full permission set for a token with `tools_hash`. */
 export const PermissionsResponse = z.object({ hash: z.string(), tools: z.array(GrantedTool) });
 export type PermissionsResponse = z.infer<typeof PermissionsResponse>;
 
 /**
- * `GET /internal/v1/connections/{connectionId}` — запись реестра MCP-подключения (cortex, `connection-registry`).
- * Секрета в ответе нет: только ссылка на него в хранилище секретов; значение воркер берёт сам в момент вызова.
+ * `GET /internal/v1/connections/{connectionId}` — MCP connection registry entry (cortex, `connection-registry`).
+ * The response contains no secret, only a reference to it in the secret store; the worker fetches the value at call time.
  */
 export const ConnectionInfo = z.object({
   id: z.string().regex(/^mcp:\S+$/),
@@ -248,23 +282,23 @@ export const ConnectionInfo = z.object({
   transport: z.enum(["streamable-http"]),
   auth: z.discriminatedUnion("mode", [
     z.object({ mode: z.literal("none") }),
-    /** Сервисная учётка: ссылка `путь#поле` в KV v2 хранилища секретов. */
+    /** Service account: `path#field` reference in KV v2 secret store. */
     z.object({ mode: z.literal("service_account"), secretRef: z.string().regex(/^[^#\s]+#[^#\s]+$/) }),
-    /** Учётка пользователя: данные входа берутся на каждый вызов для пользователя запуска (change `user-connections`). */
+    /** User account: credentials are fetched per call for the run's user (change `user-connections`). */
     z.object({ mode: z.literal("user_account") }),
   ]),
   status: z.enum(["open", "closed"]),
 });
 export type ConnectionInfo = z.infer<typeof ConnectionInfo>;
 
-/** Вид LLM-провайдера: определяет клиента в runtime и формат проверки подключения. */
+/** LLM provider type: determines the runtime client and connection check format. */
 export const LlmProviderKind = z.enum(["deepseek", "openai", "anthropic", "openai-compatible"]);
 export type LlmProviderKind = z.infer<typeof LlmProviderKind>;
 
 /**
- * `GET /internal/v1/llm-connections` — подключения к LLM, заданные в настройках системы cortex.
- * `id` — ключ маршрутизации: `AgentSpec.model.provider` указывает на подключение, `model.id` — на модель в нём.
- * Ключа API в ответе нет: только ссылка `путь#поле` в KV v2; значение воркер читает сам.
+ * `GET /internal/v1/llm-connections` — LLM connections configured in cortex system settings.
+ * `id` is the routing key: `AgentSpec.model.provider` points to the connection, `model.id` to a model within it.
+ * The response contains no API key, only a `path#field` reference in KV v2; the worker reads the value itself.
  */
 export const LlmConnectionInfo = z.object({
   id: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/),
@@ -275,7 +309,7 @@ export const LlmConnectionInfo = z.object({
     z.object({ mode: z.literal("api_key"), secretRef: z.string().regex(/^[^#\s]+#[^#\s]+$/) }),
   ]),
   models: z.array(z.object({ id: z.string().min(1).max(200), label: z.string().max(200).optional() })),
-  /** Подключение и модель по умолчанию: для служебных вызовов runtime (условия наблюдений). */
+  /** Default connection and model: used for internal runtime calls (observation conditions). */
   isDefault: z.boolean(),
   defaultModel: z.string().nullable(),
   status: z.enum(["open", "closed"]),
@@ -284,13 +318,13 @@ export type LlmConnectionInfo = z.infer<typeof LlmConnectionInfo>;
 export const LlmConnections = z.object({ connections: z.array(LlmConnectionInfo) });
 export type LlmConnections = z.infer<typeof LlmConnections>;
 
-/** `GET /internal/v1/users/{userId}/contacts` — контакты для уведомлений (cortex, `identity-access`). */
+/** `GET /internal/v1/users/{userId}/contacts` — contacts for notifications (cortex, `identity-access`). */
 export const UserContacts = z.object({
-  /** null — адреса нет (SSO его не передал): уведомления без WhatsApp остаются в клиенте. */
+  /** null — no address (not provided by SSO): without WhatsApp, notifications remain in the client. */
   email: z.email().nullable(),
   phone: z.string().regex(/^\+[1-9]\d{6,14}$/).nullable(),
   preferredChannel: z.enum(["email", "whatsapp"]).nullable(),
-  /** Подключённый ящик Gmail или Outlook: письма-уведомления уходят через него самому пользователю. */
+  /** Connected Gmail or Outlook mailbox: notification emails are sent through it to the user. */
   mailbox: z
     .object({ provider: z.enum(["google", "microsoft"]), address: z.email(), state: z.enum(["connected", "reauth_required"]) })
     .nullable()
@@ -298,7 +332,7 @@ export const UserContacts = z.object({
 });
 export type UserContacts = z.infer<typeof UserContacts>;
 
-/** `GET /internal/v1/users/{userId}/mailbox-token` — токен доступа к подключённому ящику (cortex, `notification-channels`). */
+/** `GET /internal/v1/users/{userId}/mailbox-token` — access token for the connected mailbox (cortex, `notification-channels`). */
 export const MailboxToken = z.discriminatedUnion("state", [
   z.object({
     state: z.literal("connected"),
@@ -307,13 +341,13 @@ export const MailboxToken = z.discriminatedUnion("state", [
     accessToken: z.string().min(1),
     expiresAt: z.iso.datetime(),
   }),
-  /** Провайдер отверг обновление токена: нужен повторный вход, письмо — по резервному каналу. */
+  /** Provider rejected token refresh: re-authentication required; email falls back to backup channel. */
   z.object({ state: z.literal("reauth_required"), provider: z.enum(["google", "microsoft"]), address: z.email() }),
   z.object({ state: z.literal("none") }),
 ]);
 export type MailboxToken = z.infer<typeof MailboxToken>;
 
-/** `GET /internal/v1/users/{userId}/phone-verifications/{id}` — номер и код для отправки в WhatsApp. */
+/** `GET /internal/v1/users/{userId}/phone-verifications/{id}` — phone number and code to send via WhatsApp. */
 export const PhoneVerification = z.object({ phone: z.string().regex(/^\+[1-9]\d{6,14}$/), code: z.string().regex(/^\d{6}$/) });
 export type PhoneVerification = z.infer<typeof PhoneVerification>;
 
@@ -323,7 +357,7 @@ export const SpaceConnectionRef = z.object({
 });
 export type SpaceConnectionRef = z.infer<typeof SpaceConnectionRef>;
 
-/** `GET /internal/v1/spaces/{spaceId}` — метаданные и ростер общего пространства. */
+/** `GET /internal/v1/spaces/{spaceId}` — shared space metadata and roster. */
 export const InternalSpaceInfo = z.object({
   id: z.string().min(1),
   tenant: z.string().min(1),
@@ -335,16 +369,17 @@ export const InternalSpaceInfo = z.object({
 });
 export type InternalSpaceInfo = z.infer<typeof InternalSpaceInfo>;
 
-/** `GET /internal/v1/spaces/{spaceId}/members/{userId}` — членство, роль и ES256 `spaceToken`. */
+/** `GET /internal/v1/spaces/{spaceId}/members/{userId}` — membership, role, and ES256 `spaceToken`. */
 export const InternalSpaceMember = z.object({
   spaceId: z.string().min(1),
   userId: z.string().min(1),
+  userName: z.string().min(1).optional(),
   role: CortexSpaceRole,
   spaceToken: z.string().min(1),
 });
 export type InternalSpaceMember = z.infer<typeof InternalSpaceMember>;
 
-/** `GET /internal/v1/users/{userId}/spaces` — список Space пользователя. */
+/** `GET /internal/v1/users/{userId}/spaces` — list of the user's Spaces. */
 export const InternalUserSpaces = z.object({
   spaces: z.array(
     z.object({
@@ -358,7 +393,7 @@ export const InternalUserSpaces = z.object({
 export type InternalUserSpaces = z.infer<typeof InternalUserSpaces>;
 
 // ---------------------------------------------------------------------------------------------
-// События mb.cortex.events
+// mb.cortex.events events
 // ---------------------------------------------------------------------------------------------
 
 export const CORTEX_EVENTS_TOPIC = "mb.cortex.events";
@@ -367,7 +402,7 @@ const eventBase = {
   id: z.string().min(1),
   time: z.iso.datetime(),
   tenant: z.string().min(1),
-  /** Версия политики клиента после изменения. */
+  /** Client policy version after update. */
   pv: z.number().int().nonnegative(),
 };
 
@@ -380,19 +415,19 @@ export const CortexEvent = z.discriminatedUnion("type", [
     ...eventBase,
     userId: z.string().min(1),
     deviceId: z.string().min(1),
-    /** Время отзыва: шлюз отклоняет токены устройства с `iat` не позже него. */
+    /** Revocation timestamp: the gateway rejects device tokens with `iat` at or before this time. */
     revokedAt: z.iso.datetime(),
   }),
   z.object({ type: z.literal("connection.closed"), ...eventBase, connectionId: z.string().regex(/^mcp:\S+$/) }),
-  /** Обратное включение (cortex `emergency-shutdown`, «Отключение обратимо и записано»). */
+  /** Re-enabling (cortex `emergency-shutdown`, "Shutdown is reversible and logged"). */
   z.object({ type: z.literal("user.enabled"), ...eventBase, userId: z.string().min(1) }),
   z.object({ type: z.literal("agent.resumed"), ...eventBase, agentId: z.string().min(1) }),
   z.object({ type: z.literal("connection.opened"), ...eventBase, connectionId: z.string().regex(/^mcp:\S+$/) }),
-  /** Пользователь запросил код подтверждения номера; номер и код core берёт по внутреннему API, в событии их нет. */
+  /** User requested a phone verification code; core fetches the number and code via the internal API, omitted from the event. */
   z.object({ type: z.literal("user.phone_verification_requested"), ...eventBase, userId: z.string().min(1), verificationId: z.uuid() }),
-  /** Пользователь попросил пробное уведомление из мастера настройки. */
+  /** User requested a test notification from the setup wizard. */
   z.object({ type: z.literal("user.test_notification_requested"), ...eventBase, userId: z.string().min(1) }),
-  /** События совместных пространств (collaborative-spaces). */
+  /** Collaborative space events (collaborative-spaces). */
   z.object({ type: z.literal("space.member_removed"), ...eventBase, spaceId: z.string().min(1), userId: z.string().min(1) }),
   z.object({ type: z.literal("space.member_role_changed"), ...eventBase, spaceId: z.string().min(1), userId: z.string().min(1), role: CortexSpaceRole }),
   z.object({ type: z.literal("space.roster_changed"), ...eventBase, spaceId: z.string().min(1) }),
@@ -401,7 +436,7 @@ export const CortexEvent = z.discriminatedUnion("type", [
 export type CortexEvent = z.infer<typeof CortexEvent>;
 
 // ---------------------------------------------------------------------------------------------
-// Общие примеры токена полномочий (задача 3.4a): одни и те же у издателя и потребителя
+// Shared capability token examples (task 3.4a): identical across issuer and consumer
 // ---------------------------------------------------------------------------------------------
 
 export const EXAMPLE_GRANTED_TOOLS: readonly GrantedTool[] = [
@@ -425,9 +460,9 @@ const exampleClaims = {
   pv: 17,
 } as const;
 
-/** Токен полномочий с перечнем прав. */
+/** Capability token with inline permission list. */
 export const EXAMPLE_CAPABILITY_CLAIMS_LIST: CapabilityTokenClaims = { ...exampleClaims, tools: [...EXAMPLE_GRANTED_TOOLS] };
-/** Тот же набор прав хэшем: полный набор отдаётся отдельным запросом. */
+/** Same permission set by hash: the full set is fetched via a separate request. */
 export const EXAMPLE_CAPABILITY_CLAIMS_HASH: CapabilityTokenClaims = {
   ...exampleClaims,
   tools_hash: toolsHash(EXAMPLE_GRANTED_TOOLS),

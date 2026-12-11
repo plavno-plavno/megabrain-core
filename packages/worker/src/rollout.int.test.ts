@@ -12,8 +12,8 @@ import {
   wakeWorkflowsOnVersion,
 } from "./deployment-admin.js";
 
-// Задачи 1.5 и 2.4 на стенде: закреплённый долгоживущий workflow переходит на новую версию
-// при Continue-As-New по «будильнику», переносит ожидающее состояние, старая версия пустеет.
+// Tasks 1.5 and 2.4 on staging: a pinned long-lived workflow moves to a new version
+// on Continue-As-New via "wake-up", carries over pending state, and the old version drains.
 const address = process.env.TEMPORAL_ADDRESS ?? "127.0.0.1:7233";
 const namespace = process.env.MB_TENANT ?? "acme";
 
@@ -60,13 +60,13 @@ describe("worker: выкат новой версии и вывод старой"
         const before = await until(() => handle.query(probeStateQuery), (s) => s.pending.length === 1);
         expect(before.runs).toEqual(["v1"]);
 
-        // Выкат: новая версия становится текущей. Спящий workflow сам об этом не узнаёт.
+        // Rollout: the new version becomes current. A sleeping workflow does not learn about it on its own.
         await waitForDeploymentVersion(client, namespace, v2);
         await setCurrentDeploymentVersion(client, namespace, v2);
         await delay(2_000);
         expect(await countRunningOnVersion(client, v1)).toBe(1);
 
-        // Вывод старой версии: пакетный будильник.
+        // Draining the old version: batch wake-up.
         expect(await wakeWorkflowsOnVersion(client, v1)).toBe(1);
         const after = await until(
           () => client.workflow.getHandle(`probe-${run}`).query(probeStateQuery),

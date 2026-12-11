@@ -1,7 +1,7 @@
-/** Детерминированный код workflow megabrain-core. Код воркера подключает `workflowsPath`. */
+/** Deterministic megabrain-core workflow code. Worker code imports `workflowsPath`. */
 export const PACKAGE_NAME = "@megabrain/workflows";
 
-/** Путь к точке входа бандла workflow для `Worker.create({ workflowsPath })`. */
+/** Path to the workflow bundle entry point for `Worker.create({ workflowsPath })`. */
 export const workflowsPath = new URL("./workflows/index.js", import.meta.url).pathname;
 
 export type { PingResult } from "./workflows/ping.js";

@@ -3,8 +3,8 @@ import { z } from "zod";
 import { ToolError, type ToolHandler } from "./types.js";
 
 /**
- * Клиент Space-сервиса для activity: вызов идёт с токеном полномочий того запуска, от имени которого работает
- * инструмент (спека `user-space`, «Доступ только через Space-сервис»): права проверяет сам Space.
+ * Space service client for activities: calls use the authorization token of the run on whose behalf
+ * the tool operates (spec `user-space`, "Access only via Space service"): Space itself checks permissions.
  */
 export class SpaceClient {
   constructor(
@@ -31,7 +31,7 @@ export class SpaceClient {
   }
 }
 
-/** `space.read`, `space.save_artifact` и `space.delete` — встроенные инструменты пространства (концепт 11.7). */
+/** `space.read`, `space.save_artifact`, and `space.delete` — built-in space tools (concept 11.7). */
 export function spaceTools(space: SpaceClient): ToolHandler[] {
   return [
     {
@@ -43,7 +43,7 @@ export function spaceTools(space: SpaceClient): ToolHandler[] {
       },
     },
     {
-      // Удаляет только harness владельца (проверяет Space-сервис); согласование — политикой риска `irreversible`.
+      // Only the owner's harness can delete (checked by Space service); approval is governed by the `irreversible` risk policy.
       name: "space.delete",
       async execute(_key, input, ctx) {
         const b = z.object({ path: z.string() }).safeParse(input);

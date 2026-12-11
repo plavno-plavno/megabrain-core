@@ -9,28 +9,28 @@ import {
 } from "@temporalio/workflow";
 
 /**
- * Проверочный долгоживущий workflow для процедуры выката (задача 1.5) и пилота 2.4.
- * Повторяет схему harness'а из design, решение 13: закреплён за версией, спит,
- * по сигналу-«будильнику» проверяет признак новой версии и переходит на неё через Continue-As-New,
- * перенося состояние (здесь — ожидающие «согласования»).
+ * Long-lived canary workflow for the rollout procedure (task 1.5) and pilot 2.4.
+ * Mirrors the harness pattern from design, decision 13: pinned to a version, sleeps,
+ * checks the new-version flag on a "wake-up" signal and migrates to it via Continue-As-New,
+ * carrying over state (here, pending "approvals").
  */
 
-/** Сигнал-«будильник»: пакетно рассылается спящим workflow при выводе старой версии. */
+/** "Wake-up" signal: sent in batches to sleeping workflows when retiring an old version. */
 export const wakeSignal = defineSignal("wake");
-/** Добавляет ожидающий элемент — аналог нерешённого запроса согласования. */
+/** Adds a pending item — equivalent to an unresolved approval request. */
 export const addPendingSignal = defineSignal<[string]>("addPending");
-/** Решает ожидающий элемент. */
+/** Resolves a pending item. */
 export const resolvePendingSignal = defineSignal<[string]>("resolvePending");
 export const stopSignal = defineSignal("stop");
 export const probeStateQuery = defineQuery<VersionProbeState>("state");
 
-/** Версия формата переносимого состояния (design, решение 13). */
+/** Version of the carried-over state format (design, decision 13). */
 export const VERSION_PROBE_STATE_FORMAT = 1;
 
 export interface VersionProbeState {
   readonly format: typeof VERSION_PROBE_STATE_FORMAT;
   readonly pending: readonly string[];
-  /** Build ID всех пройденных отрезков исполнения, по порядку. */
+  /** Build IDs of all completed execution runs, in order. */
   readonly runs: readonly string[];
 }
 

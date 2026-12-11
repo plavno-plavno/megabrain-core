@@ -11,7 +11,7 @@ export interface CortexEventDeps {
   readonly client: Client;
   readonly redis: Redis;
   readonly revocations: DeviceRevocations;
-  /** Отправка кода подтверждения номера и пробного уведомления; без неё такие события не обрабатываются. */
+  /** Sends the phone verification code and trial notification; without it, such events are ignored. */
   readonly notifications?: {
     sendPhoneCode(tenant: string, userId: string, verificationId: string): Promise<void>;
     sendTest(tenant: string, userId: string, eventId: string): Promise<void>;
@@ -20,7 +20,7 @@ export interface CortexEventDeps {
 
 const quote = (v: string) => `'${v.replace(/'/g, "\\'")}'`;
 
-/** Сигналов в полёте одновременно: событие на весь клиент (connection.closed) затрагивает тысячи workflow. */
+/** Concurrent in-flight signals: a tenant-wide event (connection.closed) affects thousands of workflows. */
 const SIGNAL_CONCURRENCY = 50;
 
 async function signalAll(client: Client, query: string, send: (workflowId: string) => Promise<void>): Promise<number> {
@@ -31,7 +31,7 @@ async function signalAll(client: Client, query: string, send: (workflowId: strin
       await send(id);
       n += 1;
     } catch {
-      // workflow завершился между списком и сигналом
+      // workflow completed between listing and signaling
     }
   };
   for await (const wf of client.workflow.list({ query: `${query} AND ExecutionStatus = 'Running'` })) {
@@ -44,9 +44,9 @@ async function signalAll(client: Client, query: string, send: (workflowId: strin
 }
 
 /**
- * Реакция runtime на событие cortex (спека `run-authorization`, «Реакция на события отзыва»; design, решение 8).
- * Затронутые workflow находятся по поисковым атрибутам. Повторная доставка события ничего не меняет:
- * событие обрабатывается один раз по `id`.
+ * Runtime reaction to a cortex event (spec `run-authorization`, "Reaction to revocation events"; design, decision 8).
+ * Affected workflows are found via search attributes. Duplicate event delivery is a no-op:
+ * each event is processed once by `id`.
  */
 export async function handleCortexEvent(raw: unknown, deps: CortexEventDeps): Promise<{ handled: boolean; affected: number }> {
   const parsed = CortexEvent.safeParse(raw);
@@ -58,7 +58,7 @@ export async function handleCortexEvent(raw: unknown, deps: CortexEventDeps): Pr
   const tenant = `tenant = ${quote(e.tenant)}`;
   switch (e.type) {
     case "user.disabled":
-      // Harness, запуски и наблюдения пользователя останавливаются.
+      // User's harness, runs, and watches are stopped.
       return { handled: true, affected: await signalAll(client, `${tenant} AND owner = ${quote(e.userId)}`, (id) => client.workflow.getHandle(id).signal(cancelSignal, { reason: "user disabled" })) };
     case "agent.stopped":
       return { handled: true, affected: await signalAll(client, `${tenant} AND agent = ${quote(e.agentId)}`, (id) => client.workflow.getHandle(id).signal(cancelSignal, { reason: "agent stopped" })) };
@@ -67,11 +67,11 @@ export async function handleCortexEvent(raw: unknown, deps: CortexEventDeps): Pr
     case "connection.closed":
       return { handled: true, affected: await signalAll(client, tenant, (id) => client.workflow.getHandle(id).signal(permissionsChangedSignal, { eventId: e.id })) };
     case "connection.opened":
-      // Инструменты подключения возвращаются в права: запуски пересчитывают их при продлении.
+      // Connection tools are returned to permissions: runs recompute them on renewal.
       return { handled: true, affected: await signalAll(client, tenant, (id) => client.workflow.getHandle(id).signal(permissionsChangedSignal, { eventId: e.id })) };
     case "user.enabled":
     case "agent.resumed":
-      // Остановленные запуски не возобновляются; новые разрешит cortex при выдаче токена.
+      // Stopped runs do not resume; new ones will be authorized by cortex when issuing a token.
       return { handled: true, affected: 0 };
     case "device.revoked": {
       const at = Date.parse(e.revokedAt);
@@ -80,7 +80,7 @@ export async function handleCortexEvent(raw: unknown, deps: CortexEventDeps): Pr
       return { handled: true, affected: 0 };
     }
     case "user.phone_verification_requested":
-      // Код подтверждения номера уходит в WhatsApp (спека cortex `notification-channels`).
+      // Phone verification code is sent via WhatsApp (cortex spec `notification-channels`).
       await deps.notifications?.sendPhoneCode(e.tenant, e.userId, e.verificationId);
       return { handled: deps.notifications !== undefined, affected: 0 };
     case "user.test_notification_requested":
@@ -129,7 +129,7 @@ export async function handleCortexEvent(raw: unknown, deps: CortexEventDeps): Pr
   }
 }
 
-/** Потребитель `mb.cortex.events` в Redpanda. */
+/** Redpanda consumer for `mb.cortex.events`. */
 export async function startCortexEventsConsumer(brokers: string[], deps: CortexEventDeps, groupId = "megabrain-core-cortex-events"): Promise<{ close(): Promise<void> }> {
   const consumer = new Consumer({ groupId, clientId: "megabrain-core", bootstrapBrokers: brokers, deserializers: stringDeserializers });
   const stream = await consumer.consume({ autocommit: true, topics: [CORTEX_EVENTS_TOPIC], sessionTimeout: 10_000, heartbeatInterval: 500, mode: "latest" } as never);
@@ -138,7 +138,7 @@ export async function startCortexEventsConsumer(brokers: string[], deps: CortexE
       try {
         await handleCortexEvent(JSON.parse(message.value), deps);
       } catch {
-        // ошибка разбора или Temporal: запасной предел — срок токена полномочий
+        // parse or Temporal error: fallback limit is the authority token expiry
       }
     }
   })();

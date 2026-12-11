@@ -7,7 +7,7 @@ import { AiSdkModelPort } from "../model/ai-sdk.js";
 import { FakeLanguageModel } from "../testing/fake-model.js";
 import { createStreamActivities, streamDeltaSink } from "./stream-sink.js";
 
-// Задача 8.3: фрагменты модели и события workflow попадают в поток; при повторе вызова — сброс.
+// Task 8.3: model chunks and workflow events go to the stream; reset on call retry.
 const port = new RedisStreamPort({ redis: process.env.MB_REDIS_URL ?? "redis://127.0.0.1:16379", keyPrefix: `test:${randomUUID().slice(0, 8)}:` });
 afterAll(async () => {
   for (const k of await port.redis.keys(`${port.key("")}*`)) await port.redis.del(k);

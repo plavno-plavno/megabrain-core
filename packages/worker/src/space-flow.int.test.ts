@@ -12,9 +12,9 @@ import { DeviceRevocations, StreamHub } from "@megabrain/stream";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createRuntime, type Runtime } from "./runtime.js";
 
-// Задачи 11.6, 11.6a, 11.7, 9.6 на стенде: загрузка с устройства в inbox/ с подтверждением платформой,
-// вложение для агента фермы с согласованием пользователя, артефакт агента в папке запуска.
-const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret", prefix: `test/${process.pid}-${Date.now()}/` };  // свой префикс: тесты не трогают тексты стенда (platform/)
+// Tasks 11.6, 11.6a, 11.7, 9.6 on staging: upload from device to inbox/ with platform confirmation,
+// attachment for farm agent with user approval, agent artifact in the run folder.
+const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret", prefix: `test/${process.pid}-${Date.now()}/` };  // separate prefix: tests do not touch staging texts (platform/)
 type Prompt = LanguageModelV4CallOptions["prompt"];
 const userText = (p: Prompt) => {
   const m = [...p].reverse().find((x) => x.role === "user");
@@ -141,7 +141,7 @@ describe("user-space: пространство в сквозном потоке"
     expect(put.ok).toBe(true);
     const result = { size: Buffer.byteLength(content), sha256: createHash("sha256").update(content).digest("hex") };
     desk.send({ type: "device.result", callId: call.callId, ok: true, result });
-    desk.send({ type: "device.result", callId: call.callId, ok: true, result }); // повтор не создаёт второй записи
+    desk.send({ type: "device.result", callId: call.callId, ok: true, result }); // retry does not create a duplicate entry
     await until(async () => (await events()).some((e) => e.type === "assistant.message" && e.text.includes(`inbox/${file}`)));
     const rows = await db.as("acme", "user:42", (q) => q.query("SELECT count(*)::int AS n FROM files WHERE path = $1 AND deleted_at IS NULL", [`inbox/${file}`]));
     expect(rows.rows[0].n).toBe(1);
@@ -174,7 +174,7 @@ describe("user-space: пространство в сквозном потоке"
     desk.send({ type: "user.message", clientMessageId: `u4-${tag}`, text: "удали файл оферты" });
     const req = (await desk.waitFor((m) => m.type === "approval.request" && m.tool === "space.delete@1", 20_000)) as Extract<ServerMessage, { type: "approval.request" }>;
     await delay(1_000);
-    expect(await live()).toBe(1); // до одобрения файл на месте
+    expect(await live()).toBe(1); // file remains in place before approval
     desk.send({ type: "approval.decision", requestId: req.requestId, decisionId: `d4-${tag}`, decision: "approve" });
     await until(async () => (await live()) === 0);
   }, 60_000);

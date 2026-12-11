@@ -7,13 +7,13 @@ import { BlockedAddressError, guardedLookup, isInternalAddress } from "./net-gua
 export const WebFetchInput = z.object({ url: z.url({ protocol: /^https?$/ }) });
 
 export interface WebFetchOptions {
-  /** Egress-прокси, через который идут все запросы наружу (концепт 12). Без него — прямые соединения. */
+  /** Egress proxy through which all outbound requests are routed (concept 12). Without it, direct connections are used. */
   readonly proxyUrl?: string;
   readonly maxBytes?: number;
   readonly maxRedirects?: number;
   readonly timeoutMs?: number;
   readonly userAgent?: string;
-  /** Подмена для тестов. */
+  /** Override for tests. */
   readonly dispatcher?: Dispatcher;
 }
 
@@ -37,8 +37,8 @@ function checkHost(url: URL): void {
 }
 
 /**
- * Встроенный инструмент `web.fetch` (спека `tool-execution`): только наружу, без внутренних адресов,
- * в том числе после перенаправлений. Перенаправления разбираются вручную, каждый шаг проверяется.
+ * Built-in `web.fetch` tool (spec `tool-execution`): outbound-only, no internal addresses,
+ * including after redirects. Redirects are handled manually and each hop is validated.
  */
 export function webFetchTool(opts: WebFetchOptions = {}): ToolHandler {
   const dispatcher =
@@ -70,7 +70,7 @@ export function webFetchTool(opts: WebFetchOptions = {}): ToolHandler {
           if (cause instanceof BlockedAddressError || e instanceof BlockedAddressError) {
             throw new ToolError("blocked_address", (cause as Error | undefined)?.message ?? (e as Error).message);
           }
-          throw e; // сетевой сбой: повтор по политике activity
+          throw e; // network failure: retry per activity policy
         }
         if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
           if (hop >= maxRedirects) throw new ToolError("too_many_redirects", `more than ${maxRedirects} redirects`);

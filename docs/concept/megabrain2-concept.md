@@ -615,6 +615,15 @@ type Dataset = {
 
 Агент всегда может сохранить артефакт в папку своего запуска: отдельный грант для этого не нужен. Прочитать что-либо ещё в пространстве он может только по гранту.
 
+#### 11.5.1. Генерация страниц (`page-builder`)
+
+Платформа поставляет первый встроенный системный агент `page-builder` («Конструктор страниц», `origin: "platform"`, `kind: "system"`), который создаёт и верифицирует автономные однофайловые HTML-страницы (отчёты, презентации 16:9, аналитические дашборды, SVG-диаграммы, дорожные карты, матрицы сравнения, спецификации):
+
+- **Делегирование:** каждый клиентский запуск (личный harness, каталожный агент из `megabrain-client`, агент в треде Space; кроме самого `page-builder` и фоновых/watch/CI запусков) автоматически получает инструмент `registry:page.create@1` (очередь `system`, `riskClass: "read"`, `approval: "never"`). Вызов `page.create@1` запускает дочерний `AgentWorkflow` (`page-builder`) в тихом режиме с минимальными временными read-грантами на переданные `data` / `revise.artifactRef`.
+- **Шестифазный цикл с жёсткими шлюзами в инструментах:** `analyze → plan → generate → behavior → check → visual → snapshot` (лимит итераций `maxIterations` 1..8, по умолчанию 5). Сборка (`vite-plugin-singlefile`, React + Tailwind + 17 компонентов Page Kit + Apache ECharts SVG + subset Inter woff2, ≤ 10 МБ, 0 внешних сетевых запросов), поведенческие сценарии (`page.behave@1`) и детерминированные проверки (`page.check@1` в headless Electron `45.7.0` с axe-core WCAG 2 A/AA, `media=print`, сторожем зависаний и 16 правилами фундамента) выполняются в изолированной air-gap песочнице на очереди `tools-sandbox` (gVisor, `--network none`, `--read-only`). Визуальная оценка (`page.review@1`, 8 критериев 1–5, проход при `overall >= 4` и минимуме `>= 3`) выполняется на очереди `tools-llm` через vision-резолвер. `page.snapshot@1` отказывает (`GATE_NOT_MET` / 409), пока для того же `buildHash` не пройдены `check`, `behave` и `review` (обход только с `force: true` → `best_effort`).
+- **Навыки платформы:** 7 адаптированных навыков (`page-report`, `page-presentation`, `page-analytics`, `page-diagrams`, `page-timeline`, `page-comparison`, `page-spec`), созданных с опорой на `f-labs-io/agent-html-skills` (MIT), загружаются через `skill.load`.
+- **Результат и прогресс:** в папке запуска Space сохраняются `plan.json`, `{slug}.html` (`text/html`, ≤ 10 МБ) и парный `{slug}.report.json` (`manifest`, `build`, `checks`, `behave`, `visual`). В родительский поток `megabrain.v1` публикуются долговечные события `page.progress` с курсором и итоговая карточка `tool.finished.artifact.page` (`sha256`, `status`, `electron: "45.7.0"`, `reportPath`, `kind`).
+
 ### 11.6. Права агентов: гранты
 
 По умолчанию агент фермы не видит в пространстве пользователя ничего. Доступ даёт владелец:
@@ -672,7 +681,7 @@ Space-сервис публикует в `mb.space.events`: файл приня�
 | `llm` | Вызовы DeepSeek | Лимит параллельности под пропускную способность инференса |
 | `mcp` | Вызовы MCP-подключений | Переиспользование соединений, лимиты на подключение |
 | `web-fetch` | HTTP и headless-браузер | Egress-прокси, лимиты на домен |
-| `sandbox` | Код в изолированных подах | gVisor или Kata, под на сессию |
+| `sandbox` | Изолированная сборка и проверка HTML-страниц (`@megabrain/page-sandbox`, инструменты `page.*@1`) | gVisor (`runsc-sandbox`), `--network none`, `--read-only`, контейнер на сессию `childRunId`, Electron `45.7.0` |
 | `docs` | Парсинг документов | GPU при необходимости |
 | `notify` | Push, WhatsApp, e-mail | Идемпотентность по ID уведомления |
 | `embed` | Расчёт векторов для коллекций | Своя модель в периметре, пакетная обработка |

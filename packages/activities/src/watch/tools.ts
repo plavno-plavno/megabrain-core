@@ -10,11 +10,11 @@ export interface WatchToolDeps {
   readonly taskQueue: string;
   readonly quotas?: WatchQuotas;
   readonly model: { provider: string; id: string };
-  /** Каналы уведомлений, настроенные в установке; по умолчанию только e-mail. */
+  /** Notification channels configured in the installation; defaults to e-mail only. */
   readonly channels?: readonly ("email" | "whatsapp")[];
 }
 
-/** Инструменты наблюдений harness'а: `create_watch`, `list_watches`, `cancel_watch` (спеки `watches`, `harness`). */
+/** Harness watch tools: `create_watch`, `list_watches`, `cancel_watch` (specs `watches`, `harness`). */
 export function watchTools(deps: WatchToolDeps): ToolHandler[] {
   const q = deps.quotas ?? DEFAULT_WATCH_QUOTAS;
   const ownerQuery = (tenant: string, userId: string) => `tenant = '${tenant}' AND owner = '${userId.replace(/'/g, "\\'")}' AND kind = 'watch'`;
@@ -32,7 +32,7 @@ export function watchTools(deps: WatchToolDeps): ToolHandler[] {
           throw new ToolError("unsupported_channel", `channel ${input.channel} is not available; available: ${channels.join(", ")}`);
         }
         if (input.kind && input.kind !== "web") throw new ToolError("unsupported_target", `target kind ${input.kind} is not supported yet; only web pages`);
-        // Квоты роли (спека «Квоты наблюдений»).
+        // Role quotas (spec "Watch quotas").
         if (durationToMs(interval) < durationToMs(q.minInterval)) throw new ToolError("quota_interval", `interval is below the minimum ${q.minInterval}`);
         const expires = new Date(until.length === 10 ? `${until}T23:59:59Z` : until);
         const maxExpires = Date.now() + q.maxLifetimeDays * 86_400_000;
@@ -40,7 +40,7 @@ export function watchTools(deps: WatchToolDeps): ToolHandler[] {
         if (expires.getTime() <= Date.now()) throw new ToolError("invalid_input", "until must be in the future");
         const active = await deps.client.workflow.count(`${ownerQuery(ctx.tenant, ctx.userId)} AND ExecutionStatus = 'Running'`);
         if (active.count >= q.maxActive) throw new ToolError("quota_active", `active watches limit ${q.maxActive} reached`);
-        // Первая загрузка: цель доступна и не во внутренней сети (спека «Цель недоступна при создании»).
+        // Initial fetch: target is reachable and not on an internal network (spec "Target unreachable on creation").
         try {
           const page = (await deps.webFetch.execute("web.fetch@1", { url: input.url }, ctx)) as { status: number };
           if (page.status >= 400) throw new ToolError("target_unavailable", `page returned HTTP ${page.status}`);
@@ -54,7 +54,7 @@ export function watchTools(deps: WatchToolDeps): ToolHandler[] {
           owner: { tenant: ctx.tenant, userId: ctx.userId },
           title: input.title ?? input.condition.slice(0, 80),
           target: { kind: "web", url: input.url },
-          // Разброс — 10% интервала, не больше 5 минут: проверки разных наблюдений не совпадают по времени.
+          // Jitter — 10% of the interval, capped at 5 minutes: checks across different watches do not align.
           schedule: { interval, jitter: `${Math.max(1, Math.min(300, Math.floor(durationToMs(interval) / 10_000)))}s` },
           condition: input.condition,
           onMatch: { ...(input.channel ? { channel: input.channel } : {}), then: "stop" },
@@ -76,7 +76,7 @@ export function watchTools(deps: WatchToolDeps): ToolHandler[] {
             ],
           });
         } catch (e) {
-          if (!(e instanceof WorkflowExecutionAlreadyStartedError)) throw e; // повтор — то же наблюдение
+          if (!(e instanceof WorkflowExecutionAlreadyStartedError)) throw e; // retry — same watch
         }
         return { watchId: id, title: spec.title, interval, expiresAt: spec.exit.expiresAt, channel: input.channel ?? "по настройке пользователя" };
       },
@@ -91,7 +91,7 @@ export function watchTools(deps: WatchToolDeps): ToolHandler[] {
               out.push(await deps.client.workflow.getHandle(wf.workflowId).query<WatchState>("watchState"));
               continue;
             } catch {
-              // не ответил — покажем по видимости
+              // no response — show based on visibility
             }
           }
           const result = wf.status.name === "COMPLETED" ? await deps.client.workflow.getHandle(wf.workflowId).result().catch(() => undefined) : undefined;

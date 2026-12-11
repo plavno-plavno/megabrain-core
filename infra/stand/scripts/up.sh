@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Поднимает стенд одной командой: сервисы, одноразовые задачи инициализации, затем проверка.
+# Brings up the testbed in a single command: services, one-off init jobs, then verification.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [ -f .env ] || cp .env.example .env
 DC="docker compose --env-file .env -f compose.yaml"
 $DC up -d
-# `docker compose wait` не видит уже завершившиеся контейнеры, поэтому ждём через docker wait.
+# `docker compose wait` misses already-exited containers, so wait via docker wait.
 for job in temporal-schema temporal-init redpanda-init s3-init; do
   id=""
   for _ in $(seq 1 120); do id=$($DC ps -a -q "$job"); [ -n "$id" ] && break; sleep 1; done

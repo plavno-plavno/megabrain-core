@@ -27,6 +27,12 @@
     },
     {
       "path": "packages/stream"
+    },
+    {
+      "path": "packages/page-skills"
+    },
+    {
+      "path": "packages/page-sandbox"
     }
   ]
 }

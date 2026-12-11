@@ -1,21 +1,21 @@
 import { readFile } from "node:fs/promises";
 import { AgentSpec, ApprovalPolicy } from "@megabrain/contracts";
-import { ConnectionInfo, CortexSpaceRole, LlmConnectionInfo, RiskClass } from "@megabrain/contracts/cortex";
+import { ConnectionInfo, CortexSpaceRole, LlmConnectionInfo, PAGE_SYSTEM_TOOL_KEYS, RiskClass } from "@megabrain/contracts/cortex";
 import { z } from "zod";
 
-/** Данные заглушки cortex (design, решение 14): всё, что настоящий cortex хранил бы в своей базе. */
+/** Cortex stub data (design, decision 14): everything the real cortex would store in its database. */
 export const StubConfig = z.object({
   issuer: z.string().default("megabrain-cortex-stub"),
   tenant: z.string().min(1),
-  /** Срок токена полномочий, секунды (cortex: минуты). */
+  /** Capability token lifetime, in seconds (cortex: minutes). */
   capabilityTtlSec: z.number().int().positive().default(300),
-  /** Срок сессионного токена, секунды (cortex: 1 час). */
+  /** Session token lifetime, in seconds (cortex: 1 hour). */
   sessionTtlSec: z.number().int().positive().default(3600),
-  /** Набор прав длиннее порога уходит в токен хэшем. */
+  /** Permission sets exceeding the threshold are stored in the token as a hash. */
   toolsHashThreshold: z.number().int().positive().default(50),
-  /** Токены технических учёток, которым открыт внутренний API. */
+  /** Service account tokens granted access to the internal API. */
   technicalTokens: z.array(z.string().min(8)).min(1),
-  /** Проверки номера: `userId → verificationId → {phone, code}`. */
+  /** Phone verifications: `userId → verificationId → {phone, code}`. */
   phoneVerifications: z.record(z.string(), z.record(z.string(), z.object({ phone: z.string(), code: z.string() }))).default({}),
   users: z.record(
     z.string(),
@@ -25,14 +25,14 @@ export const StubConfig = z.object({
       email: z.email().nullable(),
       phone: z.string().nullable().default(null),
       preferredChannel: z.enum(["email", "whatsapp"]).nullable().default(null),
-      /** Подключённый ящик; токен доступа заглушка выдаёт фиктивный. */
+      /** Connected mailbox; the stub issues a dummy access token. */
       mailbox: z
         .object({ provider: z.enum(["google", "microsoft"]), address: z.email(), state: z.enum(["connected", "reauth_required"]).default("connected") })
         .nullable()
         .default(null),
-      /** Агенты, которые пользователь вправе запускать (`agent:run`). */
+      /** Agents the user is allowed to run (`agent:run`). */
       canRun: z.array(z.string()).default([]),
-      /** Инструменты, на которые у пользователя нет права. */
+      /** Tools the user is not authorized to use. */
       deniedTools: z.array(z.string()).default([]),
     }),
   ),
@@ -40,23 +40,27 @@ export const StubConfig = z.object({
     z.string(),
     z.object({
       status: z.enum(["active", "stopped"]).default("active"),
+      origin: z.enum(["tenant", "platform"]).default("tenant"),
+      kind: z.enum(["custom", "system"]).default("custom"),
       title: z.string(),
       description: z.string().default(""),
       currentVersion: z.number().int().positive().nullable(),
       versions: z.record(z.string(), AgentSpec),
     }),
   ),
-  /** Класс риска инструмента; инструмент без класса агентам недоступен (cortex, `tool-registry`). */
+  /** Tool risk class; tools without a class are unavailable to agents (cortex, `tool-registry`). */
   toolRisk: z.record(z.string(), RiskClass),
-  /** Политика согласования по умолчанию от класса риска (cortex, `connection-registry`). */
+  /** Tools marked `systemOnly`: assignable solely to platform system agents (e.g. `page-builder`). */
+  systemOnlyTools: z.array(z.string()).default([...PAGE_SYSTEM_TOOL_KEYS]),
+  /** Default approval policy based on risk class (cortex, `connection-registry`). */
   approvalByRisk: z.record(RiskClass, ApprovalPolicy).default({ read: "never", write: "always", external: "always", irreversible: "always" }),
-  /** Реестр MCP-подключений. */
+  /** Registry of MCP connections. */
   connections: z.record(z.string(), ConnectionInfo.omit({ id: true, status: true })).default({}),
-  /** Подключения к LLM из настроек системы; пусто — runtime работает на запасной модели из env. */
+  /** LLM connections from system settings; when empty, the runtime uses the fallback model from env. */
   llmConnections: z.array(LlmConnectionInfo).default([]),
-  /** Закрытые MCP-подключения: их инструменты не попадают в права. */
+  /** Disabled MCP connections: their tools are excluded from permissions. */
   closedConnections: z.array(z.string()).default([]),
-  /** Совместные пространства и их состав/ростер для внутреннего API и тестов. */
+  /** Shared spaces and their membership/roster for the internal API and tests. */
   spaces: z
     .record(
       z.string(),

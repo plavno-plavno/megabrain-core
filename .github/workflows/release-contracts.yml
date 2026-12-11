@@ -1,7 +1,7 @@
 name: Release contracts
 
-# Публикует пакет @megabrain/contracts архивом в выпуске репозитория (задача 3.6).
-# Запуск: git tag contracts-v<версия из packages/contracts/package.json> && git push origin <тег>.
+# Publishes the @megabrain/contracts package as a release tarball in the repository (task 3.6).
+# Usage: git tag contracts-v<version from packages/contracts/package.json> && git push origin <tag>.
 on:
   push:
     tags: ["contracts-v*"]

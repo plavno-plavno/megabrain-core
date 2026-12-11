@@ -1,6 +1,6 @@
-// Проверка поведения демо-агентов на стенде (infra/stand/demo-agents): каждый сценарий — в чистом разговоре главного агента оператора.
-// Запуск из packages/worker: OP_EMAIL=… OP_PASSWORD=… node --experimental-strip-types scripts/demo-agents-eval.ts [ONLY=R1,S2]. Заказы, созданные тестами, отменяются.
-/* eslint-disable @typescript-eslint/no-explicit-any -- сообщения протокола и аргументы инструментов разбираются по месту */
+// Verifies demo agent behavior on the stand (infra/stand/demo-agents): each scenario runs in a clean conversation with the operator's main agent.
+// Run from packages/worker: OP_EMAIL=… OP_PASSWORD=… node --experimental-strip-types scripts/demo-agents-eval.ts [ONLY=R1,S2]. Orders created by tests are cancelled.
+/* eslint-disable @typescript-eslint/no-explicit-any -- protocol messages and tool arguments are parsed inline */
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { Connection, Client } from "@temporalio/client";
@@ -69,7 +69,7 @@ async function chat(text: string, decide: (a: any) => "approve" | "reject" = () 
   return ev;
 }
 
-// Какой агент запущен: по задаче в task.update нельзя, поэтому — по согласованиям и инструментам агента; основное — run_agent + инструменты.
+// Detecting which agent ran: task.update doesn't expose it, so infer from approvals and agent tools; primarily run_agent + tools.
 const has = (ev: Ev, tool: string) => ev.tool.some((t) => t.includes(tool));
 const all = (ev: Ev) => [...ev.answers, ...ev.tasks.map((t) => t.summary ?? "")].join("\n");
 

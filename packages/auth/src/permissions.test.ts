@@ -332,7 +332,7 @@ describe("run-authorization: Личный агент долго простаив
     await stub.close();
   });
 
-  /** Cortex отказывает в продлении: токен истёк слишком давно. */
+  /** Cortex refuses renewal: the token expired too long ago. */
   class ExpiredRenew extends CortexClient {
     authorized = 0;
     override renewRun(): Promise<never> {

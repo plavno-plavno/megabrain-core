@@ -1,20 +1,20 @@
 import type { VersioningBehavior } from "@temporalio/common";
 
-/** Роль процесса воркера: каждая роль — отдельное развёртывание (Worker Deployment). */
+/** Worker process role: each role is a separate Worker Deployment. */
 export type WorkerRole = "harness" | "farm";
 
 export interface DeploymentSpec {
-  /** Имя развёртывания Temporal; версии внутри него различаются Build ID. */
+  /** Temporal deployment name; versions within it are distinguished by Build ID. */
   readonly deploymentName: string;
-  /** Очередь workflow этого развёртывания. */
+  /** Workflow queue for this deployment. */
   readonly taskQueue: string;
-  /** Поведение по умолчанию для workflow развёртывания (design, решение 13). */
+  /** Default behavior for deployment workflows (design, decision 13). */
   readonly defaultVersioningBehavior: VersioningBehavior;
 }
 
 /**
- * Развёртывания разделены, чтобы запуск агента фермы, стартованный закреплённым harness'ом,
- * не унаследовал версию harness'а, а взял актуальную версию фермы (design, решение 13).
+ * Deployments are separated so a farm agent run started by a pinned harness
+ * does not inherit the harness version, and instead picks the current farm version (design, decision 13).
  */
 export const DEPLOYMENTS: Readonly<Record<WorkerRole, DeploymentSpec>> = {
   harness: { deploymentName: "megabrain-harness", taskQueue: "harness", defaultVersioningBehavior: "PINNED" },

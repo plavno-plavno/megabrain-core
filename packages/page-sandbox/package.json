@@ -1,0 +1,39 @@
+{
+  "name": "@megabrain/page-sandbox",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Изолированная air-gap песочница сборки, поведенческой и детерминированной проверки однофайловых HTML-страниц (Electron 45.7.0 + Vite + Page Kit)",
+  "type": "module",
+  "main": "./dist/server.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "build:template": "vite build --config template/vite.config.ts template",
+    "smoke": "bash test/smoke.sh"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "5.2.8",
+    "@tailwindcss/vite": "4.1.17",
+    "@types/react": "19.2.6",
+    "@types/react-dom": "19.2.3",
+    "@vitejs/plugin-react": "5.1.1",
+    "axe-core": "4.11.0",
+    "echarts": "5.6.0",
+    "electron": "45.7.0",
+    "react": "19.2.0",
+    "react-dom": "19.2.0",
+    "tailwindcss": "4.1.17",
+    "typescript": "5.9.3",
+    "vite": "7.2.4",
+    "vite-plugin-singlefile": "2.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0"
+  }
+}

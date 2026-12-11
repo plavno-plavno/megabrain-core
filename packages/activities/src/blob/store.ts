@@ -1,8 +1,8 @@
 import { GetObjectCommand, NoSuchKey, PutObjectCommand, S3Client, type S3ClientConfig } from "@aws-sdk/client-s3";
 
-/** Хранилище объектов платформы по ссылкам `blob://…` (инструкции, скиллы, крупные результаты). */
+/** Platform object storage addressed by `blob://…` URIs (instructions, skills, large results). */
 export interface BlobStore {
-  /** Текст объекта; `BlobNotFoundError`, если объекта нет. */
+  /** Object text; throws `BlobNotFoundError` if the object does not exist. */
   getText(ref: string): Promise<string>;
   putText(ref: string, text: string, contentType?: string): Promise<void>;
   getBytes(ref: string): Promise<Uint8Array>;
@@ -44,13 +44,13 @@ export class MemoryBlobStore implements BlobStore {
 
 export interface S3BlobStoreOptions {
   readonly bucket: string;
-  /** Префикс ключей платформы внутри бакета. */
+  /** Platform key prefix inside the bucket. */
   readonly prefix?: string;
   readonly client?: S3Client;
   readonly config?: S3ClientConfig;
 }
 
-/** Хранилище на S3-совместимом сервисе (на стенде — SeaweedFS). */
+/** Storage backed by an S3-compatible service (SeaweedFS in the testbed). */
 export class S3BlobStore implements BlobStore {
   private readonly s3: S3Client;
   private readonly prefix: string;

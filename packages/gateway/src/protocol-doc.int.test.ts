@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startTestGateway, type TestGateway } from "./testing.js";
 
-// Задача 8.9: пример сессии из docs/protocol.md воспроизводится тестовым клиентом без ошибок протокола.
+// Task 8.9: the session example from docs/protocol.md replays via the test client without protocol errors.
 describe("client-gateway: пример сессии из docs/protocol.md", () => {
   let t: TestGateway;
   beforeAll(async () => {
@@ -22,7 +22,7 @@ describe("client-gateway: пример сессии из docs/protocol.md", () =
       c.send(m);
       await new Promise((r) => setTimeout(r, 100));
     }
-    // Ошибок протокола нет (курсор из примера мог устареть — тогда приходит снимок, а не ошибка).
+    // No protocol errors (the example cursor may be stale — in that case a snapshot is returned rather than an error).
     expect(c.received.filter((m) => m.type === "error")).toEqual([]);
     expect(t.runtime.messages.map((m) => m.text)).toEqual(["Найди договоры с поставщиком Ромашка"]);
     expect(t.runtime.decisions.map((d) => d.input.decision)).toEqual(["approve"]);

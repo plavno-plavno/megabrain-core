@@ -1,28 +1,29 @@
-// Стек core для ручной проверки с десктоп-клиентом на стенде: шлюз + исполняющий процесс в одном процессе.
-// Сессионные токены шлюз проверяет по ключам настоящего megabrain-cortex. Модель — DeepSeek.
+// Core stack for manual testing with the desktop client on the stand: gateway + worker in a single process.
+// Gateway verifies session tokens against keys from the real megabrain-cortex. Model: DeepSeek.
 //
-// Два режима:
-// - с настоящим cortex (задан MB_CORTEX_RUNTIME_TOKEN): агенты, права, токены полномочий, подключения MCP и базы —
-//   из cortex. При старте стек регистрирует встроенные инструменты в реестре cortex и, если у агента harness нет
-//   опубликованной версии (или задан MB_DEV_REPUBLISH=1), загружает её из CI и публикует от имени оператора.
-//   Запуск: infra/stand/scripts/dev-stack.sh (создаёт технические аккаунты, секреты только через окружение).
-// - с заглушкой cortex (по умолчанию, как раньше): агенты и права — из фикстуры заглушки.
+// Two modes:
+// - with real cortex (MB_CORTEX_RUNTIME_TOKEN set): agents, permissions, capability tokens, MCP connections, and databases come
+//   from cortex. On startup, the stack registers built-in tools in the cortex registry and, if the harness agent has no
+//   published version (or MB_DEV_REPUBLISH=1 is set), uploads it from CI and publishes it on behalf of the operator.
+//   Run: infra/stand/scripts/dev-stack.sh (creates service accounts; secrets via environment only).
+// - with stub cortex (default, as before): agents and permissions come from stub fixtures.
 //
-// Запуск после `pnpm build` (из packages/worker):
+// Run after `pnpm build` (from packages/worker):
 //   node --env-file=../../.env.local --experimental-strip-types scripts/dev-stack.ts
-// Окружение (всё необязательно):
-//   MB_CORTEX_URL      настоящий cortex, по умолчанию http://127.0.0.1:3100
-//   MB_CORTEX_RUNTIME_TOKEN, MB_CORTEX_CI_TOKEN, MB_CORTEX_OPERATOR_EMAIL, MB_CORTEX_OPERATOR_PASSWORD — режим с cortex
-//   MB_DEV_USERS       режим заглушки: пользователи, которым заглушка разрешает работу, по умолчанию user:1,user:2
-//   MB_GATEWAY_PORT    порт шлюза, по умолчанию 18443 (адрес клиента: ws://127.0.0.1:18443/v1/connect)
-//   MB_KAFKA_BROKERS   шина для событий cortex (device.revoked и др.), по умолчанию 127.0.0.1:19092
+// Environment variables (all optional):
+//   MB_CORTEX_URL      real cortex URL, defaults to http://127.0.0.1:3100
+//   MB_CORTEX_RUNTIME_TOKEN, MB_CORTEX_CI_TOKEN, MB_CORTEX_OPERATOR_EMAIL, MB_CORTEX_OPERATOR_PASSWORD — cortex mode
+//   MB_DEV_USERS       stub mode: users allowed by the stub, defaults to user:1,user:2
+//   MB_GATEWAY_PORT    gateway port, defaults to 18443 (client address: ws://127.0.0.1:18443/v1/connect)
+//   MB_KAFKA_BROKERS   bus for cortex events (device.revoked, etc.), defaults to 127.0.0.1:19092
 import { BUILTIN_DESCRIPTORS, S3BlobStore } from "@megabrain/activities";
 import { TokenVerifier } from "@megabrain/auth";
 import { startStub } from "@megabrain/cortex-stub";
 import { CortexSpaceAccess, followDeviceRevocations, SpaceFiles, startGateway, TemporalRuntime } from "@megabrain/gateway";
 import { harnessWorkflowId } from "@megabrain/workflows";
-import { DeviceRevocations, SpacePresenceRegistry, StreamHub } from "@megabrain/stream";
-import { buildSpaceServer, migrate as migrateSpace, ObjectStore, SpaceDb } from "@megabrain/space";
+import { DeviceRevocations, RedisSpaceActivityBus, SpacePresenceRegistry, StreamHub } from "@megabrain/stream";
+import { buildSpaceServer, migrate as migrateSpace, ObjectStore, PostgresThreadStateStore, SpaceDb } from "@megabrain/space";
+import { Redis } from "ioredis";
 import { startCortexEventsConsumer } from "../dist/cortex-events.js";
 import { createRuntime } from "../dist/runtime.js";
 
@@ -30,7 +31,6 @@ const cortexUrl = process.env.MB_CORTEX_URL ?? "http://127.0.0.1:3100";
 const users = (process.env.MB_DEV_USERS ?? "user:1,user:2").split(",").map((s) => s.trim()).filter(Boolean);
 const port = Number(process.env.MB_GATEWAY_PORT ?? 18443);
 const brokers = (process.env.MB_KAFKA_BROKERS ?? "127.0.0.1:19092").split(",").filter(Boolean);
-if (!process.env.DEEPSEEK_API_KEY) throw new Error("DEEPSEEK_API_KEY is required (megabrain-core/.env.local)");
 
 const runtimeToken = process.env.MB_CORTEX_RUNTIME_TOKEN;
 const real = Boolean(runtimeToken);
@@ -40,7 +40,7 @@ const stub = real
       const template = c.users["user:42"];
       if (!template) throw new Error("stub fixture has no user:42");
       for (const u of users) c.users[u] = { ...template, email: `${u.replace(":", "-")}@acme.local`, phone: null };
-      for (const a of Object.values(c.agents)) for (const v of Object.values(a.versions)) v.model = { provider: "deepseek", id: "deepseek-flash", reasoning: "low" };
+      for (const a of Object.values(c.agents)) for (const v of Object.values(a.versions)) v.model = { provider: "armada", id: "qwen3.8-27b-nfp4" };
     });
 
 const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret" };
@@ -51,16 +51,21 @@ const HARNESS_INSTRUCTIONS =
   "Создание заказа — только по явной просьбе пользователя.";
 if (!real) await blobs.putText("blob://specs/harness/1/instructions.md", HARNESS_INSTRUCTIONS);
 
-// Режим cortex: MCP-обработчики runtime создаются по списку открытых подключений cortex на момент старта
-// (новое подключение в консоли — перезапуск стека).
+// Cortex mode: runtime MCP handlers are created from the list of open cortex connections at startup
+// (new connections added in the console require restarting the stack).
 const mcpConnections = real ? await cortexConnections() : [];
 if (real) console.log(`cortex: mcp connections ${mcpConnections.join(", ") || "none"}`);
 
-// Пространство пользователя (Space-сервис): без него space.read, space.save_artifact и вложения недоступны агентам.
-// Учётные записи базы — стендовые (infra/stand), те же, что в интеграционных тестах.
+// User space (Space service): without it, space.read, space.save_artifact, and attachments are unavailable to agents.
+// Database credentials are from the stand (infra/stand), the same as in integration tests.
 await migrateSpace(process.env.MB_SPACE_ADMIN_DB ?? "postgres://temporal:temporal@127.0.0.1:15432/megabrain");
+const spaceDbUrl = process.env.MB_SPACE_DB ?? "postgres://megabrain_space:megabrain_space@127.0.0.1:15432/megabrain";
+const threadState = new PostgresThreadStateStore(spaceDbUrl);
+const activityPub = new Redis("redis://127.0.0.1:16379");
+const activitySub = new Redis("redis://127.0.0.1:16379");
+const spaceActivity = new RedisSpaceActivityBus(activityPub, activitySub);
 const space = buildSpaceServer({
-  db: new SpaceDb(process.env.MB_SPACE_DB ?? "postgres://megabrain_space:megabrain_space@127.0.0.1:15432/megabrain"),
+  db: new SpaceDb(spaceDbUrl),
   objects: new ObjectStore({ bucket: s3.bucket, config: { endpoint: s3.endpoint, credentials: { accessKeyId: s3.accessKeyId, secretAccessKey: s3.secretAccessKey } } }),
   verifier: new TokenVerifier({ cortexUrl: stub ? stub.baseUrl : cortexUrl }),
   technicalTokens: [stub ? stub.technicalToken : runtimeToken!],
@@ -79,19 +84,22 @@ const rt = await createRuntime({
   technicalToken: stub ? stub.technicalToken : runtimeToken!,
   s3,
   vault: { address: "http://127.0.0.1:18200", token: "dev-root" },
-  deepseek: { apiKey: process.env.DEEPSEEK_API_KEY },
+  ...(process.env.DEEPSEEK_API_KEY ? { deepseek: { apiKey: process.env.DEEPSEEK_API_KEY } } : {}),
+  watchModel: { provider: "armada", id: "qwen3.8-27b-nfp4" },
   mcpConnections,
   harnessTaskQueue: "harness-dev",
   farmTaskQueue: "farm-dev",
   unversioned: true,
   smtp: { host: "127.0.0.1", port: 11025, from: "megabrain@example.com" },
   spaceUrl,
+  threadState,
+  spaceActivity,
 });
 void rt.run();
 
 if (real) await bootstrapCortex();
 
-// Режим cortex: подготовку пользователя при входе запускает сам cortex (CORTEX_PROVISION_TASK_QUEUE=harness-dev).
+// Cortex mode: user provisioning on login is triggered by cortex itself (CORTEX_PROVISION_TASK_QUEUE=harness-dev).
 for (const u of real ? [] : users) {
   await rt.client.workflow.execute("provisionUserWorkflow", {
     taskQueue: "harness-dev",
@@ -115,11 +123,17 @@ const gw = await startGateway({
   presence: rt.presence,
   spacePresence,
   spaceAccess,
+  threadState,
+  spaceActivity,
+  listUserSpaces: async (_tenant, userId) => {
+    const res = await rt.cortex.listUserSpaces(userId);
+    return res.spaces.filter((s) => s.status === "active").map((s) => s.id);
+  },
   bridge: rt.bridge,
   revocations,
   verifier: new TokenVerifier({ cortexUrl }),
   gatewayId: "gw-dev",
-  // Файлы пространства в клиенте: вызовы Space с токеном harness'а владельца или spaceToken участника.
+  // Space files in the client: Space calls using the owner's harness token or the member's spaceToken.
   files: new SpaceFiles(spaceUrl, async (tenant, userId) => (await rt.permissions.get(harnessWorkflowId(tenant, userId))).token, {
     spaceToken: async (tenant, spaceId, userId) => {
       const m = await spaceAccess.getMember(tenant, spaceId, userId);
@@ -137,7 +151,7 @@ const gw = await startGateway({
   },
 });
 
-// Отзыв устройств и доступа к Space в cortex: потребитель событий публикует в Redis, шлюз реагирует.
+// Revoking devices and Space access in cortex: the event consumer publishes to Redis, and the gateway reacts.
 const revokedSub = rt.redis.duplicate();
 await followDeviceRevocations(gw, revokedSub);
 
@@ -154,6 +168,9 @@ const stop = async () => {
   stopping = true;
   revokedSub.disconnect();
   await gw.close();
+  await spaceActivity.close();
+  activityPub.disconnect();
+  await threadState.close();
   await events?.close();
   await rt.shutdown();
   await stub?.close();
@@ -163,8 +180,8 @@ process.once("SIGTERM", () => void stop());
 process.once("SIGINT", () => void stop());
 
 /**
- * Подготовка настоящего cortex к работе со стеком: реестр встроенных инструментов, их классы риска,
- * права ролей на harness и опубликованная версия harness с инструментами баз данных.
+ * Preparing a real cortex instance for the stack: built-in tool registry, their risk classes,
+ * role permissions for harness, and a published harness version with database tools.
  */
 async function bootstrapCortex(): Promise<void> {
   const env = (k: string) => {
@@ -182,7 +199,7 @@ async function bootstrapCortex(): Promise<void> {
     if (!r.ok) throw new Error(`cortex ${method} ${path}: ${r.status} ${text.slice(0, 300)}`);
     return (text ? JSON.parse(text) : {}) as T;
   };
-  // 1. Реестр встроенных инструментов (так релиз воркеров регистрирует их в жизни) и классы риска.
+  // 1. Built-in tool registry (as worker releases register them in production) and risk classes.
   const queueOf: Record<string, "web-fetch" | "docs" | "space"> = { "web.fetch": "web-fetch", "doc.parse": "docs" };
   await call("POST", "/internal/v1/tools", runtimeToken!, {
     release: "dev",
@@ -200,8 +217,8 @@ async function bootstrapCortex(): Promise<void> {
   for (const t of registry.data)
     if (!t.riskClass && risk[t.name]) await call("PUT", `/api/v1/tools/${t.name}/${t.version}/risk-class`, admin, { riskClass: risk[t.name] });
 
-  // 2. Права ролей: запуск harness — сотрудникам и оператору; оператору — публикация harness и полный доступ к базам
-  //    (автор спеки должен иметь право на каждый инструмент подключения из неё).
+  // 2. Role permissions: employees and the operator can run harness; the operator can publish harness and has full database access
+  //    (the spec author must have permission for every connection tool in it).
   const roles = (await call<{ data: { id: number; name: string }[] }>("GET", "/api/v1/admin/roles?limit=200", admin)).data;
   const roleId = (name: string) => roles.find((r) => r.name === name)?.id;
   const addGrants = async (name: string, add: string[]) => {
@@ -218,14 +235,14 @@ async function bootstrapCortex(): Promise<void> {
   const su = roleId("superuser");
   if (open.length && su) await call("PUT", "/api/v1/admin/databases/access", admin, { connectionIds: open.map((d) => d.id), roleIds: [su], mode: "full" });
 
-  // 3. Harness: загрузка из CI и публикация оператором (владельцем версии).
+  // 3. Harness: uploaded from CI and published by the operator (version owner).
   const h = await fetch(`${cortexUrl}/internal/v1/agents/harness`, { headers: { authorization: `Bearer ${runtimeToken}` } });
   const current = h.ok ? ((await h.json()) as { currentVersion: number | null }).currentVersion : null;
   if (current && process.env.MB_DEV_REPUBLISH !== "1") console.log(`cortex: harness v${current} already published`);
   else await publishHarness();
 
-  // 4. Cortex запускает подготовку при заведении пользователя и первом входе через SSO; персональные агенты,
-  //    завершённые прежним стеком, поднимаются заново здесь (подготовка идемпотентна).
+  // 4. Cortex triggers provisioning on user creation and first SSO login; personal agents
+  //    terminated by a previous stack are restarted here (provisioning is idempotent).
   const active = (await call<{ data: { id: number }[] }>("GET", "/api/v1/admin/users?limit=200&status=active", admin)).data;
   for (const p of active) await call("POST", `/api/v1/users/${p.id}/provisioning`, admin, {});
   console.log(`cortex: provisioning started for ${active.length} user(s)`);
@@ -239,7 +256,7 @@ async function bootstrapCortex(): Promise<void> {
     id: "harness",
     version: 1,
     owner: { tenant: "acme", createdBy: `user:${user.id}` },
-    model: { provider: "deepseek", id: "deepseek-flash", reasoning: "low" },
+    model: { provider: "armada", id: "qwen3.8-27b-nfp4" },
     instructions: "blob://specs/harness/1/instructions.md",
     skills: [],
     tools: [...Object.keys(BUILTIN_DESCRIPTORS).map((n) => ({ ref: `registry:${n}@1` })), ...dbTools.filter((t) => t.allow.length)],

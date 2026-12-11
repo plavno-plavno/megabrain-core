@@ -13,10 +13,10 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { kafkaSender, startAgentEventsRelay } from "./agent-events-relay.js";
 import { createRuntime, type Runtime } from "./runtime.js";
 
-// Задачи 13.4–13.6 на стенде: события хода в mb.agent.events через исходящую очередь Redis и ретранслятор,
-// без содержимого и секретов; недоступная шина не останавливает ход.
+// Tasks 13.4–13.6 on the test bench: turn events to mb.agent.events via Redis outbox and relay,
+// without payload content or secrets; an unavailable bus does not stop the turn.
 const BROKERS = ["127.0.0.1:19092"];
-const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret", prefix: `test/${process.pid}-${Date.now()}/` };  // свой префикс: тесты не трогают тексты стенда (platform/)
+const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret", prefix: `test/${process.pid}-${Date.now()}/` };  // own prefix: tests do not touch test-bench texts (platform/)
 
 describe("agent-events: события агентов", () => {
   const tag = randomUUID().slice(0, 8);
@@ -85,7 +85,7 @@ describe("agent-events: события агентов", () => {
         received.push(AgentEvent.parse(JSON.parse(m.value)));
       }
     })();
-    await delay(2_000); // группа потребителя назначена
+    await delay(2_000); // consumer group assigned
   }, 120_000);
 
   afterAll(async () => {
@@ -101,7 +101,7 @@ describe("agent-events: события агентов", () => {
   }, 60_000);
 
   it("agent-events: Шина недоступна во время хода — ход завершается штатно, событие публикуется после восстановления", async () => {
-    // Ретранслятор смотрит на несуществующий брокер: шина «лежит».
+    // Relay points to a nonexistent broker: the bus is "down".
     const dead = kafkaSender(["127.0.0.1:19999"]);
     const down = startAgentEventsRelay({ redis: rt.redis, send: dead.send, key: outbox, consumer: "relay-1", retryMs: 200 });
 
@@ -133,7 +133,7 @@ describe("agent-events: события агентов", () => {
       await delay(100);
     }
     expect(harnessStatus).toEqual(["idle"]);
-    // Ход завершён, хотя шина недоступна; события ждут в исходящей очереди.
+    // Turn completed even though the bus is unavailable; events are waiting in the outbox.
     expect((await events()).some((e) => e.type === "assistant.message")).toBe(true);
     await delay(1_000);
     expect(received).toHaveLength(0);
@@ -141,7 +141,7 @@ describe("agent-events: события агентов", () => {
     await down.close();
     await dead.close().catch(() => undefined);
 
-    // Шина «поднялась»: перезапущенный ретранслятор (то же имя) досылает очередь, начиная со своих недоставленных.
+    // Bus is "up": restarted relay (same name) flushes the queue, starting with its own undelivered entries.
     const live = kafkaSender(BROKERS);
     const up = startAgentEventsRelay({ redis: rt.redis, send: live.send, key: outbox, consumer: "relay-1", retryMs: 200 });
     for (let i = 0; i < 100 && ((await rt.redis.xlen(outbox)) > 0 || !received.some((e) => e.type === "watch.created")); i += 1) await delay(200);
@@ -150,7 +150,7 @@ describe("agent-events: события агентов", () => {
     await live.close();
     expect(await rt.redis.xlen(outbox)).toBe(0);
 
-    // Поисковые атрибуты: SA_AGENT="watch" на наблюдении и SA_SPACE в namespace.
+    // Search attributes: SA_AGENT="watch" on watches and SA_SPACE in the namespace.
     const watches: unknown[] = [];
     for await (const wf of rt.client.workflow.list({ query: `tenant = 'acme' AND owner = '${user}' AND kind = 'watch' AND ExecutionStatus = 'Running'` })) {
       watches.push(wf.searchAttributes.agent);
@@ -170,7 +170,7 @@ describe("agent-events: события агентов", () => {
     const turn = received.find((e) => e.type === "turn.completed");
     expect(turn).toMatchObject({ agent: { id: "harness", version: 1 }, steps: 2 });
     expect(turn && "usage" in turn ? turn.usage.totalTokens : 0).toBeGreaterThan(0);
-    // Порядок внутри запуска сохраняется: ключ сообщения — tenant.
+    // Ordering within a run is preserved: the message key is tenant.
     expect(types.indexOf("approval.requested")).toBeLessThan(types.indexOf("approval.decided"));
   });
 

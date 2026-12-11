@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Процесс исполняющего контура. Роли (MB_ROLES: harness, farm, tools), клиент установки (MB_TENANT) и Build ID
-// (MB_BUILD_ID) — из окружения; полный перечень — docs/runbook/deploy.md, «Переменные окружения».
+// Execution plane process. Roles (MB_ROLES: harness, farm, tools), tenant (MB_TENANT), and Build ID
+// (MB_BUILD_ID) from env; full list in docs/runbook/deploy.md, "Environment Variables".
 import { DeviceRevocations } from "@megabrain/stream";
 import { loadProcessConfig } from "./config.js";
 import { startCortexEventsConsumer } from "./cortex-events.js";
@@ -8,7 +8,7 @@ import { createRuntime } from "./runtime.js";
 
 const config = loadProcessConfig();
 const rt = await createRuntime(config);
-// Потребитель событий cortex — в процессах с очередями инструментов: он сигналит workflow и пишет отзывы устройств.
+// Cortex event consumer runs in processes with tool queues: it signals workflows and writes device revocations.
 const events =
   config.kafkaBrokers && config.roles.includes("tools")
     ? await startCortexEventsConsumer([...config.kafkaBrokers], { client: rt.client, redis: rt.redis, revocations: new DeviceRevocations(rt.redis), notifications: rt.notifications })

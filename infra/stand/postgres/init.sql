@@ -1,2 +1,2 @@
--- База приложений megabrain-core (Space-сервис). Базы temporal и temporal_visibility создаёт temporal-schema.
+-- Application database for megabrain-core (Space service). The temporal and temporal_visibility databases are created by temporal-schema.
 CREATE DATABASE megabrain;

@@ -7,8 +7,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createWorkflowWorker } from "./create-worker.js";
 import { countRunningOnVersion, setCurrentDeploymentVersion, waitForDeploymentVersion } from "./deployment-admin.js";
 
-// Задача 7.5a на стенде: harness закреплён за версией, переходит на новую только в точке Continue-As-New
-// (по будильнику) с тем же диалогом; запуск фермы завершается на своей версии.
+// Task 7.5a on the test bench: harness is pinned to a version and switches to a new one only at Continue-As-New
+// (via alarm) with the same conversation; a farm run finishes on its original version.
 const address = process.env.TEMPORAL_ADDRESS ?? "127.0.0.1:7233";
 const namespace = process.env.MB_TENANT ?? "acme";
 
@@ -102,7 +102,7 @@ describe("agent-workflow: Обновление кода долгоживущих
             await until(() => h.query(snapshotQuery), (s) => s.messages.length === 2);
             expect(await buildIdOf(h)).toBe("v1");
 
-            // Выкат во время хода: медленная модель, текущей становится v2 — ход завершается на v1.
+            // Rollout mid-turn: slow model, v2 becomes current — the turn finishes on v1.
             modelDelayMs = 1_500;
             await h.signal(userMessageSignal, { clientMessageId: "m2", text: "во время выката" });
             await delay(300);
@@ -111,14 +111,14 @@ describe("agent-workflow: Обновление кода долгоживущих
             await until(() => client.workflow.getHandle(workflowId).query(snapshotQuery), (s) => s.messages.length === 4);
             modelDelayMs = 0;
 
-            // Будильник (если workflow ещё не перешёл сам после хода) — и он на v2 с тем же диалогом.
+            // Alarm (if the workflow has not yet transitioned on its own after the turn) — now on v2 with the same conversation.
             await client.workflow.getHandle(workflowId).signal(wakeSignal).catch(() => undefined);
             await until(() => buildIdOf(client.workflow.getHandle(workflowId)), (b) => b === "v2");
             const snap = await until(() => client.workflow.getHandle(workflowId).query(snapshotQuery), (s) => s.ready && s.messages.length === 4);
             expect(snap.messages.filter((m) => m.role === "user").map((m) => (m as { content: string }).content)).toEqual(["до выката", "во время выката"]);
             expect(await until(() => countRunningOnVersion(client, { deploymentName, buildId: "v1" }), (n) => n === 0)).toBe(0);
 
-            // Запуск фермы новой версии стартует на v2.
+            // A farm run of the new version starts on v2.
             const farm = await client.workflow.execute("agentWorkflow", {
               taskQueue,
               workflowId: `farm-${tag}`,

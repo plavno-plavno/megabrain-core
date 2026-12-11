@@ -5,7 +5,7 @@ import type { SecretReader } from "../../secrets/vault.js";
 import { redactSecrets } from "../redact.js";
 import { ToolError, type ToolHandler } from "../types.js";
 
-/** Запись подключения по идентификатору — из cortex (`GET /connections/{id}`). */
+/** Connection record by ID — from cortex (`GET /connections/{id}`). */
 export type ConnectionResolver = (connectionId: string) => Promise<ConnectionInfo>;
 
 interface Pooled {
@@ -16,18 +16,18 @@ interface Pooled {
 }
 
 export interface McpToolOptions {
-  /** Идентификатор подключения: `mcp:erp`. */
+  /** Connection ID: `mcp:erp`. */
   readonly connectionId: string;
   readonly connections: ConnectionResolver;
   readonly secrets: SecretReader;
-  /** Закрывать соединение после простоя, мс (design, решение 13: пул с вытеснением по простою). */
+  /** Close idle connection after, ms (design, decision 13: idle-eviction pool). */
   readonly idleMs?: number;
 }
 
 /**
- * Инструменты одного MCP-подключения (спека `tool-execution`, «Вызов MCP-подключения», «Изоляция секретов»).
- * Секрет берётся из хранилища в момент вызова, передаётся только в заголовке соединения и вырезается из
- * результата и ошибок; в аргументы activity, историю workflow и контекст модели он не попадает.
+ * Tools of a single MCP connection (spec `tool-execution`, "MCP connection call", "Secret isolation").
+ * The secret is fetched from storage at call time, passed only in the connection header, and stripped from
+ * results and errors; it never enters activity arguments, workflow history, or model context.
  */
 export function mcpTool(opts: McpToolOptions): ToolHandler & { close(): Promise<void>; listTools(): Promise<Record<string, { description: string; inputSchema: Record<string, unknown> }>> } {
   let pooled: Pooled | undefined;
@@ -64,7 +64,7 @@ export function mcpTool(opts: McpToolOptions): ToolHandler & { close(): Promise<
       try {
         conn = await connect(info, secret);
       } catch (e) {
-        // Исходную ошибку не прикладываем (cause): в ней может быть секрет.
+        // Do not attach the original error (cause): it may contain a secret.
         // eslint-disable-next-line preserve-caught-error
         throw new Error(hide(`cannot connect to ${opts.connectionId}: ${e instanceof Error ? e.message : String(e)}`));
       }
@@ -85,7 +85,7 @@ export function mcpTool(opts: McpToolOptions): ToolHandler & { close(): Promise<
           await conn.client.close().catch(() => undefined);
           pooled = undefined;
         }
-        // Исходную ошибку не прикладываем (cause): в ней может быть секрет.
+        // Do not attach the original error (cause): it may contain a secret.
         // eslint-disable-next-line preserve-caught-error
         throw new Error(hide(`${opts.connectionId}/${toolName}: ${e instanceof Error ? e.message : String(e)}`));
       } finally {
@@ -93,7 +93,7 @@ export function mcpTool(opts: McpToolOptions): ToolHandler & { close(): Promise<
         conn.lastUsed = Date.now();
       }
     },
-    /** Описания инструментов подключения для модели (`tools/list` сервера). */
+    /** Connection tool descriptions for the model (server's `tools/list`). */
     async listTools() {
       const info = await opts.connections(opts.connectionId);
       const secret = info.auth.mode === "service_account" ? await opts.secrets.read(info.auth.secretRef) : undefined;

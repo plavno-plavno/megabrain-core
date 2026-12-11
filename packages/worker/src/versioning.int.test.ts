@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createWorkflowWorker } from "./create-worker.js";
 import { setCurrentDeploymentVersion, waitForDeploymentVersion } from "./deployment-admin.js";
 
-// Задача 1.4 на стенде: два воркера разных версий одного развёртывания обслуживают свои workflow.
+// Task 1.4 on the stand: two workers with different versions of the same deployment serve their respective workflows.
 const address = process.env.TEMPORAL_ADDRESS ?? "127.0.0.1:7233";
 const namespace = process.env.MB_TENANT ?? "acme";
 

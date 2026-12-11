@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Стек core для десктоп-клиента с настоящим cortex (шлюз ws://127.0.0.1:18443/v1/connect).
-# Нужны: стенд (`pnpm stand:up`, базы — профиль connectors), cortex на хосте, `pnpm build`.
-# В .env cortex: CORTEX_TEMPORAL_NAMESPACE=acme, CORTEX_PROVISION_TASK_QUEUE=harness-dev — подготовка при входе
-# идёт в воркеры этого стека. Секреты не печатаются: токены и пароль оператора передаются через окружение.
+# Core stack for the desktop client with real cortex (gateway ws://127.0.0.1:18443/v1/connect).
+# Requires: testbed (`pnpm stand:up`, databases via the connectors profile), cortex on the host, `pnpm build`.
+# In cortex .env: CORTEX_TEMPORAL_NAMESPACE=acme, CORTEX_PROVISION_TASK_QUEUE=harness-dev — provisioning on sign-in
+# goes to this stack's workers. Secrets are not printed: tokens and operator password are passed via environment variables.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 CORTEX_DIR="${CORTEX_DIR:-$ROOT/../megabrain-cortex}"

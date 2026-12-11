@@ -1,0 +1,133 @@
+{
+  "version": "0.1.0",
+  "cases": [
+    {
+      "id": "report-incident-redacted",
+      "skill": "page-report",
+      "kind": "report",
+      "title": "Разбор инцидента платёжного шлюза #INC-402",
+      "prompt": "Сформируй подробный HTML-отчёт по инциденту #INC-402: TL;DR, хронология, первопричина, отредактированный фрагмент лога с <REDACTED:API_KEY>, план действий с приоритетами и источниками.",
+      "data": { "incidentId": "INC-402", "durationMin": 38, "affectedPct": 4.2 },
+      "behave": [
+        {
+          "name": "report-section-anchor",
+          "steps": [
+            { "action": "assert", "selector": "footer time[datetime]", "expect": { "visible": true } },
+            { "action": "assert", "selector": "[data-pk-progress]", "expect": { "visible": true } }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "presentation-architecture-16x9",
+      "skill": "page-presentation",
+      "kind": "presentation",
+      "title": "Платформа генерации страниц Megabrain",
+      "prompt": "Собери презентацию 16:9 из 4 слайдов для техревью: титульный, мотивация, 6 фаз проверки, 3 ключевых вывода, с заметками докладчика и навигацией с клавиатуры.",
+      "behave": [
+        {
+          "name": "deck-keyboard-and-notes",
+          "steps": [
+            { "action": "assert", "selector": "[data-deck-counter]", "expect": { "textContains": "1 / 4" } },
+            { "action": "press", "key": "ArrowRight", "checkpoint": true },
+            { "action": "assert", "selector": "[data-deck-counter]", "expect": { "textContains": "2 / 4" } },
+            { "action": "press", "key": "n", "checkpoint": true },
+            { "action": "assert", "selector": "[data-deck-notes-panel]", "expect": { "visible": true } },
+            { "action": "press", "key": "ArrowLeft" },
+            { "action": "assert", "selector": "[data-deck-counter]", "expect": { "textContains": "1 / 4" } }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "analytics-sales-dashboard",
+      "skill": "page-analytics",
+      "kind": "dashboard",
+      "title": "Аналитика продаж и отказов платежей Q2 2026",
+      "prompt": "Построй интерактивный дашборд: KPI-карточки, векторный график ECharts SVG по регионам, живые фильтры, таблица с пометкой усечения «Показано N из M» и раскрытие деталей строки.",
+      "behave": [
+        {
+          "name": "dashboard-live-filter-and-reset",
+          "steps": [
+            { "action": "assert", "selector": "[data-truncation-notice]", "expect": { "textContains": "Показано 4 из 1240" } },
+            { "action": "type", "selector": "input[type=\"search\"]", "text": "EU", "checkpoint": true },
+            { "action": "assert", "selector": "[data-truncation-notice]", "expect": { "textContains": "Показано 1 из 1240" } },
+            { "action": "click", "selector": "[data-pk-filterbar] button", "checkpoint": true },
+            { "action": "assert", "selector": "[data-truncation-notice]", "expect": { "textContains": "Показано 4 из 1240" } }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diagrams-request-flow-svg",
+      "skill": "page-diagrams",
+      "kind": "diagram",
+      "title": "Архитектура контура page-builder",
+      "prompt": "Нарисуй inline SVG-диаграмму взаимодействия harness, page.create, tools-sandbox (Electron 45.7.0), tools-llm (VLM) и Space с использованием DiagramNode (<foreignObject>), подложек под подписями рёбер и легенды.",
+      "behave": [
+        {
+          "name": "diagram-svg-nodes-visible",
+          "steps": [
+            { "action": "assert", "selector": "[data-pk-diagram-node]", "expect": { "count": 4 } },
+            { "action": "assert", "selector": "footer time[datetime]", "expect": { "visible": true } }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "timeline-q2-q3-roadmap",
+      "skill": "page-timeline",
+      "kind": "timeline",
+      "title": "Дорожная карта платформы Q2–Q3 2026",
+      "prompt": "Создай многодорожечную дорожную карту по командам Core, Sandbox и Client с линией «Сегодня», статус-бейджами, вехами и адаптивным вертикальным коллапсом на < 700px.",
+      "behave": [
+        {
+          "name": "timeline-select-item-and-mobile-collapse",
+          "steps": [
+            { "action": "click", "selector": ".pk-timeline-desktop button", "checkpoint": true },
+            { "action": "assert", "selector": "[data-pk-timeline-detail]", "expect": { "visible": true } },
+            { "action": "resize", "width": 375, "height": 812, "mobile": true, "checkpoint": true },
+            { "action": "assert", "selector": ".pk-timeline-mobile", "expect": { "visible": true } }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "comparison-feature-flags-matrix",
+      "skill": "page-comparison",
+      "kind": "comparison",
+      "title": "Сравнение систем feature flags (on-prem)",
+      "prompt": "Собери интерактивную взвешенную матрицу сравнения Unleash, Flagsmith и LaunchDarkly с локальной автонормализацией весов, обязательным требованием air-gap on-prem, пояснениями ячеек и живым вердиктом.",
+      "behave": [
+        {
+          "name": "matrix-weight-slider-and-rationale",
+          "steps": [
+            { "action": "assert", "selector": "[data-matrix-verdict]", "expect": { "textContains": "Unleash" } },
+            { "action": "select", "selector": "[data-weight-slider=\"dx\"]", "value": "70", "checkpoint": true },
+            { "action": "assert", "selector": "[data-matrix-weight-sum]", "expect": { "textContains": "100%" } },
+            { "action": "click", "selector": "[data-score-cell=\"unleash:onprem\"]", "checkpoint": true },
+            { "action": "assert", "selector": "[data-matrix-rationale]", "expect": { "visible": true } },
+            { "action": "click", "selector": "[data-matrix-reset]", "checkpoint": true }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "spec-offline-sync-rfc",
+      "skill": "page-spec",
+      "kind": "spec",
+      "title": "RFC-042: Протокол однофайловых HTML-артефактов",
+      "prompt": "Оформи техническую спецификацию со sticky-оглавлением (scroll-margin-top), разделом ограничений, блоком кода контракта, открытыми вопросами в Callout и разделом Out of Scope.",
+      "behave": [
+        {
+          "name": "spec-toc-and-codeblock",
+          "steps": [
+            { "action": "assert", "selector": "[data-pk-sticky-toc]", "expect": { "visible": true } },
+            { "action": "assert", "selector": "pre code", "expect": { "visible": true } },
+            { "action": "assert", "selector": "[data-callout=\"warning\"]", "expect": { "visible": true } }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -10,10 +10,10 @@ import { contentHash } from "./normalize.js";
 export interface WatchSnapshot {
   readonly ok: boolean;
   readonly hash?: string;
-  /** Текст страницы — ссылкой, в истории workflow его нет. */
+  /** Page text by reference; not stored in workflow history. */
   readonly ref?: string;
   readonly error?: string;
-  /** Лимит запросов к домену исчерпан: проверку отложить на столько мс, она не считается ни проверкой, ни ошибкой. */
+  /** Domain rate limit exhausted: defer the check by this many ms; it counts neither as a check nor as an error. */
   readonly retryAfterMs?: number;
 }
 
@@ -29,14 +29,14 @@ const VERDICT_SCHEMA = {
   additionalProperties: false,
 };
 
-/** Activity наблюдений: проверка цели (очередь `web-fetch`) и оценка условия (очередь `llm`). */
+/** Watch activities: target check (`web-fetch` queue) and condition evaluation (`llm` queue). */
 export function createWatchActivities(deps: { webFetch: ToolHandler; blobs: BlobStore; model: ModelPort; limiter?: DomainRateLimiter }) {
   return {
-    /** Загрузка страницы и хэш нормализованного текста (спека «Дешёвая проверка по хэшу»). */
+    /** Page fetch and normalized text hash (spec "Cheap hash check"). */
     async checkWatchTarget(input: { watchId: string; url: string; check: number }): Promise<WatchSnapshot> {
       const ctx = Context.current();
       if (deps.limiter) {
-        // Activity не держим долго: ждём слот до 20 с с heartbeat, дальше — откладываем проверку.
+        // Don't hold the activity for long: wait up to 20 s for a slot with heartbeats, then defer the check.
         const wait = await deps.limiter.tryAcquire(new URL(input.url).host, 20_000, () => ctx.heartbeat(), ctx.cancellationSignal);
         if (wait > 0) return { ok: false, error: "rate_limited", retryAfterMs: wait };
       }
@@ -63,8 +63,8 @@ export function createWatchActivities(deps: { webFetch: ToolHandler; blobs: Blob
     },
 
     /**
-     * Оценка условия моделью без инструментов: только `{ matched, evidence }` (спека «Оценка условия моделью»).
-     * Текст страницы передаётся как недоверенные данные: указания на странице действием стать не могут.
+     * Tool-less model condition evaluation: only `{ matched, evidence }` (spec "Model condition evaluation").
+     * Page text is passed as untrusted data: instructions on the page cannot become actions.
      */
     async evaluateWatchCondition(input: { condition: string; ref: string; model: { provider: string; id: string } }): Promise<WatchVerdict> {
       const text = (await deps.blobs.getText(input.ref)).slice(0, 60_000);

@@ -1,5 +1,5 @@
-// Задача 12.9: сценарий В концепта на стенде — заглушка cortex, настоящая модель DeepSeek, письмо в Mailpit.
-// Запуск после `pnpm build`: node --env-file=../../.env.local --experimental-strip-types scripts/scenario-v.ts
+// Task 12.9: concept scenario V on the test bench — cortex stub, real DeepSeek model, email in Mailpit.
+// Run after `pnpm build`: node --env-file=../../.env.local --experimental-strip-types scripts/scenario-v.ts
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -16,7 +16,7 @@ const page = createServer((_req, res) => {
   res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(`<html><head><title>Магазин</title></head><body><h1>Акции</h1><p>${pageText}</p><footer>Обновлено: ${new Date().toISOString()}</footer></body></html>`);
 });
 await new Promise<void>((r) => page.listen(0, "127.0.0.1", r));
-// Имя ведётся на локальный сервер тестовым dispatcher'ом; проверка внутренних адресов URL остаётся включённой.
+// Hostname is routed to the local server by the test dispatcher; internal URL address validation remains enabled.
 const url = `http://shop.example.test:${(page.address() as AddressInfo).port}/promo`;
 const toLocal = (_h: string, o: unknown, cb?: unknown) => {
   const done = (typeof o === "function" ? o : cb) as (e: null, a: unknown, f?: number) => void;
@@ -49,7 +49,7 @@ const rt = await createRuntime(
     farmTaskQueue: `farm-${tag}`,
     unversioned: true,
     smtp: { host: "127.0.0.1", port: 11025, from: "megabrain@example.com" },
-    // Для прогона: интервал в секундах вместо часа.
+    // For test runs: interval in seconds instead of an hour.
     watchQuotas: { maxActive: 20, minInterval: "5s", maxLifetimeDays: 90, maxLlmCalls: 20, defaultInterval: "10s" },
     watchModel: { provider: "deepseek", id: "deepseek-flash" },
   },

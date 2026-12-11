@@ -5,7 +5,7 @@ import { AiSdkModelPort } from "../model/ai-sdk.js";
 import { ScriptedLanguageModel } from "../testing/fake-model.js";
 import { createWatchActivities } from "./activities.js";
 
-// Задача 12.5: оценка условия — вызов модели без инструментов, только вердикт.
+// Task 12.5: condition evaluation — tool-less model call, verdict only.
 describe("watches: Оценка условия моделью", () => {
   const setup = async (page: string, answer: string) => {
     const blobs = new MemoryBlobStore();

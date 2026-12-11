@@ -1,9 +1,9 @@
 /**
- * Контрактные тесты cortex со стороны runtime (задача 3.4; design, решение 14).
+ * Runtime-side contract tests for cortex (task 3.4; design, decision 14).
  *
- * Набор не зависит от тестового фреймворка: каждый случай — функция, бросающая исключение при нарушении.
- * Заглушка cortex (Vitest в megabrain-core) и настоящий cortex (Jest в megabrain-cortex) прогоняют
- * одни и те же случаи против своего HTTP-адреса и общих фикстур.
+ * The suite is test-framework agnostic: each case is a function that throws on violation.
+ * The cortex stub (Vitest in megabrain-core) and real cortex (Jest in megabrain-cortex) run
+ * the same cases against their HTTP URL and shared fixtures.
  */
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { AgentSpec } from "./agent-spec.js";
@@ -25,27 +25,27 @@ import {
   type CortexErrorCode,
 } from "./cortex.js";
 
-/** Общие фикстуры контракта: их должны содержать и заглушка, и тестовая установка cortex. */
+/** Shared contract fixtures: both the stub and the cortex test instance must provide them. */
 export const CORTEX_CONTRACT_FIXTURES = {
   tenant: "acme",
-  /** Активный пользователь с правом запуска `supplier-monitor`. */
+  /** Active user with permission to run `supplier-monitor`. */
   activeUser: "user:42",
-  /** Отключённый пользователь. */
+  /** Disabled user. */
   disabledUser: "user:13",
-  /** Агент с опубликованными версиями 7 и 8; текущая — 8. */
+  /** Agent with published versions 7 and 8; current is 8. */
   agent: "supplier-monitor",
   oldVersion: 7,
   currentVersion: 8,
-  /** Остановленный агент с опубликованной версией 1. */
+  /** Stopped agent with published version 1. */
   stoppedAgent: "stopped-agent",
-  /** Открытое MCP-подключение с авторизацией сервисной учёткой. */
+  /** Open MCP connection with service-account authorization. */
   connection: "mcp:erp",
 } as const;
 
 export interface CortexContractContext {
-  /** Адрес cortex без завершающего слэша. */
+  /** Cortex URL without a trailing slash. */
   readonly baseUrl: string;
-  /** Токен технической учётки runtime. */
+  /** Runtime service-account token. */
   readonly technicalToken: string;
   readonly fetch?: typeof fetch;
 }
@@ -217,7 +217,7 @@ export const CORTEX_CONTRACT_CASES: readonly CortexContractCase[] = [
       const claims = await verifyCapability(ctx, token);
       const tools = claims.tools;
       if (tools !== undefined) {
-        // Набор меньше порога: перечень в токене; хэш по нему считается той же функцией.
+        // Set is below threshold: list in token; its hash is computed with the same function.
         check(typeof toolsHash(tools) === "string", "toolsHash failed on token tools");
         return;
       }

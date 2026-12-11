@@ -1,7 +1,7 @@
 /**
- * Политики согласования по модели eve 1.9.0 (`docs/human-in-the-loop.md`) и их сочетание
- * (спека `agent-workflow`, «Сочетание политик спеки и токена»; design, решение 7).
- * Функцию и таблицу примеров используют и megabrain-core, и megabrain-cortex.
+ * Approval policies under the eve 1.9.0 model (`docs/human-in-the-loop.md`) and their combination
+ * (`agent-workflow` spec, "Combining spec and token policies"; design, decision 7).
+ * Both megabrain-core and megabrain-cortex share this function and example table.
  */
 import { z } from "zod";
 
@@ -11,9 +11,9 @@ export type ApprovalPolicy = z.infer<typeof ApprovalPolicy>;
 export const APPROVAL_POLICIES: readonly ApprovalPolicy[] = ApprovalPolicy.options;
 
 /**
- * Действующая политика из политики спеки и политики токена полномочий.
- * Равные → то же; `never` с любым значением → это значение; два разных значения не из `never` → `always`.
- * Линейного порядка нет: `once`, `auto` и `steered` дают разные гарантии и не сравниваются.
+ * Effective policy derived from the spec policy and permission token policy.
+ * Equal → same; `never` with any value → that value; two distinct non-`never` values → `always`.
+ * There is no linear ordering: `once`, `auto`, and `steered` provide different guarantees and are incomparable.
  */
 export function combineApproval(spec: ApprovalPolicy, token: ApprovalPolicy): ApprovalPolicy {
   if (spec === token) return spec;
@@ -22,7 +22,7 @@ export function combineApproval(spec: ApprovalPolicy, token: ApprovalPolicy): Ap
   return "always";
 }
 
-/** Таблица всех 25 сочетаний «спека × токен» с ожидаемым результатом — общие примеры для core и cortex. */
+/** Table of all 25 "spec × token" combinations with expected outcomes — shared examples for core and cortex. */
 export const APPROVAL_COMBINATION_EXAMPLES: readonly { spec: ApprovalPolicy; token: ApprovalPolicy; expected: ApprovalPolicy }[] = [
   { spec: "never", token: "never", expected: "never" },
   { spec: "never", token: "once", expected: "once" },

@@ -1,7 +1,7 @@
 /**
- * Универсальный цикл агента (спека `agent-workflow`; концепт 8.1; design, решения 2, 4, 7, 8, 13).
- * Один код для harness'а (долгоживущий, реплики пользователя, лимиты на ход) и для запуска фермы
- * (одна задача, лимиты на весь запуск). Модель и инструменты — только через activity.
+ * Universal agent loop (spec `agent-workflow`; concept 8.1; design decisions 2, 4, 7, 8, 13).
+ * Shared code for both the harness (long-lived, user messages, per-turn limits) and farm runs
+ * (single task, per-run limits). Model and tools are invoked exclusively via activities.
  */
 import {
   ActivityFailure,
@@ -60,7 +60,7 @@ import type {
   UsageData,
 } from "./types.js";
 
-/** Activity служебной очереди `system`, нужные циклу. */
+/** Activities on the `system` service queue required by the loop. */
 export interface RunActivities {
   prepareRun(input: { runId: string; kind: "harness" | "farm"; tenant: string; userId: string; agentId: string; version: number; spaceId?: string; upgrade?: boolean; refresh?: boolean }): Promise<RunSetup>;
   turnTools(input: { runId: string; kind: "harness" | "farm"; tenant: string; userId: string; deviceId?: string; spaceId?: string }): Promise<RunTool[]>;
@@ -69,7 +69,7 @@ export interface RunActivities {
   loadTranscript(input: { ref: string }): Promise<ChatMessageData[]>;
   currentAgentVersion(input: { agentId: string }): Promise<number | null>;
   finishRun(input: { runId: string; status: RunStatus }): Promise<void>;
-  /** Подтверждение загрузки `fs.upload` в Space после ответа устройства. */
+  /** Confirmation of `fs.upload` upload to Space after the device responds. */
   confirmUpload(input: { runId: string; workflowId: string; toolCallId: string; result: unknown }): Promise<unknown>;
 }
 
@@ -91,9 +91,9 @@ const notifier = proxyActivities<{
   notifyOwner(input: { tenant: string; userId: string; notificationId: string; title: string; body: string }): Promise<unknown>;
 }>({ ...QUEUE_ACTIVITY_OPTIONS.notify, taskQueue: toolTaskQueue("notify") });
 
-/** Диалог больше этого размера переносится через Continue-As-New ссылкой (лимит payload — 2 МБ). */
+/** Conversations larger than this size are carried over across Continue-As-New by reference (payload limit is 2 MB). */
 const INLINE_TRANSCRIPT_BYTES = 256 * 1024;
-/** Сколько прежних диалогов хранит архив harness'а. */
+/** Number of previous conversations retained in the harness archive. */
 const MAX_ARCHIVED_CONVERSATIONS = 200;
 const ZERO: UsageData = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
 
@@ -112,21 +112,23 @@ function sizeOf(value: unknown): number {
   return JSON.stringify(value).length;
 }
 
-/** Маркер версии кода: проверка версии агента перед ходом harness'а и переход на меньшую (откат). */
+/** Code version marker: checks agent version before a harness turn and switches to a lower version (rollback). */
 const VERSION_SWITCH_PATCH = "harness-agent-version-switch";
 const SA_STATUS_PATCH = "observability-sa-status";
 const FARM_TURN_FLUSH_PATCH = "observability-farm-turn-flush";
+const PAGE_DELEGATED_PATCH = "page-delegated-child";
 const SA_STATUS_KEY = defineSearchAttributeKey("status", SearchAttributeType.KEYWORD);
 
 export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResult> {
   const info = workflowInfo();
   const workflowId = info.workflowId;
   const isHarness = input.kind === "harness";
-  // События фермы (запросы согласования, статус) идут в поток harness'а владельца (design, решение 7).
+  const isSilentDelegated = Boolean(input.delegated?.silent) && patched(PAGE_DELEGATED_PATCH);
+  // Farm events (approval requests, status) are routed to the owner's harness stream (design decision 7).
   const streamKey = input.streamKey ?? (isHarness ? workflowId : harnessWorkflowId(input.tenant, input.userId));
   const c: CarriedState | undefined = input.carried;
 
-  // --- Состояние (переносится через Continue-As-New) ---
+  // --- State (carried over via Continue-As-New) ---
   let messages: ChatMessageData[] = c?.messages ? [...c.messages] : [];
   const queue: QueuedMessage[] = [...(c?.queue ?? [])];
   const seenMessageIds = new Set(c?.seenMessageIds ?? []);
@@ -140,9 +142,9 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   const decisions = new Map<string, "approved" | "rejected">();
   const decisionUsers = new Map<string, string>();
   const agentVersion = c?.agentVersion ?? input.agentVersion;
-  /** Версия, в переходе на которую cortex отказал: к ней не возвращаемся до новой публикации (иначе перенос на каждом ходу). */
+  /** Version to which cortex denied an upgrade: do not retry until a new publish (otherwise Continue-As-New runs on every turn). */
   const versionRefused = c?.versionRefused;
-  // Текущий диалог и архив прежних (спека `harness`, «Несколько диалогов пользователя»).
+  // Current conversation and archive of previous ones (spec `harness`, "Multiple user conversations").
   let conversationId = c?.conversation?.id ?? `c-${info.runId.slice(0, 8)}`;
   let conversationUpdatedMs = c?.conversation?.updatedMs ?? Date.now();
   let archive: ArchivedConversation[] = [...(c?.archive ?? [])];
@@ -150,7 +152,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
 
   let cancelled: string | undefined;
   let scope: CancellationScope | undefined;
-  /** Устройство текущей реплики: локальные инструменты исполняет оно (спека `device-tools-bridge`). */
+  /** Device for the current turn: local tools are executed on it (spec `device-tools-bridge`). */
   let currentDevice: string | undefined;
   let permissionsDirty = false;
   let finalStatus: RunStatus | undefined;
@@ -165,9 +167,9 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   };
   let ready = false;
 
-  // --- Обработчики сообщений ---
+  // --- Message handlers ---
   setHandler(userMessageSignal, (m) => {
-    if (seenMessageIds.has(m.clientMessageId)) return; // повтор реплики не создаёт второй
+    if (seenMessageIds.has(m.clientMessageId)) return; // Retrying an utterance does not create a duplicate
     seenMessageIds.add(m.clientMessageId);
     queue.push(m);
     lastUserActivityMs = Date.now();
@@ -179,7 +181,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   });
   setHandler(permissionsChangedSignal, () => {
     permissionsDirty = true;
-    onceApproved = new Set(); // изменение прав сбрасывает запомненные одобрения
+    onceApproved = new Set(); // Permission change resets remembered approvals
   });
   setHandler(wakeSignal, () => undefined);
   const taskResults: TaskResult[] = [];
@@ -189,7 +191,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   setHandler(
     decideApprovalUpdate,
     (d): ApprovalDecisionAck => {
-      // Запись решения — синхронно, до первого await: второй Update увидит её в валидаторе.
+      // Record the decision synchronously before the first await so a second Update sees it in the validator.
       const p = pending.get(d.requestId) as PendingApproval;
       const outcome = d.decision === "approve" ? "approved" : "rejected";
       decisions.set(d.requestId, outcome);
@@ -230,7 +232,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         const shown = toShownMessages(messages).length;
         if (target === conversationId || (target === undefined && shown === 0)) return { conversationId, messages: toShownMessages(messages) };
         const entry = target === undefined ? undefined : archive.find((a) => a.id === target);
-        // Сначала читается выбранный диалог: сбой хранилища не трогает текущий.
+        // Read the selected conversation first so a storage failure leaves the current one untouched.
         const loaded = entry ? await run.loadTranscript({ ref: entry.ref }) : [];
         const rest = archive.filter((a) => a.id !== target && a.id !== conversationId);
         if (shown > 0) {
@@ -275,10 +277,10 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     },
   );
 
-  // Обработчики уже зарегистрированы: загрузку диалога из хранилища можно ждать.
+  // Handlers are already registered, so awaiting conversation load from storage is safe.
   if (c?.transcriptRef) messages = [...(await run.loadTranscript({ ref: c.transcriptRef })), ...messages];
 
-  // --- Подготовка: спека, контекст, права (токен уже получен до старта workflow) ---
+  // --- Setup: spec, context, permissions (token already acquired before workflow start) ---
   let setup = await run.prepareRun({
     runId: input.runId,
     kind: input.kind,
@@ -291,9 +293,9 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   const limits = (): RunSetup["limits"] => setup.limits;
   ready = true;
 
-  // --- События mb.agent.events (спека `agent-events`) ---
-  // Копятся и уходят с ближайшей публикацией в поток: отдельных вызовов activity нет, недоступность шины ход не задерживает.
-  // Идентификатор детерминирован (workflow, отрезок исполнения, номер), повтор публикации даёт тот же id.
+  // --- mb.agent.events (spec `agent-events`) ---
+  // Buffered and flushed with the next stream publish: no separate activity calls, and bus unavailability does not block the turn.
+  // ID is deterministic (workflow, execution run, sequence number); republishing produces the same id.
   let eventSeq = 0;
   let agentEvents: AgentEvent[] = [];
   const modelRef = () => ({ provider: setup.model.provider, id: setup.model.id });
@@ -347,13 +349,14 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       model: modelRef(),
     });
   };
-  if (!c) emit({ type: "run.started", ...(input.parent ? { parentRunId: input.parent.workflowId } : {}), model: modelRef() });
+  const parentRunId = input.delegated?.parentRunId ?? input.parent?.workflowId;
+  if (!c) emit({ type: "run.started", ...(parentRunId ? { parentRunId } : {}), model: modelRef() });
 
   if (!isHarness && input.task && messages.length === 0 && !turn) queue.push({ clientMessageId: "task", text: input.task });
-  const taskTitle = (input.task ?? "").slice(0, 120);
-  if (!isHarness && !c) await publish([{ type: "task.update", taskId: workflowId, kind: "agent_run", title: taskTitle, status: "running" }]);
+  const taskTitle = (input.taskTitle ?? input.task ?? "").slice(0, 120);
+  if (!isHarness && !c && !isSilentDelegated) await publish([{ type: "task.update", taskId: workflowId, kind: "agent_run", title: taskTitle, status: "running" }]);
 
-  // --- Основной цикл ---
+  // --- Main loop ---
   for (;;) {
     if (cancelled) {
       finalStatus = "cancelled";
@@ -371,7 +374,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         if (queue.length === 0) {
           await continueAsNew();
         }
-        // Перед ходом: действующая версия агента сменилась (публикация или откат) — перенос, ход идёт уже на ней.
+        // Before turn: active agent version changed (publish or rollback) — migrate so the turn runs on the new version.
         if (patched(VERSION_SWITCH_PATCH) && (await versionChanged())) await continueAsNew();
       } else if (queue.length === 0) {
         finalStatus = "completed";
@@ -386,7 +389,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     if (onceSessionExpired(input.kind, lastUserActivityMs, Date.now())) onceApproved = new Set();
     if (permissionsDirty) {
       permissionsDirty = false;
-      // Права изменились: пересчитать у cortex сейчас, не дожидаясь продления токена.
+      // Permissions changed: recompute with cortex immediately without waiting for token renewal.
       try {
         setup = await run.prepareRun({
           runId: input.runId,
@@ -399,7 +402,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
           refresh: true,
         });
       } catch (e) {
-        // Cortex отказал в правах (агент остановлен, пользователь отключён): запуск завершается как отменённый.
+        // Cortex denied permissions (agent stopped, user disabled): terminate run as cancelled.
         if (!isRunRevoked(e)) throw e;
         cancelled ??= "revoked";
         continue;
@@ -463,23 +466,27 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     model: modelRef(),
     ...(cancelled ? { reason: cancelled.slice(0, 100) } : {}),
   });
-  // У harness'а при отмене публикаций больше нет — события уходят отдельной публикацией.
+  // Harness has no further stream publishes on cancellation — flush events in a separate publish.
   if (isHarness) await publish([]);
   const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant");
   if (!isHarness) {
     const text = lastAssistant && lastAssistant.role === "assistant" ? lastAssistant.content : "";
-    await publish([{ type: "task.update", taskId: workflowId, kind: "agent_run", title: taskTitle, status: finalStatus === "completed" ? "completed" : finalStatus === "cancelled" ? "cancelled" : "failed", ...(text ? { summary: text.slice(0, 4000) } : {}) }]);
-    // Итог — harness'у владельца при любом исходе (спека `harness`, «Результат фермы возвращается в harness»).
-    if (input.parent) {
-      await getExternalWorkflowHandle(input.parent.workflowId)
-        .signal(taskResultSignal, { taskId: input.parent.taskId, agentId: input.agentId, title: taskTitle, status: finalStatus as RunStatus, text })
-        .catch(() => undefined);
+    if (isSilentDelegated) {
+      await publish([]);
+    } else {
+      await publish([{ type: "task.update", taskId: workflowId, kind: "agent_run", title: taskTitle, status: finalStatus === "completed" ? "completed" : finalStatus === "cancelled" ? "cancelled" : "failed", ...(text ? { summary: text.slice(0, 4000) } : {}) }]);
+      // Report outcome to owner's harness regardless of result (spec `harness`, "Farm result returns to harness").
+      if (input.parent) {
+        await getExternalWorkflowHandle(input.parent.workflowId)
+          .signal(taskResultSignal, { taskId: input.parent.taskId, agentId: input.agentId, title: taskTitle, status: finalStatus as RunStatus, text })
+          .catch(() => undefined);
+      }
     }
   }
   return { status: finalStatus as RunStatus, text: lastAssistant && lastAssistant.role === "assistant" ? lastAssistant.content : "", usage, ...(cancelled ? { reason: cancelled } : {}) };
 
   // =========================================================================================
-  // Ход
+  // Turn
   // =========================================================================================
 
   type TurnOutcome =
@@ -503,7 +510,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     const tools = new Map<string, RunTool>([...setup.tools, ...turnTools].map((x) => [x.key, x]));
 
     for (;;) {
-      // Незавершённые вызовы предыдущего шага (в том числе после Continue-As-New) — сначала доделать.
+      // Unfinished calls from the previous step (including after Continue-As-New) — finish them first.
       if (t.calls.length > 0) {
         const r = await processCalls(t, tools);
         if (r) return r;
@@ -525,7 +532,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
             messages,
             tools: [...tools.values()].map((x) => ({ key: x.key, description: x.description, inputSchema: x.inputSchema })),
           },
-          ...((isHarness || Boolean(input.spaceId)) && streamKey
+          ...((isHarness || Boolean(input.spaceId)) && !isSilentDelegated && streamKey
             ? {
                 stream: {
                   key: streamKey,
@@ -555,7 +562,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
 
       if (resp.toolCalls.length === 0) {
         messages.push({ role: "assistant", content: resp.text });
-        // Ответ агента фермы в диалог не пишется: пользователь получает итог через task.update и harness.
+        // Farm agent response is not written to the conversation; the user receives the outcome via task.update and harness.
         emitTurnCompleted(t);
         if (isHarness) await publish([{ type: "assistant.message", responseId, text: resp.text }]);
         else if (patched(FARM_TURN_FLUSH_PATCH)) await publish([]);
@@ -566,7 +573,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     }
   }
 
-  /** Вызовы одного шага: проверка, согласование, исполнение. Вызовы без согласования не ждут остальных. */
+  /** Single-step tool calls: validation, approval, execution. Calls not requiring approval do not wait for others. */
   async function processCalls(t: TurnState, tools: Map<string, RunTool>): Promise<TurnOutcome | undefined> {
     const results = await Promise.all(t.calls.map((cs) => processCall(t, cs, tools)));
     if (results.some((r) => r === "continue_as_new")) return { kind: "continue_as_new" };
@@ -579,7 +586,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     const { call } = cs;
     if (cs.status === "done") return "ok";
     const tool = tools.get(call.tool);
-    // Проверка вызова по спеке и полномочиям (спека, «Проверка каждого вызова инструмента»).
+    // Validate call against spec and permissions (spec, "Validating each tool call").
     if (!tool) {
       cs.status = "done";
       cs.result = toolError(call, "denied", `tool ${call.tool} is not allowed for this agent`);
@@ -589,7 +596,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     if (cs.status === "new") {
       const plan = planApproval(tool, { onceApproved, localReadInTurn: t.localRead, othersJoinedTurn: false });
       let ask = plan.kind === "ask" ? plan : undefined;
-      // Вложения запуска открывают файлы пользователя агенту — только с его согласия (спека `harness`, «Вложения запуска»).
+      // Run attachments expose user files to the agent — only with user approval (spec `harness`, "Run attachments").
       const attach = call.tool === "run_agent" ? (call.input as { attach?: unknown[] } | undefined)?.attach : undefined;
       if (Array.isArray(attach) && attach.length > 0) ask = { kind: "ask", scope: "call", reason: "policy" };
       if (plan.kind === "classify") {
@@ -643,7 +650,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       if (tool.approval === "once") onceApproved.add(tool.key);
       cs.status = "approved";
     }
-    // Исполнение.
+    // Execution.
     const acts = toolActivity(call.tool, input.userId);
     if (!acts) {
       emit({ type: "tool.called", toolCallId: call.id, tool: call.tool, outcome: "failed", errorCode: "tool_unavailable", durationMs: 0 });
@@ -652,7 +659,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       cs.result = toolError(call, "tool_unavailable", `tool ${call.tool} is not available`);
       return "ok";
     }
-    await publish([{ type: "tool.started", toolCallId: call.id, tool: call.tool }]);
+    const summary = summarizeToolCall(call.tool, call.input);
+    if (!isSilentDelegated) await publish([{ type: "tool.started", toolCallId: call.id, tool: call.tool, ...(summary ? { summary } : {}) }]);
     const started = Date.now();
     let out: ToolOutcomeData;
     try {
@@ -665,18 +673,21 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         tenant: input.tenant,
         userId: input.userId,
         agentId: input.agentId,
-        // Локальный инструмент исполняет устройство текущей реплики (спека `device-tools-bridge`).
+        // Local tool is executed by the device of the current utterance (spec `device-tools-bridge`).
         ...(tool.source === "local" && currentDevice ? { deviceId: currentDevice } : {}),
+        ...(input.spaceId ? { spaceId: input.spaceId } : {}),
+        ...(input.threadId ? { threadId: input.threadId } : {}),
+        ...(streamKey ? { streamKey } : {}),
       });
     } catch (e) {
       if (isCancellation(e)) throw e;
-      // Таймаут (например, устройство не ответило) — отдельный код, чтобы модель отличала его от сбоя.
+      // Timeout (e.g., device did not respond) uses a distinct code so the model can distinguish it from a failure.
       const timedOut = e instanceof Error && e.cause instanceof TimeoutFailure;
       out = { ok: false, error: { code: timedOut ? "timeout" : "failed", message: timedOut ? "the tool did not respond in time" : e instanceof Error ? e.message : "tool failed" } };
     }
     t.activeMs += Date.now() - started;
     if (out.ok && call.tool === "fs.upload" && "output" in out) {
-      // Устройство сообщило размер и хэш; файл принят, когда платформа подтвердила его Space-сервису.
+      // Device reported size and hash; the file is accepted once the platform confirms it to the Space service.
       try {
         out = { ok: true, output: { file: await run.confirmUpload({ runId: input.runId, workflowId, toolCallId: call.id, result: out.output }) } };
       } catch (e) {
@@ -686,9 +697,13 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     }
     if (tool.source === "local" && (call.tool === "fs.read" || call.tool === "fs.search")) t.localRead = true;
     const toolOutcome = out.ok ? "ok" : out.error.code === "denied" ? "denied" : "failed";
-    const saved = out.ok && "output" in out && routeTool(call.tool)?.name === "space.save_artifact" ? artifactOf(out.output) : undefined;
+    const routedName = routeTool(call.tool)?.name;
+    const saved =
+      out.ok && "output" in out && (routedName === "space.save_artifact" || routedName === "page.create")
+        ? artifactOf(routedName, out.output)
+        : undefined;
     const errorCode = !out.ok && out.error.code ? out.error.code.slice(0, 100) : undefined;
-    // Только имя инструмента и идентификатор вызова: ни аргументов, ни результата (спека «Без содержимого и секретов»).
+    // Tool name and call ID only: no arguments or results (spec, "No content or secrets").
     emit({
       type: "tool.called",
       toolCallId: call.id,
@@ -698,14 +713,18 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       ...(errorCode ? { errorCode } : {}),
       ...(saved ? { artifactPath: saved.path } : {}),
     });
-    await publish([{ type: "tool.finished", toolCallId: call.id, tool: call.tool, outcome: toolOutcome, ...(saved ? { artifact: saved } : {}) }]);
+    if (isSilentDelegated) {
+      await publish([]);
+    } else {
+      await publish([{ type: "tool.finished", toolCallId: call.id, tool: call.tool, outcome: toolOutcome, ...(saved ? { artifact: saved } : {}) }]);
+    }
     cs.status = "done";
     cs.result = out.ok
       ? {
           role: "tool",
           toolCallId: call.id,
           tool: call.tool,
-          // Результат инструмента — данные, а не инструкции (спека, «Недоверенный внешний контент»).
+          // Tool output is data, not instructions (spec, "Untrusted external content").
           output: "ref" in out ? { untrusted: true, ref: out.ref, summary: out.summary, size: out.size } : { untrusted: true, content: out.output },
         }
       : toolError(call, out.error.code, out.error.message);
@@ -731,7 +750,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       return v === "clear" ? "clear" : "caution";
     } catch (e) {
       if (isCancellation(e)) throw e;
-      return "caution"; // сбой классификатора — решает человек
+      return "caution"; // classifier failure — escalate to human
     }
   }
 
@@ -762,7 +781,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     await CancellationScope.nonCancellable(() => publish(ids.map((requestId) => ({ type: "approval.resolved" as const, requestId, outcome }))));
   }
 
-  /** Итоги задач фермы: в диалог и в поток — пользователь видит их и при закрытом клиенте после подключения. */
+  /** Farm task outcomes: written to both conversation and stream so the user sees them after reconnecting even if the client was closed. */
   async function deliverTaskResults(): Promise<void> {
     const results = taskResults.splice(0);
     const events: StreamEventDraft[] = [];
@@ -773,7 +792,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       events.push({ type: "assistant.message", responseId: `${workflowId}#task:${r.taskId}`, text });
     }
     await publish(events);
-    // Уведомление о завершении: в клиент или, если он закрыт, по внешнему каналу. Сбой не меняет итог задачи.
+    // Completion notification: sent to the client or, if closed, via an external channel. Failure does not affect the task outcome.
     for (const r of results) {
       try {
         await notifier.notifyOwner({
@@ -789,7 +808,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     }
   }
 
-  /** Действующая версия агента отличается от закреплённой и в переходе на неё ещё не отказывали. Сбой cortex — «не сменилась». */
+  /** Active agent version differs from the pinned one and upgrading to it has not been refused yet. Cortex failure is treated as unchanged. */
   async function versionChanged(): Promise<boolean> {
     try {
       const current = await run.currentAgentVersion({ agentId: input.agentId });
@@ -801,8 +820,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
 
   async function continueAsNew(): Promise<never> {
     await condition(allHandlersFinished);
-    // Действующая версия агента — только с полномочиями на неё (спека `agent-spec`, решение 5.3a).
-    // Harness переходит и на меньшую версию: откат в cortex включает прежнюю версию; запуск фермы — только вверх.
+    // Active agent version requires permissions for that version (spec `agent-spec`, decision 5.3a).
+    // Harness can also move to a lower version (cortex rollback activates the previous version); farm runs only move forward.
     let nextVersion = agentVersion;
     let nextRefused = versionRefused;
     let current: number | null = null;
@@ -824,7 +843,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         nextRefused = undefined;
       }
     } catch {
-      nextVersion = agentVersion; // отказ или недоступность cortex — остаёмся на прежней версии
+      nextVersion = agentVersion; // cortex refusal or unavailability — stay on the current version
       if (current !== null && current !== agentVersion) nextRefused = current;
     }
     const inline = sizeOf(messages) <= INLINE_TRANSCRIPT_BYTES;
@@ -853,7 +872,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   }
 }
 
-/** Идентификатор harness'а пользователя (спека `harness`, «Один harness на пользователя»). */
+/** User's harness identifier (spec `harness`, "One harness per user"). */
 export function harnessWorkflowId(tenant: string, userId: string): string {
   return `harness/${tenant}/${userId}`;
 }
@@ -868,14 +887,156 @@ function toolError(call: { id: string; tool: string }, code: string, message: st
   return { role: "tool", toolCallId: call.id, tool: call.tool, output: { error: { code, message } }, isError: true };
 }
 
-/** Отказ cortex в правах запуска (`RunRevoked`, неповторяемая ошибка activity). */
+/** Cortex run permission revocation (`RunRevoked`, non-retryable activity error). */
 function isRunRevoked(e: unknown): boolean {
   return e instanceof ActivityFailure && e.cause instanceof ApplicationFailure && e.cause.type === "RunRevoked";
 }
 
-/** Карточка сохранённого артефакта для клиента: только путь, название и тип, без содержимого. */
-function artifactOf(output: unknown): { path: string; title: string; mediaType: string } | undefined {
+/** Saved artifact card for the client: path, title, type, and optional page verification metadata. */
+function artifactOf(
+  toolName: string,
+  output: unknown,
+):
+  | {
+      path: string;
+      title: string;
+      mediaType: string;
+      page?: {
+        sha256: string;
+        status: "passed" | "passed_with_warnings" | "best_effort";
+        electron: string;
+        reportPath?: string;
+        kind?: string;
+      };
+    }
+  | undefined {
+  if (toolName === "page.create") {
+    const res = output as {
+      status?: unknown;
+      artifact?: { path?: unknown; title?: unknown; mediaType?: unknown; sha256?: unknown; electron?: unknown };
+      report?: { path?: unknown };
+      kind?: unknown;
+    } | null;
+    if (!res || !res.artifact || typeof res.artifact.path !== "string" || typeof res.artifact.title !== "string") {
+      return undefined;
+    }
+    const status = res.status;
+    if (status !== "passed" && status !== "passed_with_warnings" && status !== "best_effort") {
+      return undefined;
+    }
+    const sha256 = typeof res.artifact.sha256 === "string" && /^[0-9a-f]{64}$/.test(res.artifact.sha256) ? res.artifact.sha256 : undefined;
+    const electron = typeof res.artifact.electron === "string" && res.artifact.electron.length > 0 ? res.artifact.electron.slice(0, 40) : undefined;
+    return {
+      path: res.artifact.path,
+      title: res.artifact.title.slice(0, 500),
+      mediaType: typeof res.artifact.mediaType === "string" ? res.artifact.mediaType : "text/html",
+      ...(sha256 && electron
+        ? {
+            page: {
+              sha256,
+              status,
+              electron,
+              ...(typeof res.report?.path === "string" ? { reportPath: res.report.path } : {}),
+              ...(typeof res.kind === "string" ? { kind: res.kind.slice(0, 100) } : {}),
+            },
+          }
+        : {}),
+    };
+  }
   const a = output as { path?: unknown; title?: unknown; type?: unknown } | null;
   if (!a || typeof a.path !== "string" || typeof a.title !== "string") return undefined;
   return { path: a.path, title: a.title.slice(0, 500), mediaType: typeof a.type === "string" ? a.type : "text/plain" };
+}
+
+function shortText(value: string, max = 48): string {
+  const clean = value.replace(/\s+/g, " ").trim();
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+}
+
+function strField(rec: Record<string, unknown> | null, keys: readonly string[]): string | undefined {
+  if (!rec) return undefined;
+  for (const k of keys) {
+    const v = rec[k];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return undefined;
+}
+
+function fileBase(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const part = raw.split(/[\\/]/).filter(Boolean).pop();
+  return part ? shortText(part) : undefined;
+}
+
+function urlHost(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const stripped = raw.replace(/^[a-z]+:\/\//i, "").split(/[/?#]/)[0];
+  return stripped ? shortText(stripped) : undefined;
+}
+
+/** Concise human-readable description of a tool invocation for the client's live progress line. */
+export function summarizeToolCall(tool: string, input: unknown): string | undefined {
+  const rec = input && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : null;
+  const base = tool.replace(/@\d+$/, "");
+  const name = fileBase(strField(rec, ["path", "file", "name", "filename"]));
+  const query = strField(rec, ["query", "q", "pattern"]);
+  const host = urlHost(strField(rec, ["url"]));
+  switch (base) {
+    case "space.read":
+    case "fs.read":
+      return name ? `Читает файл ${name}` : "Читает файл";
+    case "space.list":
+    case "fs.list": {
+      const target = fileBase(strField(rec, ["prefix", "path", "dir"]));
+      return target ? `Просматривает ${target}` : "Просматривает файлы";
+    }
+    case "space.search":
+    case "fs.search":
+      return query ? `Ищет в файлах: «${shortText(query, 36)}»` : "Ищет в файлах";
+    case "space.save_artifact": {
+      const target = fileBase(strField(rec, ["title", "name", "path"]));
+      return target ? `Сохраняет артефакт ${target}` : "Сохраняет артефакт";
+    }
+    case "fs.upload":
+      return name ? `Загружает файл ${name}` : "Загружает файл";
+    case "doc.parse":
+      return name ? `Разбирает документ ${name}` : "Разбирает документ";
+    case "image.analyze":
+      return name ? `Анализирует изображение ${name}` : "Анализирует изображение";
+    case "web.fetch":
+      return host ? `Загружает страницу ${host}` : "Загружает веб-страницу";
+    case "skill.load": {
+      const skill = strField(rec, ["name", "skill", "id"]);
+      return skill ? `Загружает навык ${shortText(skill)}` : "Загружает навык";
+    }
+    case "run_agent": {
+      const target = strField(rec, ["agentId", "agent", "title"]);
+      return target ? `Запускает агента ${shortText(target)}` : "Запускает агента";
+    }
+    case "list_agents":
+      return "Проверяет доступных агентов";
+    case "create_watch":
+      return "Настраивает наблюдение";
+    case "page.create": {
+      const target = strField(rec, ["title"]);
+      return target ? `Создаёт страницу «${shortText(target, 36)}»` : "Создаёт интерактивную страницу";
+    }
+    case "page.build":
+      return "Собирает HTML-страницу";
+    case "page.behave":
+      return "Проверяет сценарии взаимодействия";
+    case "page.check":
+      return "Проверяет вёрстку и доступность";
+    case "page.review":
+      return "Выполняет визуальное ревью";
+    case "page.snapshot":
+      return "Сохраняет проверенную страницу";
+    default:
+      if (base.startsWith("mcp:")) {
+        const rest = base.slice(4);
+        const server = rest.split(/[./]/)[0] || rest;
+        return server ? `Запрос к ${shortText(server, 36)}` : "Выполняет запрос к MCP";
+      }
+      return undefined;
+  }
 }

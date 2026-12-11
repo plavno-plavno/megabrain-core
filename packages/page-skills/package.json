@@ -1,0 +1,31 @@
+{
+  "name": "@megabrain/page-skills",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Платформенный пакет навыков и инструкций системного агента page-builder (MIT, адаптировано из f-labs-io/agent-html-skills)",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "skills",
+    "blocks",
+    "instructions",
+    "THIRD_PARTY_NOTICES"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "sync:check": "node scripts/sync-skills.mjs --check",
+    "sync:write": "node scripts/sync-skills.mjs --write",
+    "eval:smoke": "node --experimental-strip-types evals/run-smoke.ts"
+  },
+  "dependencies": {
+    "@megabrain/contracts": "workspace:*"
+  }
+}

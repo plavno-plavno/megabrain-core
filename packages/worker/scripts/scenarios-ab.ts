@@ -1,5 +1,5 @@
-// Задача 9.8: сценарии А и Б концепта на стенде с заглушкой cortex и настоящей моделью DeepSeek.
-// Запуск после `pnpm build`: node --env-file=../../.env.local --experimental-strip-types scripts/scenarios-ab.ts
+// Task 9.8: concept scenarios A and B on the test bench with cortex stub and real DeepSeek model.
+// Run after `pnpm build`: node --env-file=../../.env.local --experimental-strip-types scripts/scenarios-ab.ts
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { S3BlobStore, startTestMcpServer } from "@megabrain/activities";

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Сквозная проверка stage-1 с настоящим cortex (группа 12 stage-1-first-launch в megabrain-cortex).
-# Нужны: стенд (`pnpm stand:up`), cortex на хосте (`node dist/main` в megabrain-cortex, порт из APP_PORT).
-# Секреты не печатаются: токены технических аккаунтов и пароль оператора идут только через окружение.
+# End-to-end stage-1 check with real cortex (group 12 stage-1-first-launch in megabrain-cortex).
+# Requires: testbed (`pnpm stand:up`), cortex on the host (`node dist/main` in megabrain-cortex, port from APP_PORT).
+# Secrets are not printed: service account tokens and operator password are passed only via environment variables.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 CORTEX_DIR="${CORTEX_DIR:-$ROOT/../megabrain-cortex}"

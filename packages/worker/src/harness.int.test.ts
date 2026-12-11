@@ -8,8 +8,8 @@ import { snapshotQuery, userMessageSignal } from "@megabrain/workflows";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createRuntime, type Runtime } from "./runtime.js";
 
-// Задачи 9.1–9.5, 9.7 на стенде: настоящие Temporal, Redis, S3, OpenBao, заглушка cortex, тестовый MCP-сервер ERP
-// и сценарная модель (детерминированные ответы). Сценарий А концепта — «Сколько на складе позиции X».
+// Tasks 9.1–9.5, 9.7 on staging: real Temporal, Redis, S3, OpenBao, cortex stub, test ERP MCP server
+// and scripted model (deterministic responses). Concept scenario A — "How much of item X is in stock".
 const env = {
   temporal: process.env.TEMPORAL_ADDRESS ?? "127.0.0.1:7233",
   ns: process.env.MB_TENANT ?? "acme",
@@ -17,7 +17,7 @@ const env = {
   s3: process.env.MB_S3_ENDPOINT ?? "http://127.0.0.1:18333",
   vault: process.env.MB_VAULT_ADDR ?? "http://127.0.0.1:18200",
 };
-const s3 = { endpoint: env.s3, bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret", prefix: `test/${process.pid}-${Date.now()}/` };  // свой префикс: тесты не трогают тексты стенда (platform/)
+const s3 = { endpoint: env.s3, bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret", prefix: `test/${process.pid}-${Date.now()}/` };  // separate prefix: tests do not touch staging texts (platform/)
 
 type Prompt = LanguageModelV4CallOptions["prompt"];
 const lastMessage = (p: Prompt) => p[p.length - 1];
@@ -28,14 +28,14 @@ const lastUserText = (p: Prompt): string => {
 const toolNames = (o: LanguageModelV4CallOptions) => (o.tools ?? []).map((t) => ("name" in t ? t.name : ""));
 const toolResultText = (p: Prompt) => JSON.stringify(lastMessage(p));
 
-/** Сценарная модель: по последней реплике решает, какой инструмент вызвать, по результату — что ответить. */
+/** Scripted model: decides which tool to call from the latest turn, and what to reply from the result. */
 function script(o: LanguageModelV4CallOptions): ScriptedReply {
   const last = lastMessage(o.prompt);
   const user = lastUserText(o.prompt);
   if (last?.role === "user") {
     if (user.includes("складе")) return { toolCalls: [{ id: `c-${randomUUID().slice(0, 6)}`, name: "mcp_erp_stock_get", input: { sku: "A-1" } }] };
     if (user.includes("агенты")) return { toolCalls: [{ id: `c-${randomUUID().slice(0, 6)}`, name: "list_agents", input: {} }] };
-    // Harness делегирует (у него есть run_agent), агент фермы выполняет задачу сам.
+    // Harness delegates (it has run_agent), while the farm agent executes the task itself.
     if (user.includes("обзор поставщиков") && toolNames(o).includes("run_agent")) {
       return { toolCalls: [{ id: `c-${randomUUID().slice(0, 6)}`, name: "run_agent", input: { agentId: "supplier-monitor", task: "Собери обзор поставщиков категории Y" } }] };
     }
@@ -75,7 +75,7 @@ describe("harness: сквозной на стенде", () => {
     erp = await startTestMcpServer(secret);
     stub = await startStub((c) => {
       c.connections["mcp:erp"] = { url: erp.url, transport: "streamable-http", auth: { mode: "service_account", secretRef: `${secretPath}#token` } };
-      // Пользователь без доступа к ERP — для проверки набора инструментов по роли.
+      // User without ERP access — for verifying role-based tool sets.
       c.users["user:7"] = { ...(c.users["user:7"] as NonNullable<(typeof c.users)[string]>), deniedTools: ["mcp:erp/stock.get", "mcp:erp/items.search"] };
     });
     const blobs = new S3BlobStore({ bucket: s3.bucket, prefix: s3.prefix, config: { endpoint: s3.endpoint, credentials: { accessKeyId: s3.accessKeyId, secretAccessKey: s3.secretAccessKey } } });
@@ -99,7 +99,7 @@ describe("harness: сквозной на стенде", () => {
       },
       { modelResolver: () => model },
     );
-    // Следы прошлых прогонов: harness'ы тех же пользователей, их потоки и присутствие устройств.
+    // Leftovers from previous runs: harnesses of the same users, their streams, and device presence.
     for (const u of ["user:42", "user:7"]) {
       await rt.client.workflow.getHandle(`harness/acme/${u}`).terminate("test setup").catch(() => undefined);
       await rt.stream.redis.del(rt.stream.key(`harness/acme/${u}`), `mb:presence:acme:${u}`);

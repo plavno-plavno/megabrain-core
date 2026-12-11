@@ -10,8 +10,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { emailChannel, whatsappChannel } from "./channels.js";
 import { createNotifyActivities, type NotifyInput } from "./notify.js";
 
-// Задачи 13.1–13.3, 13.5, 13.7, 13.8 на стенде: поток Redis, Mailpit (SMTP), заглушка cortex для контактов,
-// HTTP-заглушка WhatsApp Cloud API (настоящая песочница провайдера требует аккаунта заказчика).
+// Tasks 13.1–13.3, 13.5, 13.7, 13.8 on testbed: Redis stream, Mailpit (SMTP), cortex stub for contacts,
+// HTTP stub for WhatsApp Cloud API (the real provider sandbox requires a customer account).
 const MAILPIT = "http://127.0.0.1:18025";
 const redis = new Redis(process.env.MB_REDIS_URL ?? "redis://127.0.0.1:16379");
 
@@ -50,7 +50,7 @@ describe("notifications: доставка", () => {
   beforeAll(async () => {
     stub = await startStub((c) => {
       (c.users["user:7"] as { phone: string | null }).phone = null;
-      // Пользователь без e-mail (SSO не передал) и без номера.
+      // User without email (not provided by SSO) and without phone number.
       c.users["user:8"] = { ...(c.users["user:7"] as object), email: null, phone: null } as (typeof c.users)[string];
     });
     wa = createServer((req, res) => {

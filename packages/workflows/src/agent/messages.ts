@@ -2,14 +2,14 @@ import { defineQuery, defineSignal, defineUpdate } from "@temporalio/workflow";
 import type { ShownMessage } from "@megabrain/contracts";
 import type { ApprovalScope, ChatMessageData, PendingApproval, RunStatus, UsageData } from "./types.js";
 
-/** Реплика пользователя в harness (спека `client-gateway`, «Маршрутизация только в свой harness»). */
+/** User utterance to harness (spec `client-gateway`, "Route only to own harness"). */
 export const userMessageSignal = defineSignal<[{ clientMessageId: string; text: string; attachments?: string[]; deviceId?: string }]>("userMessage");
 
 export interface ApprovalDecisionInput {
   readonly requestId: string;
   readonly decisionId: string;
   readonly decision: "approve" | "reject";
-  /** Пользователь, приславший решение; принимается только от согласующего. */
+  /** User who submitted the decision; accepted only from the designated approver. */
   readonly userId: string;
 }
 export interface ApprovalDecisionAck {
@@ -17,17 +17,17 @@ export interface ApprovalDecisionAck {
   readonly outcome: "approved" | "rejected";
   readonly scope: ApprovalScope;
 }
-/** Решение по согласованию: валидатор отсекает второе решение и решение постороннего (design, решение 7). */
+/** Approval decision: validator rejects duplicate decisions and decisions from unauthorized users (design, decision 7). */
 export const decideApprovalUpdate = defineUpdate<ApprovalDecisionAck, [ApprovalDecisionInput]>("decideApproval");
 
-/** Отмена запуска (спека `agent-workflow`, «Отмена»). */
+/** Run cancellation (spec `agent-workflow`, "Cancellation"). */
 export const cancelSignal = defineSignal<[{ reason?: string }]>("cancel");
-/** Права изменились (событие cortex): пересчитать набор инструментов и сбросить одобрения `once`. */
+/** Permissions changed (cortex event): recompute toolset and clear `once` approvals. */
 export const permissionsChangedSignal = defineSignal<[{ eventId: string }]>("permissionsChanged");
-/** «Будильник» при выводе старой версии воркеров (design, решение 13). */
+/** Wake-up signal when draining an old worker version (design, decision 13). */
 export const wakeSignal = defineSignal("wake");
 
-/** Диалог в списке (спека `harness`, «Несколько диалогов пользователя»). */
+/** Conversation entry in the list (spec `harness`, "Multiple user conversations"). */
 export interface ConversationInfo {
   readonly id: string;
   readonly title: string;
@@ -39,26 +39,26 @@ export interface ConversationResult {
   readonly messages: readonly ShownMessage[];
 }
 /**
- * Сделать диалог текущим; без `conversationId` — начать новый. Только в простое harness'а.
- * Отказ валидатора начинается с кода: `forbidden:`, `conflict:`, `not_found:`.
+ * Set the active conversation, or start a new one when `conversationId` is omitted. Only allowed while harness is idle.
+ * Validator rejection messages start with an error code: `forbidden:`, `conflict:`, `not_found:`.
  */
 export const switchConversationUpdate = defineUpdate<ConversationResult, [{ userId: string; conversationId?: string }]>("switchConversation");
-/** Текст диалога (текущего или архивного) без переключения. */
+/** Transcript of a conversation (current or archived) without switching to it. */
 export const readConversationUpdate = defineUpdate<ConversationResult, [{ userId: string; conversationId: string }]>("readConversation");
 
 export interface RunSnapshot {
-  /** `false`, пока новый отрезок загружает диалог и готовится: снимок ещё неполный, его нужно запросить позже. */
+  /** `false` while a new execution run is loading the conversation and initializing: the snapshot is incomplete and must be requested again later. */
   readonly ready: boolean;
   readonly status: "running" | "waiting_approval" | "idle" | RunStatus;
   readonly agent: { readonly id: string; readonly version: number };
   readonly messages: readonly ChatMessageData[];
   readonly pendingApprovals: readonly PendingApproval[];
   readonly usage: UsageData;
-  /** Текущий диалог harness'а и список: текущий и архив, новые сверху. */
+  /** Harness's current conversation and list of conversations (current and archived, newest first). */
   readonly conversationId?: string;
   readonly conversations?: readonly ConversationInfo[];
 }
-/** Итог запуска агента фермы, отправленный harness'у владельца (спека `harness`, «Результат фермы возвращается в harness»). */
+/** Farm agent run outcome sent to the owner's harness (spec `harness`, "Farm result returns to harness"). */
 export interface TaskResult {
   readonly taskId: string;
   readonly agentId: string;
@@ -68,5 +68,5 @@ export interface TaskResult {
 }
 export const taskResultSignal = defineSignal<[TaskResult]>("taskResult");
 
-/** Снимок состояния — для `stream.snapshot` и восстановления диалога. */
+/** State snapshot for `stream.snapshot` and conversation recovery. */
 export const snapshotQuery = defineQuery<RunSnapshot>("snapshot");

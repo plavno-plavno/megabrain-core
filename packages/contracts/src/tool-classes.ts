@@ -1,16 +1,16 @@
 /**
- * Классы инструментов и их очереди Temporal (спека `tool-execution`, «Исполнение в очереди своего класса»;
- * концепт 7.1, 12). Функция чистая: её используют и workflow (выбор очереди), и воркеры.
+ * Tool classes and their Temporal queues (`tool-execution` spec, "Execution in Class-Specific Queue";
+ * concept 7.1, 12). Pure function: used by both workflows (queue selection) and workers.
  */
 
-export const TOOL_QUEUES = ["llm", "mcp", "web-fetch", "docs", "space", "system", "device", "notify"] as const;
+export const TOOL_QUEUES = ["llm", "mcp", "web-fetch", "docs", "space", "system", "device", "notify", "sandbox"] as const;
 export type ToolQueue = (typeof TOOL_QUEUES)[number];
 
-/** Системные инструменты harness'а: работают с Temporal и сервисами платформы, а не с внешним миром. */
+/** Harness system tools: interact with Temporal and platform services rather than the outside world. */
 export const SYSTEM_TOOLS = ["skill.load", "list_agents", "run_agent", "create_watch", "list_watches", "cancel_watch", "image.analyze"] as const;
 export type SystemToolName = (typeof SYSTEM_TOOLS)[number];
 
-/** Локальные инструменты устройства этапа 1 — дублирует `LocalToolName` протокола. */
+/** Stage 1 local device tools — mirrors protocol `LocalToolName`. */
 export const LOCAL_TOOLS = ["fs.list", "fs.stat", "fs.search", "fs.read", "fs.upload"] as const;
 
 export type ToolSource = "registry" | "mcp" | "system" | "local";
@@ -18,9 +18,20 @@ export type ToolSource = "registry" | "mcp" | "system" | "local";
 export interface ToolRoute {
   readonly source: ToolSource;
   readonly queue: ToolQueue;
-  /** Имя без версии: `web.fetch` для `web.fetch@1`. */
+  /** Name without version: `web.fetch` for `web.fetch@1`. */
   readonly name: string;
 }
+
+/** Low-level platform-only page tools assignable solely to `page-builder`. */
+export const PAGE_SYSTEM_TOOL_KEYS = [
+  "page.write_files@1",
+  "page.load_data@1",
+  "page.build@1",
+  "page.behave@1",
+  "page.check@1",
+  "page.review@1",
+  "page.snapshot@1",
+] as const;
 
 const REGISTRY_QUEUES: Readonly<Record<string, ToolQueue>> = {
   "web.fetch": "web-fetch",
@@ -28,9 +39,17 @@ const REGISTRY_QUEUES: Readonly<Record<string, ToolQueue>> = {
   "space.read": "space",
   "space.save_artifact": "space",
   "space.delete": "space",
+  "page.create": "system",
+  "page.write_files": "sandbox",
+  "page.load_data": "sandbox",
+  "page.build": "sandbox",
+  "page.behave": "sandbox",
+  "page.check": "sandbox",
+  "page.snapshot": "sandbox",
+  "page.review": "llm",
 };
 
-/** Очередь и источник инструмента по его ключу; `undefined` — неизвестный инструмент. */
+/** Tool queue and source by its key; `undefined` for an unknown tool. */
 export function routeTool(key: string): ToolRoute | undefined {
   if (key.startsWith("mcp:")) return { source: "mcp", queue: "mcp", name: key };
   if ((SYSTEM_TOOLS as readonly string[]).includes(key)) return { source: "system", queue: "system", name: key };
@@ -43,7 +62,7 @@ export function routeTool(key: string): ToolRoute | undefined {
   return undefined;
 }
 
-/** Ключ операции для идемпотентности побочных эффектов (спека `tool-execution`; концепт 7.3). */
+/** Operation key for side-effect idempotency (`tool-execution` spec; concept 7.3). */
 export function idempotencyKey(workflowId: string, toolCallId: string): string {
   return `${workflowId}/${toolCallId}`;
 }

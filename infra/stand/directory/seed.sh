@@ -1,6 +1,6 @@
 #!/bin/sh
-# Оргструктура тест-плана: Москва/Продажи, Москва/ИТ, Казань/Продажи, Бухгалтерия; 12 пользователей,
-# среди них отключённый, без e-mail и лежащий в CN=Users. Учётная запись чтения svc-megabrain.
+# Test-plan org chart: Moscow/Sales, Moscow/IT, Kazan/Sales, Accounting; 12 users,
+# including a disabled user, one without e-mail, and one located in CN=Users. Read-only account: svc-megabrain.
 set -eu
 BASE="DC=corp,DC=local"
 ou() { samba-tool ou create "$1,$BASE" >/dev/null; }
@@ -9,7 +9,7 @@ ou "OU=Казань"; ou "OU=Продажи,OU=Казань"
 ou "OU=Бухгалтерия"
 ou "OU=Service"
 
-# user <login> <Имя> <Фамилия> <OU относительно корня или -> <департамент>
+# user <login> <FirstName> <LastName> <OU relative to root or -> <department>
 user() {
   if [ "$4" = "-" ]; then where=""; else where="--userou=$4"; fi
   if [ -n "$5" ]; then dept="--department=$5"; else dept=""; fi
@@ -30,7 +30,7 @@ user orlov     "Николай"  "Орлов"     "-"                     ""
 user nomail    "Без"      "Почты"     "OU=ИТ,OU=Москва"       "ИТ"
 
 samba-tool user disable lebedev >/dev/null
-# Без e-mail: ни mail, ни userPrincipalName.
+# No e-mail: neither mail nor userPrincipalName.
 cat > /tmp/nomail.ldif <<LDIF
 dn: CN=Без Почты,OU=ИТ,OU=Москва,$BASE
 changetype: modify

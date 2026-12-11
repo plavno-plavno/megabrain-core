@@ -4,28 +4,28 @@ import type { CortexClient } from "@megabrain/auth";
 import type { MailboxSender, PhoneCodeSender } from "./channels.js";
 import type { PresenceRegistry, RedisStreamPort } from "@megabrain/stream";
 
-/** Уведомление владельцу (спека `notifications`). */
+/** Owner notification (`notifications` spec). */
 export interface NotifyInput {
   readonly tenant: string;
   readonly userId: string;
-  /** Идентификатор уведомления: повтор доставки с ним не даёт второго сообщения. */
+  /** Notification ID: delivery retries with this ID do not send duplicate messages. */
   readonly notificationId: string;
   readonly title: string;
   readonly body: string;
-  /** Канал, указанный при создании наблюдения или задачи. */
+  /** Channel specified when creating the watch or task. */
   readonly channel?: "email" | "whatsapp";
   readonly link?: string;
-  /** Пробное уведомление из мастера: во внешний канал даже при открытом клиенте. */
+  /** Test notification from the wizard: sent to the external channel even when the client is open. */
   readonly forceExternal?: boolean;
 }
 
-/** Внешний канал доставки. */
+/** External delivery channel. */
 export interface ExternalChannel {
   readonly name: "email" | "whatsapp";
   send(to: string, n: NotifyInput): Promise<void>;
 }
 
-/** Канал отклонил сообщение окончательно (неверный номер и т. п.) — смысла повторять нет. */
+/** Channel permanently rejected the message (invalid number, etc.) — retrying is pointless. */
 export class ChannelRejectedError extends Error {}
 
 export interface NotifyDeps {
@@ -34,31 +34,31 @@ export interface NotifyDeps {
   readonly cortex: CortexClient;
   readonly redis: Redis;
   readonly email: ExternalChannel;
-  /** WhatsApp есть, только если он настроен в установке (спека «Канал WhatsApp»). */
+  /** WhatsApp is available only if configured in the installation (spec "WhatsApp Channel"). */
   readonly whatsapp?: ExternalChannel;
-  /** Письма через подключённый ящик Gmail или Outlook; без него — только SMTP. */
+  /** Emails via a connected Gmail or Outlook mailbox; without it, SMTP only. */
   readonly mailbox?: MailboxSender;
-  /** Код подтверждения номера в WhatsApp; без него код не отправляется. */
+  /** WhatsApp phone verification code; without it, the code is not sent. */
   readonly phoneCode?: PhoneCodeSender;
-  /** Сколько символов текста допускается во внешнем канале (без полного содержимого документов). */
+  /** Maximum number of text characters allowed in an external channel (without full document contents). */
   readonly maxExternalChars?: number;
 }
 
-/** Каналы, доступные в установке: для отказа при создании наблюдения с неподдерживаемым каналом. */
+/** Channels available in the installation: used to reject creating a watch with an unsupported channel. */
 export function availableChannels(deps: Pick<NotifyDeps, "whatsapp">): ("email" | "whatsapp")[] {
   return deps.whatsapp ? ["email", "whatsapp"] : ["email"];
 }
 
 /**
- * Activity очереди `notify` (design, решение 12): в подключённые клиенты — сообщением `notification` в потоке
- * диалога; если клиентов нет — по внешнему каналу: указанный → настройка пользователя → e-mail; без e-mail и WhatsApp — только в клиенте. Контакты — из
- * cortex, не из аргументов модели. Повтор того же уведомления сообщение не дублирует.
+ * Activities for the `notify` queue (design, decision 12): to connected clients via a `notification` message in the dialog
+ * stream; if no clients are connected, via an external channel: specified -> user setting -> email; without email or WhatsApp, client-only. Contacts come from
+ * cortex, not from model arguments. Retrying the same notification does not duplicate the message.
  */
 export function createNotifyActivities(deps: NotifyDeps) {
   const notifyOwner = createNotifyOwner(deps);
   return {
     notifyOwner,
-    /** Код подтверждения номера (событие cortex `user.phone_verification_requested`). */
+    /** Phone verification code (cortex event `user.phone_verification_requested`). */
     async sendPhoneCode(tenant: string, userId: string, verificationId: string): Promise<{ sent: boolean }> {
       void tenant;
       if (!deps.phoneCode) return { sent: false };
@@ -66,7 +66,7 @@ export function createNotifyActivities(deps: NotifyDeps) {
       const sent = await once(deps, `mb:phone-code:${verificationId}`, () => (deps.phoneCode as PhoneCodeSender).send(v.phone, v.code, verificationId));
       return { sent };
     },
-    /** Пробное уведомление из мастера настройки (событие cortex `user.test_notification_requested`). */
+    /** Test notification from the setup wizard (cortex event `user.test_notification_requested`). */
     sendTest(tenant: string, userId: string, eventId: string) {
       return notifyOwner({
         tenant,
@@ -80,7 +80,7 @@ export function createNotifyActivities(deps: NotifyDeps) {
   };
 }
 
-// Отметка ставится после успешной отправки: сбой до неё приводит к повтору, а не к потере.
+// Marked after successful delivery: a failure beforehand triggers a retry rather than data loss.
 async function once(deps: Pick<NotifyDeps, "redis">, key: string, fn: () => Promise<void>): Promise<boolean> {
   if ((await deps.redis.exists(key)) === 1) return false;
   await fn();
@@ -113,12 +113,12 @@ function createNotifyOwner(deps: NotifyDeps) {
       }
       const box = deps.mailbox ? (contacts.mailbox ?? null) : null;
       const emailTo = contacts.email ?? (box?.state === "connected" ? box.address : null);
-      // Нет ни e-mail, ни WhatsApp — уведомление остаётся в клиенте: оно уже в потоке диалога и придёт при подключении.
+      // Neither email nor WhatsApp is available — the notification stays in the client: it is already in the dialog stream and will arrive on connect.
       if (channel === "email" && !emailTo) return { delivered: "client", fallback: "no_external_contact" };
-      // Во внешний канал — только название, статус и краткое подтверждение (спека «Без содержимого документов и секретов»).
+      // Send only the title, status, and brief confirmation to an external channel (spec "No document contents or secrets").
       const safe: NotifyInput = { ...n, body: n.body.length > max ? `${n.body.slice(0, max - 1)}…` : n.body };
       let via: "google" | "microsoft" | undefined;
-      /** Письмо: через подключённый ящик, а если он недоступен — по SMTP на адрес из профиля. */
+      /** Email: via a connected mailbox, or if unavailable, via SMTP to the profile address. */
       const sendEmail = async () => {
         if (box) {
           const tok = box.state === "connected" ? await deps.cortex.getMailboxToken(n.userId) : ({ state: "reauth_required" } as const);
@@ -148,12 +148,12 @@ function createNotifyOwner(deps: NotifyDeps) {
       } catch (e) {
         if (e instanceof ChannelRejectedError && channel === "whatsapp") {
           if (!emailTo) return { delivered: "client", fallback: "whatsapp_rejected_no_email" };
-          // WhatsApp не доставит на этот номер — один раз уходим на e-mail, отказ фиксируется.
+          // WhatsApp cannot deliver to this number — fall back to email once and record the failure.
           const d = await send("email");
           return { ...result(d), fallback: "whatsapp_rejected" };
         }
         if (e instanceof ChannelRejectedError) throw ApplicationFailure.create({ type: "NotificationRejected", message: e.message, nonRetryable: true });
-        throw e; // временный сбой — повтор по политике очереди notify
+        throw e; // transient failure — retry according to the notify queue policy
       }
   };
 }

@@ -1,4 +1,4 @@
--- Демо-база ERP для подключения «База данных» (MCP Toolbox for Databases). Только локальный стенд.
+-- Demo ERP database for the "Database" connector (MCP Toolbox for Databases). Local stand only.
 CREATE SCHEMA erp;
 
 CREATE TABLE erp.warehouses (code text PRIMARY KEY, name text NOT NULL, city text NOT NULL);

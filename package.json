@@ -10,7 +10,7 @@
     "build": "tsc -b && pnpm --filter @megabrain/space build:sql",
     "clean": "tsc -b --clean",
     "typecheck": "tsc -b",
-    "lint": "eslint . && redocly lint docs/api/space.openapi.json",
+    "lint": "eslint . && redocly lint docs/api/space.openapi.json && node packages/page-skills/scripts/sync-skills.mjs --check",
     "test": "vitest run --project unit",
     "check": "pnpm build && pnpm lint && pnpm test",
     "stand:up": "infra/stand/scripts/up.sh",
@@ -28,5 +28,13 @@
     "typescript": "~5.9.3",
     "typescript-eslint": "^8.74.0",
     "vitest": "^5.1.2"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "electron",
+      "esbuild",
+      "@tailwindcss/oxide",
+      "lightningcss"
+    ]
   }
 }

@@ -2,7 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { Client } from "@temporalio/client";
 import { toCanonicalString, type WorkerDeploymentVersion } from "@temporalio/common";
 
-/** Ждёт, пока версия развёртывания появится на сервере (воркер начал опрос). */
+/** Waits until the deployment version appears on the server (worker has started polling). */
 export async function waitForDeploymentVersion(
   client: Client,
   namespace: string,
@@ -19,14 +19,14 @@ export async function waitForDeploymentVersion(
       });
       if (res.workerDeploymentInfo?.versionSummaries?.some((s) => s.version === wanted || s.deploymentVersion?.buildId === version.buildId)) return;
     } catch {
-      // развёртывание ещё не создано — ждём
+      // deployment not created yet — waiting
     }
     if (Date.now() > deadline) throw new Error(`deployment version ${wanted} did not appear within ${timeoutMs} ms`);
     await delay(500);
   }
 }
 
-/** Делает версию текущей: новые workflow развёртывания стартуют на ней. */
+/** Sets the version as current: new deployment workflows start on it. */
 export async function setCurrentDeploymentVersion(
   client: Client,
   namespace: string,
@@ -39,15 +39,15 @@ export async function setCurrentDeploymentVersion(
   });
 }
 
-/** Запрос видимости: идущие workflow, закреплённые за версией развёртывания. */
+/** Visibility query: running workflows pinned to a deployment version. */
 export function runningOnVersionQuery(version: WorkerDeploymentVersion): string {
-  // Сервер хранит атрибут как «развёртывание:build», а `toCanonicalString` SDK 1.27 даёт «развёртывание.build».
+  // The server stores the attribute as "deployment:build", while SDK 1.27 `toCanonicalString` returns "deployment.build".
   return `ExecutionStatus = 'Running' AND TemporalWorkerDeploymentVersion = '${version.deploymentName}:${version.buildId}'`;
 }
 
 /**
- * Пакетный «будильник» (design, решение 13): спящий workflow узнаёт о новой версии только при исполнении шага,
- * поэтому перед выводом версии всем её идущим workflow отправляется сигнал. Возвращает число разбуженных.
+ * Batch "wake-up" (design, decision 13): a sleeping workflow learns about a new version only when executing a step,
+ * so before draining a version, a signal is sent to all its running workflows. Returns the count of woken workflows.
  */
 export async function wakeWorkflowsOnVersion(
   client: Client,
@@ -60,13 +60,13 @@ export async function wakeWorkflowsOnVersion(
       await client.workflow.getHandle(wf.workflowId, wf.runId).signal(signalName);
       count += 1;
     } catch {
-      // workflow успел завершиться между списком и сигналом — это нормально
+      // workflow finished between listing and signaling — this is normal
     }
   }
   return count;
 }
 
-/** Число идущих workflow на версии; 0 означает, что версию можно выводить. */
+/** Number of running workflows on the version; 0 means the version can be drained. */
 export async function countRunningOnVersion(client: Client, version: WorkerDeploymentVersion): Promise<number> {
   const res = await client.workflow.count(runningOnVersionQuery(version));
   return res.count;

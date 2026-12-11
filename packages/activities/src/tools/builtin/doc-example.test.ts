@@ -6,11 +6,11 @@ import { MemoryBlobStore } from "../../blob/store.js";
 import { createToolActivities } from "../execute.js";
 import { ToolError, type ToolHandler } from "../types.js";
 
-// Задача 6.7: инструмент из docs/tools.md подключается без правки workflow — только обработчик и регистрация.
+// Task 6.7: a tool from docs/tools.md integrates without editing the workflow — only handler and registration.
 function textStatsTool(): ToolHandler {
   const Input = z.object({ text: z.string().max(10_000) });
   return {
-    name: "doc.parse", // занимаем существующую строку таблицы очередей, чтобы не менять контракты в тесте
+    name: "doc.parse", // reuse an existing queue table row so test contracts remain unchanged
     async execute(_key, raw, ctx) {
       const input = Input.safeParse(raw);
       if (!input.success) throw new ToolError("invalid_input", "expected { text }");

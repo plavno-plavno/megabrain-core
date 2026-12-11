@@ -1,4 +1,4 @@
--- Демо-база «Кадры» (MySQL) для подключения через MCP Toolbox. Только локальный стенд.
+-- Demo "HR" database (MySQL) for connecting via MCP Toolbox. Local stand only.
 SET NAMES utf8mb4;
 CREATE TABLE departments (id INT PRIMARY KEY, name VARCHAR(100) NOT NULL, head VARCHAR(100));
 CREATE TABLE employees (

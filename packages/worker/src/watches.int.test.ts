@@ -9,10 +9,10 @@ import { startStub, type RunningStub } from "@megabrain/cortex-stub";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createRuntime, type Runtime } from "./runtime.js";
 
-// Задачи 12.2, 12.8, 12.9 на стенде: create_watch с квотами и первой загрузкой, list/cancel по search attributes,
-// сквозной цикл: страница меняется → модель без инструментов → уведомление на e-mail (Mailpit).
+// Tasks 12.2, 12.8, 12.9 on the stand: create_watch with quotas and initial fetch, list/cancel via search attributes,
+// end-to-end cycle: page changes -> model without tools -> email notification (Mailpit).
 const MAILPIT = "http://127.0.0.1:18025";
-const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret", prefix: `test/${process.pid}-${Date.now()}/` };  // свой префикс: тесты не трогают тексты стенда (platform/)
+const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret", prefix: `test/${process.pid}-${Date.now()}/` };  // dedicated prefix: tests do not touch stand texts (platform/)
 const quotas: WatchQuotas = { maxActive: 3, minInterval: "1s", maxLifetimeDays: 90, maxLlmCalls: 5, defaultInterval: "2s" };
 
 describe("watches: наблюдения на стенде", () => {
@@ -48,7 +48,7 @@ describe("watches: наблюдения на стенде", () => {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(`<html><head><title>Акция</title></head><body><p>${pageText}</p></body></html>`);
     });
     await new Promise<void>((r) => page.listen(0, "127.0.0.1", r));
-    // Имя вместо адреса: проверка URL отсекает внутренние адреса, а тестовый dispatcher ведёт имя на локальный сервер.
+    // Hostname instead of IP: URL validation blocks internal addresses, while the test dispatcher routes the hostname to the local server.
     base = `http://shop.example.test:${(page.address() as AddressInfo).port}`;
     stub = await startStub();
     const toLocal = (_host: string, opts: unknown, cb?: unknown) => {
@@ -78,7 +78,7 @@ describe("watches: наблюдения на стенде", () => {
       },
       { modelResolver: () => model, webFetch },
     );
-    // Наблюдения прошлых прогонов не должны съедать квоту.
+    // Watches from previous runs must not exhaust the quota.
     for await (const wf of rt.client.workflow.list({ query: `tenant = 'acme' AND owner = '${user}' AND kind = 'watch' AND ExecutionStatus = 'Running'` })) {
       await rt.client.workflow.getHandle(wf.workflowId).terminate("test setup").catch(() => undefined);
     }
@@ -146,7 +146,7 @@ describe("watches: наблюдения на стенде", () => {
     }
     expect(listed).toMatchObject({ status: "active", checks: 1, url: `${base}/promo` });
     expect(listed?.lastCheckAt).not.toBeNull();
-    // Другой пользователь не видит и не может отменить.
+    // Another user cannot view or cancel it.
     expect(await fails(tools.cancel_watch?.execute("cancel_watch", { watchId }, ctx("user:7")) as Promise<unknown>)).toBe("not_found");
     await tools.cancel_watch?.execute("cancel_watch", { watchId }, ctx());
     const result = (await rt.client.workflow.getHandle(watchId).result()) as WatchState;
@@ -156,7 +156,7 @@ describe("watches: наблюдения на стенде", () => {
   it("watches: Превышено число активных наблюдений — создание отклоняется с указанием квоты", async () => {
     const ids: string[] = [];
     for (let i = 0; i < quotas.maxActive; i += 1) ids.push((await create({ url: `${base}/promo`, interval: "1h" })).watchId);
-    // Видимость Temporal догоняет с задержкой.
+    // Temporal visibility catches up with a delay.
     const deadline = Date.now() + 15_000;
     let code = "";
     while (Date.now() < deadline) {

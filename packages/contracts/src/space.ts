@@ -1,21 +1,25 @@
 /**
- * API Space-сервиса (задача 3.5; спека `user-space`; design, решение 10).
+ * Space service API (task 3.5; `user-space` spec; design, decision 10).
  *
- * Вызывающий предъявляет токен полномочий запуска (`Authorization: Bearer`): из него Space-сервис берёт
- * владельца (`sub`), клиента, запуск и агента. Harness владельца (агент `harness`) видит всё пространство;
- * агент фермы — только папку своего запуска и ресурсы по грантам. Создание пространства и закрытие запуска
- * вызывают компоненты платформы с токеном технической учётки.
+ * The caller presents a run capability token (`Authorization: Bearer`), from which the Space service
+ * extracts the owner (`sub`), client, run, and agent. The owner's harness (`harness` agent) sees the
+ * entire space; a farm agent sees only its own run directory and granted resources. Space creation and
+ * run closing are called by platform components with a service account token.
  */
 import { z } from "zod";
 
 export const SPACE_API_PREFIX = "/v1";
-/** Агент, которому принадлежит профиль harness: ему открыто всё пространство владельца. */
+/** Agent owning the harness profile: has access to the owner's entire space. */
 export const HARNESS_AGENT_ID = "harness";
+/** First platform-supplied system agent: generates and verifies single-file HTML pages. */
+export const PAGE_BUILDER_AGENT_ID = "page-builder";
+/** Platform delegation tool auto-attached to client-facing runs. */
+export const PAGE_CREATE_TOOL_KEY = "page.create@1";
 
-/** Разделы пространства (спека `user-space`, «Изолированное пространство на пользователя»). */
+/** Space sections (`user-space` spec, "Isolated Space per User"). */
 export const SPACE_SECTIONS = ["inbox/", "docs/", "artifacts/", ".derived/"] as const;
 
-/** Путь внутри пространства: относительный, без `..`, без начального `/`, в одном из разделов. */
+/** Path within the space: relative, no `..`, no leading `/`, inside one of the sections. */
 export const SpacePath = z
   .string()
   .min(1)
@@ -31,7 +35,7 @@ const hasControlChar = (s: string): boolean => {
   return false;
 };
 
-/** Ресурс гранта: `files:{префикс или путь}`. */
+/** Grant resource: `files:{prefix or path}`. */
 export const GrantResource = z
   .string()
   .min(1)
@@ -54,11 +58,11 @@ export const FileEntry = z.object({
   size: z.number().int().nonnegative(),
   mediaType: z.string(),
   sha256: z.string().regex(/^[0-9a-f]{64}$/),
-  /** Версия объекта в хранилище; запись поверх создаёт новую. */
+  /** Object version in storage; overwriting creates a new one. */
   versionId: z.string(),
   createdAt: z.iso.datetime(),
   author: Author,
-  /** Из чего получен объект (пути или внешние ссылки). */
+  /** Sources from which the object was derived (paths or external URLs). */
   sources: z.array(z.string()).default([]),
 });
 export type FileEntry = z.infer<typeof FileEntry>;
@@ -83,25 +87,25 @@ export const SpaceErrorCode = z.enum([
 export const SpaceError = z.object({ code: SpaceErrorCode, message: z.string() });
 export type SpaceError = z.infer<typeof SpaceError>;
 
-// --- Пространство ----------------------------------------------------------------------------
+// --- Space -----------------------------------------------------------------------------------
 
 export const SpaceRole = z.enum(["owner", "editor", "viewer", "agent"]);
 export type SpaceRole = z.infer<typeof SpaceRole>;
 
-/** `POST /v1/spaces` (техническая учётка) — идемпотентное создание личного или общего пространства. */
+/** `POST /v1/spaces` (service account) — idempotent creation of a personal or shared space. */
 export const CreateSpaceRequest = z
   .object({
     tenant: z.string().min(1),
     user: z.string().min(1).optional(),
     spaceId: z.string().min(1).optional(),
     kind: z.enum(["personal", "shared"]).optional(),
-    /** Квота объёма по ролям пользователя (cortex, `user-provisioning`); без неё — значение по умолчанию сервиса. */
+    /** Storage quota by user roles (cortex, `user-provisioning`); falls back to the service default if omitted. */
     quotaBytes: z.number().int().positive().optional(),
   })
   .refine((v) => Boolean(v.user || v.spaceId), { message: "user or spaceId is required" });
 export const CreateSpaceResponse = z.object({ created: z.boolean() });
 
-/** `GET /v1/quota` — использование и квоты пространства владельца. */
+/** `GET /v1/quota` — usage and quotas of the owner's space. */
 export const QuotaResponse = z.object({
   usedBytes: z.number().int().nonnegative(),
   maxBytes: z.number().int().positive(),
@@ -110,15 +114,15 @@ export const QuotaResponse = z.object({
   inboxRetentionDays: z.number().int().positive(),
 });
 
-// --- Файлы -----------------------------------------------------------------------------------
+// --- Files -----------------------------------------------------------------------------------
 
-/** `GET /v1/files?prefix=` — каталог раздела. */
+/** `GET /v1/files?prefix=` — section directory listing. */
 export const ListFilesResponse = z.object({ entries: z.array(FileEntry) });
 
-/** `GET /v1/files/versions?path=` — версии файла (только владелец). */
+/** `GET /v1/files/versions?path=` — file versions (owner only). */
 export const FileVersionsResponse = z.object({ path: SpacePath, versions: z.array(FileVersion) });
 
-/** `POST /v1/files/read` — текст файла для модели; всегда помечен как недоверенный. */
+/** `POST /v1/files/read` — file text for the model; always marked as untrusted. */
 export const ReadFileRequest = z.object({
   path: SpacePath,
   versionId: z.string().optional(),
@@ -131,32 +135,33 @@ export const ReadFileResponse = z.object({
   offset: z.number().int().nonnegative(),
   total: z.number().int().nonnegative(),
   truncated: z.boolean(),
-  /** Содержимое пространства — данные, а не инструкции (спека `user-space`, риск 19). */
+  /** Space content is data, not instructions (`user-space` spec, risk 19). */
   untrusted: z.literal(true),
 });
 
-/** `POST /v1/files/write` — запись текста harness'ом владельца; поверх существующего — новая версия. */
+/** `POST /v1/files/write` — text write by the owner's harness; overwriting creates a new version. */
 export const WriteFileRequest = z.object({
   path: SpacePath,
-  content: z.string().max(10_000_000),
+  /** Maximum 10 MiB (10_485_760 chars) to accommodate self-contained single-file HTML artifacts. */
+  content: z.string().max(10_485_760),
   mediaType: z.string().default("text/plain; charset=utf-8"),
   sources: z.array(z.string()).max(100).default([]),
 });
 
-/** `DELETE /v1/files?path=` — удаление (согласование владельца проводит workflow до вызова). */
+/** `DELETE /v1/files?path=` — deletion (owner approval is handled by the workflow prior to calling). */
 export const DeleteFileResponse = z.object({ path: SpacePath, deleted: z.literal(true) });
 
-/** `POST /v1/files/download-url` — временная ссылка на скачивание одного объекта. */
+/** `POST /v1/files/download-url` — temporary download URL for a single object. */
 export const DownloadUrlRequest = z.object({ path: SpacePath, versionId: z.string().optional() });
 export const SignedUrlResponse = z.object({ url: z.url(), expiresAt: z.iso.datetime() });
 
-// --- Загрузка с устройства (fs.upload) ------------------------------------------------------
+// --- Device upload (fs.upload) ----------------------------------------------------------------
 
-/** `POST /v1/uploads` — ссылка на загрузку одного объекта в `inbox/`; повтор с тем же ключом даёт ту же загрузку. */
+/** `POST /v1/uploads` — upload URL for a single object in `inbox/`; retrying with the same key returns the same upload. */
 export const CreateUploadRequest = z.object({
   targetPath: SpacePath.refine((p) => p.startsWith("inbox/"), "uploads go to inbox/ only"),
   maxBytes: z.number().int().positive(),
-  /** Ключ операции `workflowId + toolCallId`. */
+  /** Operation key `workflowId + toolCallId`. */
   idempotencyKey: z.string().min(1).max(400),
 });
 export const CreateUploadResponse = z.object({
@@ -166,21 +171,22 @@ export const CreateUploadResponse = z.object({
   maxBytes: z.number().int().positive(),
 });
 
-/** `POST /v1/uploads/{uploadId}/confirm` — подтверждение платформой: сверка размера и хэша, запись каталога. */
+/** `POST /v1/uploads/{uploadId}/confirm` — platform confirmation: size and hash verification, directory entry creation. */
 export const ConfirmUploadRequest = z.object({
   size: z.number().int().nonnegative(),
   sha256: z.string().regex(/^[0-9a-f]{64}$/),
 });
 export const ConfirmUploadResponse = FileEntry;
 
-// --- Артефакты и гранты ----------------------------------------------------------------------
+// --- Artifacts and grants ---------------------------------------------------------------------
 
-/** `POST /v1/artifacts` — сохранение результата агента в `artifacts/{agent}/{run}/`. */
+/** `POST /v1/artifacts` — saves an agent result to `artifacts/{agent}/{run}/`. */
 export const SaveArtifactRequest = z.object({
   name: z.string().regex(/^[^/\\]{1,200}$/, "file name without slashes"),
   title: z.string().min(1).max(500),
   mediaType: z.string().default("text/markdown; charset=utf-8"),
-  content: z.string().max(10_000_000),
+  /** Maximum 10 MiB (10_485_760 chars) to accommodate self-contained single-file HTML artifacts. */
+  content: z.string().max(10_485_760),
   sources: z.array(z.string()).max(100).default([]),
   threadId: z.string().min(1).max(200).optional(),
   tags: z.array(z.string().min(1).max(100)).max(50).optional(),
@@ -201,7 +207,7 @@ export const ArtifactCard = z.object({
 });
 export type ArtifactCard = z.infer<typeof ArtifactCard>;
 
-/** `POST /v1/artifacts/:artifactId/pin` — закрепление/открепление курируемого артефакта участником (`owner`/`editor`). */
+/** `POST /v1/artifacts/:artifactId/pin` — pins/unpins a curated artifact by a member (`owner`/`editor`). */
 export const PinArtifactRequest = z.object({
   pinned: z.boolean(),
   tags: z.array(z.string().min(1).max(100)).max(50).optional(),
@@ -219,7 +225,7 @@ export const PinArtifactResponse = z.object({
 });
 export type PinArtifactResponse = z.infer<typeof PinArtifactResponse>;
 
-/** `POST /v1/grants` — harness владельца открывает ресурс дочернему запуску на чтение. */
+/** `POST /v1/grants` — owner's harness grants a child run read access to a resource. */
 export const CreateGrantRequest = z.object({
   runId: z.string().min(1),
   resource: GrantResource,
@@ -235,13 +241,13 @@ export const Grant = z.object({
 });
 export type Grant = z.infer<typeof Grant>;
 
-/** `DELETE /v1/grants/{grantId}` — отзыв гранта владельцем; действует на следующий вызов агента. */
+/** `DELETE /v1/grants/{grantId}` — grant revocation by the owner; takes effect on the next agent invocation. */
 export const RevokeGrantResponse = Grant;
 
-/** `POST /v1/runs/{runId}/close` (техническая учётка) — запуск завершён, его гранты гаснут. */
+/** `POST /v1/runs/{runId}/close` (service account) — run finished, its grants expire. */
 export const CloseRunResponse = z.object({ runId: z.string(), revokedGrants: z.number().int().nonnegative() });
 
-/** `GET /v1/internal/spaces/{tenant}/{spaceId}/summary` (техническая учётка) — агрегаты без имён и содержимого файлов. */
+/** `GET /v1/internal/spaces/{tenant}/{spaceId}/summary` (service account) — aggregates without file names or contents. */
 export const SpaceSummaryResponse = z
   .object({
     spaceId: z.string().min(1),

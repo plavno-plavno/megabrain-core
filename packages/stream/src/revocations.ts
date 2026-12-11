@@ -1,9 +1,9 @@
 import type { Redis } from "ioredis";
 
-/** Канал Redis, по которому шлюзы узнают об отозванных устройствах (`{ deviceId, revokedAt }`). */
+/** Redis channel notifying gateways about revoked devices (`{ deviceId, revokedAt }`). */
 export const DEVICE_REVOKED_CHANNEL = "mb:device-revoked";
 
-/** Канал Redis, по которому шлюзы узнают об изменении доступа к Space или его архивации. */
+/** Redis channel notifying gateways about Space access changes or archival. */
 export const SPACE_REVOKED_CHANNEL = "mb:space-revoked";
 
 export interface SpaceRevocationMessage {
@@ -15,14 +15,14 @@ export interface SpaceRevocationMessage {
 }
 
 /**
- * Отозванные устройства (спека `client-gateway`, «Соединение привязано к зарегистрированному устройству»):
- * время отзыва по `deviceId` из события `device.revoked`. Токены устройства с `iat` не позже этого времени
- * отклоняются; новый вход после восстановления даёт токен с более поздним `iat`.
+ * Revoked devices (`client-gateway` spec, "Connection is bound to a registered device"):
+ * revocation timestamp per `deviceId` from `device.revoked` events. Device tokens with `iat` <= this timestamp
+ * are rejected; re-authenticating after recovery issues a token with a later `iat`.
  */
 export class DeviceRevocations {
   constructor(
     private readonly redis: Redis,
-    /** Хранить не меньше срока жизни сессионного токена. */
+    /** Retain for at least the session token lifetime. */
     private readonly ttlSec = 2 * 3600,
     private readonly prefix = "mb:revoked-device:",
   ) {}
@@ -33,7 +33,7 @@ export class DeviceRevocations {
     if (!Number.isFinite(prev) || revokedAtMs > prev) await this.redis.set(key, String(revokedAtMs), "EX", this.ttlSec);
   }
 
-  /** Токен с `iat` (секунды) выпущен не позже отзыва — недействителен. */
+  /** Token with `iat` (seconds) issued at or before revocation — invalid. */
   async isRevoked(deviceId: string, iatSec: number): Promise<boolean> {
     const v = await this.redis.get(this.prefix + deviceId);
     if (v === null) return false;

@@ -1,13 +1,13 @@
 import { Producer, stringSerializers } from "@platformatic/kafka";
 import { CORTEX_EVENTS_TOPIC, type CortexEvent } from "@megabrain/contracts/cortex";
 
-/** Публикация событий `mb.cortex.events`. */
+/** Publishes `mb.cortex.events` events. */
 export interface EventPublisher {
   publish(event: CortexEvent): Promise<void>;
   close(): Promise<void>;
 }
 
-/** Хранит события в памяти — для тестов без шины. */
+/** Stores events in memory — for tests without a message bus. */
 export class MemoryEventPublisher implements EventPublisher {
   readonly events: CortexEvent[] = [];
   async publish(event: CortexEvent): Promise<void> {
@@ -16,7 +16,7 @@ export class MemoryEventPublisher implements EventPublisher {
   async close(): Promise<void> {}
 }
 
-/** Публикует в Redpanda; ключ сообщения — клиент, чтобы события одного клиента шли по порядку. */
+/** Publishes to Redpanda; uses the client as the message key so events from the same client stay ordered. */
 export class KafkaEventPublisher implements EventPublisher {
   private readonly producer: Producer<string, string, string, string>;
   constructor(brokers: string[]) {

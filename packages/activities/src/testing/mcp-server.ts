@@ -6,14 +6,14 @@ import { z } from "zod";
 
 export interface TestMcpServer {
   readonly url: string;
-  /** Сколько раз вызывался `po.create` — для проверки идемпотентности. */
+  /** Number of times `po.create` was called — for idempotency checks. */
   readonly calls: Map<string, number>;
   close(): Promise<void>;
 }
 
 /**
- * Тестовый MCP-сервер «ERP» (streamable HTTP, без сессий): `stock.get` отдаёт остаток, `po.create` отвечает
- * ошибкой, в которой эхом возвращает заголовок авторизации — как плохо написанная внешняя система.
+ * Test "ERP" MCP server (streamable HTTP, stateless): `stock.get` returns stock balance, `po.create` responds
+ * with an error echoing the authorization header — mimicking a poorly written external system.
  */
 export async function startTestMcpServer(expectedSecret: string): Promise<TestMcpServer> {
   const calls = new Map<string, number>();

@@ -22,21 +22,21 @@ export class TokenError extends Error {
 }
 
 export interface TokenVerifierOptions {
-  /** Адрес cortex: ключи берутся из `{cortexUrl}/.well-known/jwks.json` и кэшируются. */
+  /** Cortex URL: keys are fetched from `{cortexUrl}/.well-known/jwks.json` and cached. */
   readonly cortexUrl?: string;
-  /** Набор ключей напрямую — для тестов и автономной работы. */
+  /** Direct key set — for tests and offline operation. */
   readonly jwks?: JSONWebKeySet;
-  /** Ожидаемый издатель; без него издатель не проверяется. */
+  /** Expected issuer; if omitted, issuer is not checked. */
   readonly issuer?: string;
-  /** Допуск расхождения часов, секунды. */
+  /** Clock skew tolerance, seconds. */
   readonly clockToleranceSec?: number;
-  /** Сколько держать ключи в кэше до повторной загрузки, мс. Неизвестный `kid` обновляет кэш сразу. */
+  /** How long to cache keys before reloading, ms. An unknown `kid` refreshes the cache immediately. */
   readonly cacheMaxAgeMs?: number;
 }
 
 /**
- * Локальная проверка токенов cortex по опубликованным ключам (спеки `client-gateway` и `run-authorization`,
- * «Локальная проверка токена»): на каждый вызов обращения к cortex нет, ключи кэшируются.
+ * Local verification of cortex tokens using published keys (`client-gateway` and `run-authorization` specs,
+ * "Local token verification"): no request to cortex per call; keys are cached.
  */
 export class TokenVerifier {
   private readonly keys: JWTVerifyGetKey;

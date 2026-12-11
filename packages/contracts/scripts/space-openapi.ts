@@ -1,5 +1,5 @@
-// Генерирует OpenAPI 3.1 для Space-сервиса из схем `src/space.ts` (задача 3.5).
-// Запуск: pnpm --filter @megabrain/contracts space:openapi
+// Generates OpenAPI 3.1 for the Space service from `src/space.ts` schemas (task 3.5).
+// Run: pnpm --filter @megabrain/contracts space:openapi
 import { writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";

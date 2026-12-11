@@ -1,4 +1,4 @@
-# Локальный стенд megabrain-core (задача 1.2). Запуск: `pnpm stand:up`, проверка: `pnpm stand:check`.
+# Local megabrain-core stand (task 1.2). Start: `pnpm stand:up`, verify: `pnpm stand:check`.
 name: megabrain-stand
 
 x-temporal-db: &temporal-db
@@ -113,13 +113,13 @@ services:
           rpk topic create $$t -p 3 -X brokers=redpanda:9092;
         done
 
-  # Консоль администратора cortex. Cortex запускается на хосте (`npm run start:prod` в megabrain-cortex);
-  # в его .env: CORTEX_ADMIN_REDIRECT_URI=http://localhost:${ADMIN_CONSOLE_PORT:-3200}/auth/callback.
-  # Запуск: docker compose --profile cortex up -d cortex-admin
+  # Cortex admin console. Cortex runs on the host (`npm run start:prod` in megabrain-cortex);
+  # in its .env: CORTEX_ADMIN_REDIRECT_URI=http://localhost:${ADMIN_CONSOLE_PORT:-3200}/auth/callback.
+  # Run: docker compose --profile cortex up -d cortex-admin
   cortex-admin:
     profiles: ["cortex"]
     build: ../../../megabrain-cortex/admin
-    # Сеть хоста: cortex слушает 127.0.0.1, консоль — 127.0.0.1:${ADMIN_CONSOLE_PORT:-3200}.
+    # Host network: cortex listens on 127.0.0.1, console on 127.0.0.1:${ADMIN_CONSOLE_PORT:-3200}.
     network_mode: host
     environment:
       PORT: ${ADMIN_CONSOLE_PORT:-3200}
@@ -128,8 +128,8 @@ services:
       CORTEX_PUBLIC_URL: http://localhost:${CORTEX_PORT:-3100}
       ADMIN_PUBLIC_URL: http://localhost:${ADMIN_CONSOLE_PORT:-3200}
 
-  # Базы данных: демо-ERP (Postgres), кадры (MySQL), аналитика продаж (SQLite) и MCP Toolbox for Databases (googleapis/mcp-toolbox) перед ней.
-  # MCP — http://127.0.0.1:${DB_TOOLBOX_PORT}/mcp (streamable HTTP). Запуск: docker compose --profile connectors up -d.
+  # Databases: demo ERP (Postgres), HR (MySQL), sales analytics (SQLite), and MCP Toolbox for Databases (googleapis/mcp-toolbox) in front of them.
+  # MCP — http://127.0.0.1:${DB_TOOLBOX_PORT}/mcp (streamable HTTP). Run: docker compose --profile connectors up -d.
   demo-db:
     profiles: ["connectors"]
     image: postgres:${POSTGRES_VERSION}
@@ -172,19 +172,19 @@ services:
   db-toolbox:
     profiles: ["connectors"]
     image: us-central1-docker.pkg.dev/database-toolbox/toolbox/toolbox:${TOOLBOX_VERSION}
-    # Папка конфигурации с горячей перезагрузкой: 00-demo.yaml — демо-базы стенда, cortex-*.yaml — базы из мастера
-    # подключения cortex (cortex пишет их в ту же папку; в git не попадают — там пароли).
+    # Hot-reload configuration directory: 00-demo.yaml — stand demo databases, cortex-*.yaml — databases from the cortex
+    # connection wizard (cortex writes them to the same directory; gitignored since they contain passwords).
     command: ["--config-folder", "/config", "--address", "0.0.0.0", "--port", "5000", "--disable-version-check"]
     environment:
       DEMO_DB_READER_PASSWORD: ${DEMO_DB_READER_PASSWORD}
       DEMO_DB_WRITER_PASSWORD: ${DEMO_DB_WRITER_PASSWORD}
       DEMO_HR_READER_PASSWORD: ${DEMO_HR_READER_PASSWORD}
     ports: ["127.0.0.1:${DB_TOOLBOX_PORT}:5000"]
-    # Базы на самой машине стенда доступны toolbox по адресу host.docker.internal.
+    # Databases on the stand host machine are reachable by toolbox via host.docker.internal.
     extra_hosts: ["host.docker.internal:host-gateway"]
     volumes:
       - ./toolbox/conf.d:/config:ro
-      # Аналитика продаж — файл SQLite, смонтирован только на чтение.
+      # Sales analytics — SQLite file, mounted read-only.
       - ./demo-sales:/data/sales:ro
     depends_on:
       demo-db:
@@ -192,15 +192,15 @@ services:
       demo-hr:
         condition: service_healthy
 
-  # Samba AD DC: домен corp.local с оргструктурой тест-плана active-directory-sync (Москва/Продажи, Москва/ИТ,
-  # Казань/Продажи, Бухгалтерия; 12 сотрудников). LDAPS — ldaps://127.0.0.1:${DIRECTORY_LDAPS_PORT}, CA сертификата:
-  # docker compose exec directory cat /var/lib/samba/private/stand-tls/ca.pem. Запуск: docker compose --profile directory up -d.
+  # Samba AD DC: corp.local domain with the active-directory-sync test-plan org chart (Moscow/Sales, Moscow/IT,
+  # Kazan/Sales, Accounting; 12 employees). LDAPS — ldaps://127.0.0.1:${DIRECTORY_LDAPS_PORT}, certificate CA:
+  # docker compose exec directory cat /var/lib/samba/private/stand-tls/ca.pem. Run: docker compose --profile directory up -d.
   directory:
     profiles: ["directory"]
     build: ./directory
     hostname: dc
     domainname: corp.local
-    # Samba пишет ACL каталогов в расширенные атрибуты — нужен SYS_ADMIN.
+    # Samba writes directory ACLs to extended attributes — requires SYS_ADMIN.
     cap_add: ["SYS_ADMIN"]
     environment:
       DIRECTORY_ADMIN_PASSWORD: ${DIRECTORY_ADMIN_PASSWORD}
@@ -258,7 +258,7 @@ services:
       retries: 30
 
   mailpit:
-    # Перехватчик почты стенда: SMTP для адаптера e-mail, HTTP API для тестов.
+    # Stand mail catcher: SMTP for the e-mail adapter, HTTP API for tests.
     image: axllent/mailpit:${MAILPIT_VERSION}
     ports: ["127.0.0.1:${SMTP_PORT}:1025", "127.0.0.1:${MAILPIT_PORT}:8025"]
     healthcheck:

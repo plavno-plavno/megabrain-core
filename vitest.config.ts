@@ -1,7 +1,7 @@
 import { defineConfig } from "vitest/config";
 
-// unit — без внешних сервисов, идёт в CI на каждый коммит;
-// integration — против локального стенда (`pnpm stand:up`), файлы *.int.test.ts.
+// unit — no external services, runs in CI on every commit;
+// integration — against the local stand (`pnpm stand:up`), *.int.test.ts files.
 export default defineConfig({
   test: {
     projects: [

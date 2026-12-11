@@ -1,7 +1,7 @@
 import type { AgentSpec } from "@megabrain/contracts";
 import { CortexRefusedError, CortexUnavailableError, type CortexClient } from "@megabrain/auth";
 
-/** Спека не получена: агента или версии нет, агент остановлен, cortex недоступен. */
+/** Spec not retrieved: agent or version missing, agent stopped, or cortex unavailable. */
 export class SpecUnavailableError extends Error {
   constructor(
     readonly agentId: string,
@@ -14,16 +14,16 @@ export class SpecUnavailableError extends Error {
 }
 
 /**
- * Спеки агентов из cortex по идентификатору и версии (спека `agent-spec`, «Источник правды — cortex»).
- * Версия неизменяема, поэтому кэшируется без срока: запуск на закэшированной версии работает при
- * кратковременной недоступности cortex («Кэш неизменяемых версий»).
+ * Agent specs from cortex by ID and version (spec `agent-spec`, "Source of truth is cortex").
+ * A version is immutable and therefore cached indefinitely: runs on a cached version work during
+ * brief cortex unavailability ("Immutable version cache").
  */
 export class SpecRepository {
   private readonly cache = new Map<string, AgentSpec>();
 
   constructor(private readonly cortex: CortexClient) {}
 
-  /** Спека для продолжения идущего запуска: кэш, затем cortex. */
+  /** Spec for resuming an active run: cache first, then cortex. */
   async get(agentId: string, version: number): Promise<AgentSpec> {
     const cached = this.cache.get(`${agentId}@${version}`);
     if (cached) return cached;
@@ -31,8 +31,8 @@ export class SpecRepository {
   }
 
   /**
-   * Спека для старта нового запуска: агент должен быть активен. Без ответа cortex новый запуск
-   * не стартует (спека `run-authorization`, «Cortex недоступен при старте»).
+   * Spec for starting a new run: the agent must be active. Without a response from cortex, a new run
+   * does not start (spec `run-authorization`, "Cortex unavailable at start").
    */
   async getForStart(agentId: string, version: number): Promise<AgentSpec> {
     try {

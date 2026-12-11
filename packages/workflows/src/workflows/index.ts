@@ -1,4 +1,4 @@
-// Точка входа бандла workflow: всё, что экспортировано здесь, регистрируется воркером.
+// Workflow bundle entry point: everything exported here is registered by the worker.
 export { pingWorkflow } from "./ping.js";
 export { versionProbeWorkflow } from "./version-probe.js";
 export { toolProbeWorkflow } from "./tool-probe.js";

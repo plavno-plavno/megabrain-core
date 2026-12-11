@@ -2,15 +2,15 @@ import { Redis, type RedisOptions } from "ioredis";
 import { StreamEvent, type StreamEventDraft } from "@megabrain/contracts";
 
 /**
- * StreamPort (design, решение 3): поток событий диалога в клиент. Реализация — Redis Streams с ключом по ID
- * workflow harness'а. Курсор — идентификатор записи Redis: монотонный внутри потока и не зависящий
- * от запусков workflow и попыток activity. Redis — не источник правды: готовые сообщения хранит workflow.
+ * StreamPort (design decision 3): client-facing conversation event stream, backed by Redis Streams keyed by
+ * the harness workflow ID. The cursor is the Redis entry ID: monotonic within the stream and independent of
+ * workflow runs and activity attempts. Redis is not the source of truth; finalized messages live in the workflow.
  */
 export interface StreamPortOptions {
   readonly redis: Redis | RedisOptions | string;
-  /** Сколько записей держать в потоке (приблизительно, `MAXLEN ~`). */
+  /** Approximate number of entries to retain in the stream (`MAXLEN ~`). */
   readonly maxLength?: number;
-  /** Срок хранения потока после последней записи, секунды. */
+  /** Stream retention TTL after the last write, in seconds. */
   readonly retentionSec?: number;
   readonly keyPrefix?: string;
 }
@@ -22,7 +22,7 @@ export interface StreamRecord {
 
 export type ReadResult =
   | { readonly stale: false; readonly records: readonly StreamRecord[] }
-  /** Курсор старше хранимого: клиенту нужен снимок состояния (`stream.snapshot`). */
+  /** Cursor is older than retained entries: the client needs a state snapshot (`stream.snapshot`). */
   | { readonly stale: true; readonly records: readonly [] };
 
 const FIELD = "e";
@@ -32,7 +32,7 @@ function parseId(id: string): [bigint, bigint] {
   return [BigInt(ms ?? "0"), BigInt(seq ?? "0")];
 }
 
-/** Сравнение идентификаторов записей Redis Streams. */
+/** Compares two Redis Streams entry IDs. */
 export function compareCursor(a: string, b: string): number {
   const [am, as] = parseId(a);
   const [bm, bs] = parseId(b);
@@ -75,7 +75,7 @@ export class RedisStreamPort {
     return `${this.prefix}${streamKey}`;
   }
 
-  /** Публикует событие; курсор присваивает поток. Возвращает событие с курсором. */
+  /** Publishes an event; the stream assigns the cursor. Returns the event with its cursor. */
   async publish(streamKey: string, draft: StreamEventDraft): Promise<StreamEvent> {
     const key = this.key(streamKey);
     const body = JSON.stringify(draft);
@@ -88,30 +88,30 @@ export class RedisStreamPort {
     return StreamEvent.parse({ ...draft, cursor: id });
   }
 
-  /** Курсор последнего события потока или `undefined`, если поток пуст. */
+  /** Cursor of the latest event in the stream, or `undefined` if the stream is empty. */
   async lastCursor(streamKey: string): Promise<string | undefined> {
     const items = await this.redis.xrevrange(this.key(streamKey), "+", "-", "COUNT", 1);
     return items[0]?.[0];
   }
 
   /**
-   * События после курсора (без курсора — с начала хранимого). Если курсор старше первой хранимой записи,
-   * часть событий обрезана — возвращается `stale` (спека `client-gateway`, «Курсор за пределами хранимого потока»).
+   * Events after the cursor (or from the start of retained history if omitted). If the cursor is older than the
+   * first retained entry, some events were trimmed and `stale` is returned (`client-gateway` spec, "Cursor outside retained stream").
    */
   async readAfter(streamKey: string, cursor: string | undefined, count = 1000): Promise<ReadResult> {
     const key = this.key(streamKey);
     if (cursor !== undefined) {
       if (!isCursor(cursor)) return { stale: true, records: [] };
       const info = await this.streamInfo(key);
-      // Поток истёк целиком — или обрезан, а курсор клиента старше первой хранимой записи: события потеряны.
-      // Курсор ровно на последней обрезанной записи тоже считается устаревшим: снимок в этом случае лишний, но верный.
+      // Stream expired entirely — or was trimmed and the client cursor is older than the first retained entry: events lost.
+      // A cursor pointing at the last trimmed entry is also treated as stale: a snapshot is redundant here, but safe.
       if (info === null || (info.trimmed && compareCursor(cursor, info.firstEntry) < 0)) return { stale: true, records: [] };
     }
     const start = cursor === undefined ? "-" : `(${cursor}`;
     return { stale: false, records: toRecords(await this.redis.xrange(key, start, "+", "COUNT", count)) };
   }
 
-  /** Первая хранимая запись и был ли поток обрезан (`entries-added` больше `length`); `null`, если потока нет. */
+  /** First retained entry and whether the stream was trimmed (`entries-added` > `length`); `null` if the stream does not exist. */
   private async streamInfo(key: string): Promise<{ firstEntry: string; trimmed: boolean } | null> {
     let info: unknown[];
     try {

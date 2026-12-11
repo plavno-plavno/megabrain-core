@@ -1,7 +1,7 @@
 /**
- * События `mb.agent.events` (спека `agent-events`; концепт 9.2, 9.4).
- * Только метаданные и ссылки: схемы строгие, полей для текста диалога, документов,
- * аргументов инструментов и секретов в них нет.
+ * Events for `mb.agent.events` (`agent-events` spec; concept 9.2, 9.4).
+ * Metadata and references only: schemas are strict, with no fields for dialog text, documents,
+ * tool arguments, or secrets.
  */
 import { z } from "zod";
 import { ApprovalPolicy } from "./approval.js";
@@ -32,23 +32,23 @@ export const TokenUsage = z
   .strict();
 export type TokenUsage = z.infer<typeof TokenUsage>;
 
-/** Общие поля каждого события. */
+/** Common fields of every event. */
 const base = {
   schema: z.literal(AGENT_EVENT_SCHEMA_VERSION),
-  /** Детерминированный идентификатор: повтор публикации даёт тот же id (спека, «Доставка хотя бы один раз»). */
+  /** Deterministic identifier: republishing yields the same id (spec, "At-least-once delivery"). */
   id: id,
   time: z.iso.datetime(),
   tenant: z.string().min(1).max(100),
-  /** Пользователь, от имени которого идёт работа. */
+  /** User on whose behalf the work is performed. */
   user: z.string().min(1).max(200),
   agent: z.object({ id: z.string().min(1).max(100), version: z.number().int().positive() }).strict(),
-  /** Контур запуска: личный harness, задача фермы или ветка совместного пространства. */
+  /** Run contour: personal harness, farm task, or shared space branch. */
   kind: AgentRunKind.optional(),
-  /** Идентификатор совместного пространства (если запуск в Space). */
+  /** Shared space identifier (if running in Space). */
   spaceId: id.optional(),
-  /** Идентификатор ветки совместного пространства. */
+  /** Shared space branch identifier. */
   threadId: id.optional(),
-  /** Идентификатор личного диалога в harness'е. */
+  /** Personal dialog identifier in the harness. */
   conversationId: id.optional(),
 };
 const run = { ...base, runId: id };
@@ -74,13 +74,13 @@ export const ToolCalled = z
     type: z.literal("tool.called"),
     ...run,
     toolCallId: id,
-    /** Имя инструмента: `web.fetch@1`, `mcp:erp/po.create`, `fs.read`. */
+    /** Tool name: `web.fetch@1`, `mcp:erp/po.create`, `fs.read`. */
     tool: z.string().min(1).max(300),
     outcome: z.enum(["ok", "failed", "denied", "rejected"]),
     durationMs: z.number().int().nonnegative(),
-    /** Короткий код ошибки при сбое/отказе (без текстов и аргументов). */
+    /** Short error code on failure/denial (without messages or arguments). */
     errorCode: z.string().min(1).max(100).optional(),
-    /** Относительный путь артефакта в Space при `space.save_artifact`. */
+    /** Relative artifact path in Space for `space.save_artifact`. */
     artifactPath: SpacePath.optional(),
   })
   .strict();
@@ -94,9 +94,9 @@ export const ApprovalDecided = z
     requestId: id,
     tool: z.string().min(1).max(300),
     decision: z.enum(["approved", "rejected", "withdrawn", "expired"]),
-    /** Кто или что разрешило вызов: человек или автоматическая оценка `auto`. */
+    /** Who or what approved the call: a human or automatic `auto` evaluation. */
     decidedBy: z.enum(["user", "auto"]),
-    /** Идентификатор пользователя, принявшего решение (при решении человеком). */
+    /** Identifier of the user who made the decision (when decided by a human). */
     decidedByUserId: z.string().min(1).max(200).optional(),
   })
   .strict();
@@ -108,7 +108,7 @@ export const RunCompleted = z
     usage: TokenUsage,
     durationMs: z.number().int().nonnegative(),
     model: ModelRef.optional(),
-    /** Короткий код причины завершения/отмены (без пользовательских текстов). */
+    /** Short completion/cancellation reason code (without user text). */
     reason: z.string().min(1).max(100).optional(),
   })
   .strict();
@@ -137,7 +137,7 @@ export const AgentEvent = z.discriminatedUnion("type", [
 export type AgentEvent = z.infer<typeof AgentEvent>;
 export type AgentEventType = AgentEvent["type"];
 
-/** Детерминированный идентификатор события: ID workflow, runId отрезка исполнения и порядковый номер (концепт observability 4.1). */
+/** Deterministic event ID: workflow ID, execution segment runId, and sequence number (observability concept 4.1). */
 export function agentEventId(workflowId: string, runId: string, seq: number): string {
   return `${workflowId}@${runId}#${seq}`;
 }

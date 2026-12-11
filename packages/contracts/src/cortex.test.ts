@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { APPROVAL_POLICIES } from "./approval.js";
 import {
   AuthorizeRunRequest,
+  AvailableAgents,
   CAPABILITY_TOKEN_AUDIENCE,
   CORTEX_EVENTS_TOPIC,
   CORTEX_INTERNAL_PREFIX,
@@ -15,10 +16,14 @@ import {
   InternalSpaceMember,
   InternalUserSpaces,
   JWKS_PATH,
+  PAGE_BUILDER_AGENT_ID,
+  PAGE_CREATE_TOOL_KEY,
+  PAGE_SYSTEM_TOOL_KEYS,
   SESSION_TOKEN_AUDIENCE,
   SessionTokenClaims,
   SpaceTokenClaims,
   TOKEN_ALG,
+  ToolRegistration,
   toolsHash,
   UserContacts,
 } from "./cortex.js";
@@ -331,5 +336,81 @@ describe("collaborative-spaces: Схемы Space токенов, API и собы
     ]) {
       expect(CortexEvent.safeParse(ev).success, ev.type).toBe(true);
     }
+  });
+});
+
+describe("page-generation: контракты cortex для page-builder и sandbox", () => {
+  it("ToolRegistration принимает очередь sandbox и флаг systemOnly", () => {
+    const res = ToolRegistration.safeParse({
+      release: "core-0.2.0",
+      tools: [
+        { name: "page.create", version: 1, queue: "system", description: "Создать HTML-страницу" },
+        { name: "page.build", version: 1, queue: "sandbox", systemOnly: true },
+        { name: "page.review", version: 1, queue: "llm", systemOnly: true },
+      ],
+    });
+    expect(res.success).toBe(true);
+    expect(PAGE_BUILDER_AGENT_ID).toBe("page-builder");
+    expect(PAGE_CREATE_TOOL_KEY).toBe("page.create@1");
+    expect(PAGE_SYSTEM_TOOL_KEYS).toHaveLength(7);
+  });
+
+  it("AuthorizeRunRequest валидирует clientFacing и dataSources (запрещая .derived/ и ..)", () => {
+    expect(
+      AuthorizeRunRequest.safeParse({
+        runId: "run-p-1",
+        userId: "user:42",
+        agentId: "page-builder",
+        version: 1,
+        parentRunId: "harness/acme/user:42",
+        clientFacing: true,
+        dataSources: ["inbox/q4.csv", "docs/brief.md", "artifacts/sales/r1/out.html"],
+      }).success,
+    ).toBe(true);
+
+    expect(
+      AuthorizeRunRequest.safeParse({
+        runId: "run-p-2",
+        userId: "user:42",
+        agentId: "page-builder",
+        version: 1,
+        dataSources: [".derived/cache.json"],
+      }).success,
+    ).toBe(false);
+
+    expect(
+      AuthorizeRunRequest.safeParse({
+        runId: "run-p-3",
+        userId: "user:42",
+        agentId: "page-builder",
+        version: 1,
+        dataSources: ["docs/../secret.txt"],
+      }).success,
+    ).toBe(false);
+  });
+
+  it("CapabilityTokenClaims и AvailableAgents поддерживают can_run_agents, space_access, origin и kind", () => {
+    expect(
+      CapabilityTokenClaims.safeParse({
+        ...EXAMPLE_CAPABILITY_CLAIMS_LIST,
+        can_run_agents: ["page-builder"],
+        space_access: { read: ["docs/q4.csv"], writePrefix: "artifacts/page-builder/run-1/" },
+      }).success,
+    ).toBe(true);
+
+    expect(
+      AvailableAgents.safeParse({
+        agents: [
+          {
+            id: "page-builder",
+            title: "Конструктор страниц",
+            description: "Системный агент",
+            version: 1,
+            origin: "platform",
+            kind: "system",
+          },
+        ],
+      }).success,
+    ).toBe(true);
   });
 });

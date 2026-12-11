@@ -2,8 +2,8 @@ import { proxyActivities, type ActivityOptions } from "@temporalio/workflow";
 import { routeTool, type ToolQueue } from "@megabrain/contracts";
 
 /**
- * Параметры activity по очереди класса инструмента (спека `tool-execution`, «Таймауты и признак жизни»):
- * у каждого вызова есть предел времени, долгие вызовы подтверждают жизнь heartbeat'ом.
+ * Activity options per tool-class queue (spec `tool-execution`, "Timeouts and liveness"):
+ * every call has a time limit, and long-running calls signal liveness via heartbeat.
  */
 export const QUEUE_ACTIVITY_OPTIONS: Readonly<Record<ToolQueue, ActivityOptions>> = {
   llm: {
@@ -28,12 +28,26 @@ export const QUEUE_ACTIVITY_OPTIONS: Readonly<Record<ToolQueue, ActivityOptions>
   },
   space: { startToCloseTimeout: "1 minute", retry: { initialInterval: "1 second", maximumAttempts: 5 } },
   system: { startToCloseTimeout: "1 minute", retry: { initialInterval: "1 second", maximumAttempts: 5 } },
-  // Устройство: короткий таймаут, повтора нет — пользователь получает быструю ошибку (спека `device-tools-bridge`).
+  // Device: short timeout, no retries — user receives a fast failure (spec `device-tools-bridge`).
   device: { startToCloseTimeout: "30 seconds", retry: { maximumAttempts: 1 } },
   notify: { startToCloseTimeout: "1 minute", retry: { initialInterval: "5 seconds", backoffCoefficient: 2, maximumAttempts: 10 } },
+  sandbox: {
+    startToCloseTimeout: "3 minutes",
+    heartbeatTimeout: "30 seconds",
+    retry: { initialInterval: "1 second", backoffCoefficient: 2, maximumAttempts: 2 },
+  },
 };
 
-/** Имя очереди Temporal для класса инструмента. */
+/** Per-tool activity overrides where a specific tool legitimately runs longer than its queue default. */
+export const TOOL_ACTIVITY_OVERRIDES: Readonly<Record<string, ActivityOptions>> = {
+  "page.create": {
+    startToCloseTimeout: "15 minutes",
+    heartbeatTimeout: "30 seconds",
+    retry: { initialInterval: "2 seconds", backoffCoefficient: 2, maximumAttempts: 2 },
+  },
+};
+
+/** Temporal task queue name for the tool class. */
 export function toolTaskQueue(queue: ToolQueue): string {
   return `tools-${queue}`;
 }
@@ -49,6 +63,9 @@ export interface ToolActivities {
     userId: string;
     agentId: string;
     deviceId?: string;
+    spaceId?: string;
+    threadId?: string;
+    streamKey?: string;
   }): Promise<ToolOutcomeLike>;
 }
 
@@ -57,24 +74,27 @@ export type ToolOutcomeLike =
   | { ok: true; ref: string; summary: string; size: number }
   | { ok: false; error: { code: string; message: string } };
 
-const proxies = new Map<ToolQueue, ToolActivities>();
+const proxies = new Map<string, ToolActivities>();
 
-/** Activity `executeTool` в очереди класса инструмента; `undefined` — неизвестный инструмент. */
+/** `executeTool` activity on the tool-class queue; `undefined` for an unknown tool. */
 export function toolActivity(key: string, fairnessKey?: string): ToolActivities | undefined {
   const route = routeTool(key);
   if (!route) return undefined;
+  const override = TOOL_ACTIVITY_OVERRIDES[route.name];
+  const opts = override ?? QUEUE_ACTIVITY_OPTIONS[route.queue];
   if (fairnessKey) {
-    // Fairness в этап 1 не входит, но ключ задаётся уже сейчас (design, решение 13).
+    // Fairness is out of scope for phase 1, but the key is already set now (design, decision 13).
     return proxyActivities<ToolActivities>({
-      ...QUEUE_ACTIVITY_OPTIONS[route.queue],
+      ...opts,
       taskQueue: toolTaskQueue(route.queue),
       priority: { fairnessKey },
     });
   }
-  let p = proxies.get(route.queue);
+  const cacheKey = override ? `${route.queue}:${route.name}` : route.queue;
+  let p = proxies.get(cacheKey);
   if (!p) {
-    p = proxyActivities<ToolActivities>({ ...QUEUE_ACTIVITY_OPTIONS[route.queue], taskQueue: toolTaskQueue(route.queue) });
-    proxies.set(route.queue, p);
+    p = proxyActivities<ToolActivities>({ ...opts, taskQueue: toolTaskQueue(route.queue) });
+    proxies.set(cacheKey, p);
   }
   return p;
 }

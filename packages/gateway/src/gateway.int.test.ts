@@ -30,7 +30,7 @@ describe("client-gateway: Недействительный токен", () => {
 
   it("подделанный токен (изменён символ подписи) отклоняется (HTTP 401)", async () => {
     const token = await t.sessionToken("user:42", "dev-1");
-    // Не последний символ: в нём base64url несёт неиспользуемые биты, и замена A↔B подпись не меняет.
+    // Not the last character: in base64url it carries unused padding bits, so swapping A↔B does not change the signature.
     const i = token.length - 10;
     const tampered = token.slice(0, i) + (token[i] === "A" ? "B" : "A") + token.slice(i + 1);
     await expect(openClient(t.gateway.url, tampered)).rejects.toThrow(/HTTP 401/);
@@ -542,7 +542,7 @@ describe("client-gateway: Сообщения до client.hello", () => {
     const c = await t.connect(await t.sessionToken("user:42", "dev-1"));
     c.send({ type: "user.message", clientMessageId: "m-early", text: "привет" });
     await new Promise((r) => setTimeout(r, 300));
-    // Реплика дошла до harness'а без устройства: локальные инструменты для неё недоступны.
+    // Turn reached the harness without a device: local tools are unavailable for it.
     expect(t.runtime.messages).toEqual([{ tenant: "acme", userId: "user:42", clientMessageId: "m-early", text: "привет" }]);
     expect(await t.presence.list("acme", "user:42")).toEqual([]);
     expect(c.received.filter((m) => m.type === "error")).toEqual([]);
@@ -601,7 +601,7 @@ describe("collaborative-spaces: Мультиплексирование подп�
     await c.waitFor((m) => m.type === "thread.message" && m.threadId === "thr_1");
     await c.waitFor((m) => m.type === "thread.message" && m.threadId === "thr_2");
 
-    // Отписываемся только от thr_1: thr_2 остаётся активным, и presence сохраняется.
+    // Unsubscribe only from thr_1: thr_2 remains active, and presence is preserved.
     c.send({ type: "space.unsubscribe", spaceId: "spc_team", threadId: "thr_1" });
     await new Promise((r) => setTimeout(r, 150));
     expect((await t.spacePresence.list("acme", "spc_team")).map((p) => p.userId)).toEqual(["user:42"]);
@@ -626,7 +626,7 @@ describe("collaborative-spaces: Мультиплексирование подп�
     await c.waitFor((m) => m.type === "thread.message" && m.messageId === "m-still-live");
     expect(c.received.some((m) => m.type === "thread.message" && m.messageId === "m-after-unsub")).toBe(false);
 
-    // Отписка от последнего треда (или закрытие соединения) удаляет запись из mb:space-presence.
+    // Unsubscribing from the last thread (or closing the connection) removes the entry from mb:space-presence.
     await c.close();
     await new Promise((r) => setTimeout(r, 200));
     expect(await t.spacePresence.list("acme", "spc_team")).toEqual([]);

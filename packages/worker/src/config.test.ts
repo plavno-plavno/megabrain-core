@@ -73,4 +73,25 @@ describe("worker: настройки процесса", () => {
     expect(() => loadProcessConfig({ ...base, MB_MAX_CACHED_WORKFLOWS: "0" })).toThrow(/MB_MAX_CACHED_WORKFLOWS/);
     expect(() => loadProcessConfig({ ...base, MB_MAX_CACHED_WORKFLOWS: "много" })).toThrow(ConfigError);
   });
+
+  it("роль sandbox и настройки MB_SANDBOX_* читаются и валидируются", async () => {
+    const { loadProcessConfig } = await import("./config.js");
+    const c = loadProcessConfig({
+      ...base,
+      MB_ROLES: "sandbox",
+      MB_SANDBOX_MODE: "container",
+      MB_SANDBOX_MAX_CONCURRENT: "6",
+      MB_SANDBOX_IMAGE: "megabrain/page-sandbox:0.1.0",
+      MB_SANDBOX_RUNTIME: "runsc-sandbox",
+    });
+    expect(c.roles).toEqual(["sandbox"]);
+    expect(c.sandbox).toEqual({
+      mode: "container",
+      maxConcurrent: 6,
+      image: "megabrain/page-sandbox:0.1.0",
+      runtime: "runsc-sandbox",
+    });
+    expect(() => loadProcessConfig({ ...base, MB_SANDBOX_MODE: "docker" })).toThrow(/MB_SANDBOX_MODE/);
+    expect(() => loadProcessConfig({ ...base, MB_SANDBOX_MAX_CONCURRENT: "0" })).toThrow(/MB_SANDBOX_MAX_CONCURRENT/);
+  });
 });

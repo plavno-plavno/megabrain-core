@@ -9,8 +9,8 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { emailChannel, mailboxSender, whatsappCodeSender } from "./channels.js";
 import { createNotifyActivities, type NotifyInput } from "./notify.js";
 
-// cortex change notification-setup-wizard, задачи 3.2–3.3: письмо через подключённый ящик (заглушки Gmail API и
-// Microsoft Graph), резервный SMTP (Mailpit), код подтверждения номера шаблоном WhatsApp, пробное уведомление.
+// cortex change notification-setup-wizard, tasks 3.2–3.3: email via connected mailbox (Gmail API and
+// Microsoft Graph stubs), fallback SMTP (Mailpit), phone verification code via WhatsApp template, test notification.
 const MAILPIT = "http://127.0.0.1:18025";
 const redis = new Redis(process.env.MB_REDIS_URL ?? "redis://127.0.0.1:16379");
 

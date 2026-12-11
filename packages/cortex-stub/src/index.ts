@@ -1,4 +1,4 @@
-/** Заглушка megabrain-cortex для разработки и тестов (design, решение 14). */
+/** Stub for megabrain-cortex for development and testing (design, decision 14). */
 export const PACKAGE_NAME = "@megabrain/cortex-stub";
 export { StubConfig, loadStubConfig, type StubConfigInput } from "./config.js";
 export { grantedTools, narrowToParent } from "./permissions.js";

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Заглушка cortex. Окружение: MB_CORTEX_STUB_CONFIG (путь к данным), PORT, MB_KAFKA_BROKERS (необязательно).
+// Cortex stub. Environment: MB_CORTEX_STUB_CONFIG (path to data), PORT, MB_KAFKA_BROKERS (optional).
 import { fileURLToPath } from "node:url";
 import { loadStubConfig } from "./config.js";
 import { KafkaEventPublisher, MemoryEventPublisher, type EventPublisher } from "./events.js";

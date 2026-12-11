@@ -1,6 +1,6 @@
 import type { LanguageModelV4, LanguageModelV4CallOptions, LanguageModelV4StreamPart } from "@ai-sdk/provider";
 
-/** Шаг поддельной модели: текст по частям и/или вызовы инструментов, либо ошибка. */
+/** Fake model step: chunked text and/or tool calls, or an error. */
 export type FakeStep =
   | { readonly text?: readonly string[]; readonly toolCalls?: readonly { id: string; name: string; input: unknown }[]; readonly delayMs?: number }
   | { readonly error: unknown };
@@ -8,20 +8,20 @@ export type FakeStep =
 const usage = { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 5, text: 5, reasoning: 0 } };
 
 /**
- * Поддельная модель AI SDK для тестов `ModelPort`: каждый вызов берёт следующий шаг из списка.
- * `calls` хранит параметры вызовов — по ним проверяются переданные сообщения и инструменты.
+ * Fake AI SDK model for `ModelPort` tests: each call pops the next step from the list.
+ * `calls` records call parameters for asserting the passed messages and tools.
  */
-/** Ответ сценарной модели на конкретный запрос. */
+/** Scripted model response for a specific request. */
 export interface ScriptedReply {
   readonly text?: readonly string[];
   readonly toolCalls?: readonly { id: string; name: string; input: unknown }[];
-  /** Задержка перед каждой частью потока, мс. */
+  /** Delay before each stream chunk, ms. */
   readonly delayMs?: number;
 }
 
 /**
- * Модель, отвечающая по содержимому запроса — для сквозных тестов, где одновременно идут несколько workflow.
- * `script` получает параметры вызова AI SDK (prompt и инструменты с именами провайдера).
+ * Model that responds based on request content — for end-to-end tests where multiple workflows run concurrently.
+ * `script` receives the AI SDK call parameters (prompt and provider-named tools).
  */
 export class ScriptedLanguageModel implements LanguageModelV4 {
   readonly specificationVersion = "v4" as const;

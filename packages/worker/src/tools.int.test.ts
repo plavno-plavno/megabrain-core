@@ -5,8 +5,8 @@ import { createToolActivities, MemoryBlobStore, type ToolHandler } from "@megabr
 import { toolTaskQueue, workflowsPath } from "@megabrain/workflows";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-// Задача 6.1 на стенде: вызов идёт в очередь своего класса; перегрузка одной очереди не держит другие;
-// зависший вызов прерывается по heartbeat-таймауту.
+// Task 6.1 on the stand: calls route to their class queue; overloading one queue does not block others;
+// a stalled call is aborted on heartbeat timeout.
 const address = process.env.TEMPORAL_ADDRESS ?? "127.0.0.1:7233";
 const namespace = process.env.MB_TENANT ?? "acme";
 const permissions = { get: async () => ({ allows: () => true }) };
@@ -48,7 +48,7 @@ describe("tool-execution: очереди классов на стенде", () =
   }, 60_000);
 
   it("tool-execution: Отставание очереди web-fetch — вызовы mcp идут без задержки", async () => {
-    // Воркера web-fetch нет совсем: его вызов ждёт, а mcp-вызов проходит.
+    // No web-fetch worker is running: its call waits while the mcp call goes through.
     const mcpWorker = await toolWorker(native, "mcp", [{ name: "mcp:erp", execute: async () => ({ qty: 1 }) }], "");
     const wfQueue = `probe-${randomUUID().slice(0, 8)}`;
     const wfWorker = await Worker.create({ connection: native, namespace, taskQueue: wfQueue, workflowsPath });

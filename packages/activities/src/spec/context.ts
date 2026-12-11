@@ -1,7 +1,7 @@
 import type { AgentSpec } from "@megabrain/contracts";
 import { BlobNotFoundError, type BlobStore } from "../blob/store.js";
 
-/** Не удалось загрузить инструкции по ссылке: запуск не стартует, ошибка называет ссылку. */
+/** Failed to load instructions from the reference: the run does not start, and the error names the reference. */
 export class InstructionsUnavailableError extends Error {
   constructor(readonly ref: string) {
     super(`agent instructions are unavailable: ${ref}`);
@@ -15,17 +15,17 @@ export interface SkillIndexEntry {
 }
 
 export interface AgentContext {
-  /** Системная подсказка: инструкции агента и индекс скиллов (без их текста). */
+  /** System prompt: agent instructions and skill index (without skill bodies). */
   readonly system: string;
   readonly skills: readonly SkillIndexEntry[];
 }
 
-/** Имя системного инструмента загрузки скилла. */
+/** Name of the system tool for loading a skill. */
 export const LOAD_SKILL_TOOL = "skill.load";
 
 /**
- * Собирает контекст агента (спека `agent-spec`, «Инструкции и скиллы вне спеки»): инструкции загружаются
- * по ссылке целиком, а скиллы попадают в контекст только индексом — имя и описание.
+ * Builds the agent context (spec `agent-spec`, "Instructions and skills outside the spec"): instructions are loaded
+ * in full by reference, while skills enter the context only as an index — name and description.
  */
 export async function buildAgentContext(spec: AgentSpec, blobs: BlobStore): Promise<AgentContext> {
   let instructions: string;
@@ -43,7 +43,7 @@ export async function buildAgentContext(spec: AgentSpec, blobs: BlobStore): Prom
   return { system: instructions + index, skills };
 }
 
-/** Текст скилла по запросу модели; `undefined`, если такого скилла в спеке нет. */
+/** Skill body on model request; `undefined` if no such skill exists in the spec. */
 export async function loadSkill(spec: AgentSpec, name: string, blobs: BlobStore): Promise<string | undefined> {
   const skill = spec.skills.find((s) => s.name === name);
   if (!skill) return undefined;

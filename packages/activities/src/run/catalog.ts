@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { LOCAL_TOOLS, SYSTEM_TOOLS } from "@megabrain/contracts";
 import { FsListArgs, FsReadArgs, FsSearchArgs, FsStatArgs, FsUploadArgs } from "@megabrain/contracts";
 
-/** Описание инструмента для модели: что делает и какие аргументы принимает. */
+/** Tool description for the model: what it does and which arguments it accepts. */
 export interface ToolDescriptor {
   readonly description: string;
   readonly inputSchema: Record<string, unknown>;
@@ -14,7 +14,7 @@ const schema = (s: z.ZodType): Record<string, unknown> => {
   return j;
 };
 
-/** Встроенные инструменты реестра (по имени без версии). */
+/** Built-in registry tools (by name without version). */
 export const BUILTIN_DESCRIPTORS: Readonly<Record<string, ToolDescriptor>> = {
   "web.fetch": {
     description: "Загрузить веб-страницу по абсолютному URL (http/https) и вернуть её заголовок и текст. Внутренние адреса недоступны.",
@@ -38,9 +38,145 @@ export const BUILTIN_DESCRIPTORS: Readonly<Record<string, ToolDescriptor>> = {
       z.object({ name: z.string().describe("Имя файла"), title: z.string(), content: z.string(), mediaType: z.string().optional(), sources: z.array(z.string()).optional() }),
     ),
   },
+  "page.create": {
+    description:
+      "Делегировать системному агенту page-builder создание самодостаточной интерактивной HTML-страницы " +
+      "(отчёт, презентация 16:9, дашборд, SVG-диаграмма, дорожная карта, матрица сравнения или спецификация). " +
+      "Агент выполняет 6 фаз проверки в изолированной песочнице Electron 45.7.0 и возвращает сохранённый HTML-артефакт и отчёт качества.",
+    inputSchema: schema(
+      z.object({
+        brief: z.string().min(1).max(20_000).describe("Подробное задание: цель, аудитория, ключевые тезисы и акценты страницы"),
+        kind: z.enum(["report", "presentation", "dashboard", "diagram", "timeline", "comparison", "spec"]).optional(),
+        title: z.string().min(1).max(300).optional(),
+        locale: z.enum(["ru", "en"]).optional(),
+        data: z
+          .array(
+            z.object({
+              name: z.string().min(1).max(120).optional(),
+              path: z.string().min(1).max(1024).optional().describe("Путь к файлу в пространстве (inbox/, docs/, artifacts/)"),
+              artifactRef: z.string().min(1).max(1024).optional().describe("Путь к существующему артефакту"),
+              inline: z.unknown().optional().describe("Встроенные структурированные данные JSON/CSV"),
+              format: z.enum(["csv", "xlsx", "json", "text", "html"]).optional(),
+            }),
+          )
+          .max(20)
+          .optional(),
+        revise: z
+          .object({
+            artifactRef: z.string().min(1).max(1024).describe("Путь к существующему HTML-артефакту для доработки"),
+            instructions: z.string().min(1).max(10_000).describe("Что именно нужно изменить или улучшить"),
+          })
+          .optional(),
+        maxIterations: z.number().int().min(1).max(8).optional(),
+      }),
+    ),
+  },
+  "page.load_data": {
+    description: "Загрузить входные файлы из Space (по выданным грантам) или inline-данные в рабочую область песочницы. Все данные возвращаются с пометкой untrusted: true.",
+    inputSchema: schema(
+      z.object({
+        sources: z
+          .array(
+            z.object({
+              name: z.string().min(1).max(120).optional(),
+              path: z.string().min(1).max(1024).optional(),
+              artifactRef: z.string().min(1).max(1024).optional(),
+              inline: z.unknown().optional(),
+              format: z.enum(["csv", "xlsx", "json", "text", "html"]).optional(),
+            }),
+          )
+          .min(1)
+          .max(20),
+      }),
+    ),
+  },
+  "page.write_files": {
+    description:
+      "Сохранить структурированный план страницы (фаза plan -> plan.json) и/или записать исходные файлы React/TypeScript/CSS/JSON под src/ в песочнице (фаза generate).",
+    inputSchema: schema(
+      z.object({
+        files: z.record(z.string(), z.union([z.string(), z.object({ base64: z.string() })])).optional(),
+        delete: z.array(z.string()).optional(),
+        reset: z.boolean().optional(),
+        plan: z
+          .object({
+            kind: z.enum(["report", "presentation", "dashboard", "diagram", "timeline", "comparison", "spec"]),
+            title: z.string().min(1).max(300),
+            tldr: z.string().min(1).max(1000),
+            locale: z.enum(["ru", "en"]).optional(),
+            skillsUsed: z.array(z.string().min(1)).max(10).optional(),
+            sections: z.array(z.object({ id: z.string(), title: z.string(), components: z.array(z.string()).optional(), notes: z.string().optional() })).min(1),
+            dataBindings: z.array(z.string()).optional(),
+            scenarios: z.array(z.string()).optional(),
+            viewports: z.array(z.string()).optional(),
+          })
+          .optional(),
+      }),
+    ),
+  },
+  "page.build": {
+    description: "Собрать проект в песочнице в единый самодостаточный HTML-файл (<= 10 МБ) с проверкой TypeScript и контролем maxIterations.",
+    inputSchema: schema(z.object({})),
+  },
+  "page.behave": {
+    description: "Прогнать интерактивные сценарии взаимодействия (click, hover, type, select, press, scroll, resize, wait, assert) в свежей сессии Electron 45.7.0 с повторными проверками.",
+    inputSchema: schema(
+      z.object({
+        kind: z.enum(["report", "presentation", "dashboard", "diagram", "timeline", "comparison", "spec"]).optional(),
+        scenarios: z
+          .array(
+            z.object({
+              name: z.string().min(1).max(120),
+              viewport: z
+                .object({ name: z.string(), width: z.number().int().positive(), height: z.number().int().positive(), mobile: z.boolean().optional() })
+                .optional(),
+              steps: z.array(z.record(z.string(), z.unknown())).min(1).max(30),
+            }),
+          )
+          .min(1)
+          .max(12),
+      }),
+    ),
+  },
+  "page.check": {
+    description: "Запустить детерминированные проверки вёрстки, адаптивности, печати, доступности axe-core WCAG 2 A/AA и безопасности в Electron 45.7.0, выгрузить скриншоты в S3.",
+    inputSchema: schema(
+      z.object({
+        kind: z.enum(["report", "presentation", "dashboard", "diagram", "timeline", "comparison", "spec"]).optional(),
+        viewports: z
+          .array(z.object({ name: z.string(), width: z.number().int().positive(), height: z.number().int().positive(), deviceScaleFactor: z.number().optional(), mobile: z.boolean().optional() }))
+          .optional(),
+      }),
+    ),
+  },
+  "page.review": {
+    description: "Выполнить визуальное VLM-ревью скриншотов текущей сборки по 8 критериям (1–5) и критериям вида страницы, записав доверенный вердикт в шлюз песочницы.",
+    inputSchema: schema(
+      z.object({
+        buildHash: z.string().min(1),
+        kind: z.enum(["report", "presentation", "dashboard", "diagram", "timeline", "comparison", "spec"]),
+        screenshots: z.array(z.object({ viewport: z.string(), blobRef: z.string().startsWith("blob://") })).min(1).max(8),
+        brief: z.string().max(4000).optional(),
+        title: z.string().max(300).optional(),
+      }),
+    ),
+  },
+  "page.snapshot": {
+    description: "Опубликовать проверенный самодостаточный HTML-артефакт {slug}.html и отчёт {slug}.report.json в Space после прохождения всех шлюзов (или с force: true для best_effort).",
+    inputSchema: schema(
+      z.object({
+        slug: z.string().regex(/^[a-z0-9][a-z0-9-]{0,80}$/).describe("Латинский слаг имени файла без расширения"),
+        title: z.string().min(1).max(300),
+        kind: z.enum(["report", "presentation", "dashboard", "diagram", "timeline", "comparison", "spec"]).optional(),
+        skillsUsed: z.array(z.string()).max(10).optional(),
+        sources: z.array(z.string()).max(100).optional(),
+        force: z.boolean().optional(),
+      }),
+    ),
+  },
 };
 
-/** Системные инструменты harness'а. */
+/** System tools of the harness. */
 export const SYSTEM_DESCRIPTORS: Readonly<Record<(typeof SYSTEM_TOOLS)[number], ToolDescriptor>> = {
   "skill.load": {
     description: "Загрузить полный текст скилла по имени из списка скиллов в инструкциях.",
@@ -62,7 +198,7 @@ export const SYSTEM_DESCRIPTORS: Readonly<Record<(typeof SYSTEM_TOOLS)[number], 
       z.object({
         url: z.string(),
         condition: z.string().describe("Что должно произойти, своими словами"),
-        // Обязательны, чтобы пользователь видел итоговые параметры в запросе подтверждения.
+        // Required so the user sees the final parameters in the confirmation prompt.
         interval: z.string().describe("Интервал проверки, например 1h; если пользователь не назвал — 1h"),
         until: z.string().describe("Дата окончания, ISO 8601; если пользователь не назвал — через 30 дней"),
         channel: z.enum(["email", "whatsapp"]).optional(),
@@ -84,7 +220,7 @@ export const SYSTEM_DESCRIPTORS: Readonly<Record<(typeof SYSTEM_TOOLS)[number], 
   },
 };
 
-/** Локальные инструменты устройства (исполняет клиент). */
+/** Local device tools (executed by the client). */
 export const LOCAL_DESCRIPTORS: Readonly<Record<(typeof LOCAL_TOOLS)[number], ToolDescriptor>> = {
   "fs.list": { description: "Содержимое папки на компьютере пользователя (в пределах открытой им папки).", inputSchema: schema(FsListArgs) },
   "fs.stat": { description: "Свойства файла или папки на компьютере пользователя.", inputSchema: schema(FsStatArgs) },

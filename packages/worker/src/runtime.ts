@@ -41,12 +41,24 @@ import {
   type CreateSpace,
   type LanguageModelResolver,
   createLlmResolver,
+  createSandboxManager,
   ModelError,
+  pageCreateTool,
+  pageReviewTool,
+  pageSandboxTools,
+  RedisPageSessionStore,
+  type SandboxManager,
   type ToolHandler,
 } from "@megabrain/activities";
 import type { WatchQuotas } from "@megabrain/contracts";
 import { CortexClient, PermissionCache, TokenVerifier, type TokenStore } from "@megabrain/auth";
-import { DeviceBridge, PresenceRegistry, RedisStreamPort } from "@megabrain/stream";
+import {
+  DeviceBridge,
+  PresenceRegistry,
+  RedisStreamPort,
+  type SpaceActivityBus,
+  type ThreadStatePort,
+} from "@megabrain/stream";
 import { toolTaskQueue, workflowsPath } from "@megabrain/workflows";
 import { kafkaSender, startAgentEventsRelay } from "./agent-events-relay.js";
 import { createWorkflowWorker } from "./create-worker.js";
@@ -59,60 +71,75 @@ export interface RuntimeConfig {
   readonly redisUrl: string;
   readonly cortexUrl: string;
   readonly cortexToken: string;
-  /** `prefix` — префикс ключей текстов (по умолчанию `platform/`, как пишет cortex); тесты задают свой, чтобы не трогать стенд. */
+  /** `prefix` — key prefix for texts (defaults to `platform/`, as written by cortex); tests set their own to avoid touching staging. */
   readonly s3: { readonly endpoint: string; readonly bucket: string; readonly accessKeyId: string; readonly secretAccessKey: string; readonly prefix?: string };
   readonly vault: { readonly address: string; readonly token: string };
   readonly deepseek?: { readonly apiKey: string; readonly baseUrl?: string };
   readonly egressProxy?: string;
-  /** MCP-подключения, которые обслуживают воркеры очереди `mcp`. */
+  /** MCP connections served by `mcp` queue workers. */
   readonly mcpConnections: readonly string[];
-  /** Адрес Space-сервиса; без него инструменты пространства и вложения недоступны. */
+  /** Space service URL; without it, space tools and attachments are unavailable. */
   readonly spaceUrl?: string;
   readonly technicalToken?: string;
-  /** Очереди workflow; в тестах — свои, чтобы не мешать другим воркерам стенда. */
+  /** Workflow queues; tests use separate ones to avoid interfering with other staging workers. */
   readonly harnessTaskQueue?: string;
   readonly farmTaskQueue?: string;
-  /** SMTP клиента для уведомлений по e-mail. */
+  /** Tenant SMTP for email notifications. */
   readonly smtp?: { readonly host: string; readonly port: number; readonly from: string; readonly secure?: boolean; readonly user?: string; readonly pass?: string };
-  /** WhatsApp Business Platform: общий аккаунт установки, токен — в хранилище секретов. */
+  /** WhatsApp Business Platform: shared installation account; token is in the secret store. */
   readonly whatsapp?: { readonly phoneNumberId: string; readonly tokenSecretPath: string; readonly template: { readonly name: string; readonly language: string }; readonly codeTemplate?: { readonly name: string; readonly language: string }; readonly baseUrl?: string };
-  /** Адреса Gmail API и Microsoft Graph — для стенда и тестов. */
+  /** Gmail API and Microsoft Graph URLs — for staging and tests. */
   readonly mailboxApi?: { readonly gmailBaseUrl?: string; readonly graphBaseUrl?: string };
-  /** Брокеры Redpanda: без них события mb.agent.events копятся в исходящей очереди Redis. */
+  /** Redpanda brokers: without them, mb.agent.events accumulate in the Redis outbox queue. */
   readonly kafkaBrokers?: readonly string[];
-  /** Ключ исходящей очереди событий; в тестах — свой. */
+  /** Event outbox queue key; tests use a separate one. */
   readonly agentEventsOutbox?: string;
-  /** Общий лимит запросов к одному домену со всех наблюдений; по умолчанию 10 в минуту. */
+  /** Shared request rate limit per domain across all watches; defaults to 10 per minute. */
   readonly domainRateLimit?: { readonly max: number; readonly windowMs: number };
-  /** Квоты наблюдений роли; по умолчанию — DEFAULT_WATCH_QUOTAS. */
+  /** Watch quotas per role; defaults to DEFAULT_WATCH_QUOTAS. */
   readonly watchQuotas?: WatchQuotas;
-  /** Модель оценки условий наблюдений. */
+  /** Model for evaluating watch conditions. */
   readonly watchModel?: { readonly provider: string; readonly id: string };
-  /** Модель распознавания изображений для `image.analyze` (по умолчанию выбирается открытое подключение `armada`). */
+  /** Image recognition model for `image.analyze` and `page.review` (defaults to an open `armada` connection). */
   readonly visionModel?: { readonly provider: string; readonly id: string };
-  /** Что исполняет процесс; по умолчанию — всё (design: harness и ферма — разные развёртывания, инструменты масштабируются отдельно). */
-  readonly roles?: readonly ("harness" | "farm" | "tools")[];
-  /** Без версионирования воркеров (тесты на одном развёртывании). */
+  /** Page sandbox manager settings (`tools-sandbox` queue). */
+  readonly sandbox?: {
+    readonly mode?: "process" | "container";
+    readonly maxConcurrent?: number;
+    readonly image?: string;
+    readonly runtime?: string;
+    readonly sandboxDir?: string;
+    readonly runScript?: string;
+  };
+  /** What the process executes; defaults to harness, farm, tools (design: harness, farm, tools, sandbox scale independently). */
+  readonly roles?: readonly ("harness" | "farm" | "tools" | "sandbox")[];
+  readonly threadState?: ThreadStatePort;
+  readonly spaceActivity?: SpaceActivityBus;
+  /** Without worker versioning (single-deployment tests). */
   readonly unversioned?: boolean;
   /**
-   * Сколько workflow держать в кэше воркера (риск 9). Спящие сверх кэша вытесняются и при пробуждении
-   * восстанавливаются повтором истории; без предела тысячи спящих harness'ов исчерпывают память потока workflow.
+   * How many workflows to keep in the worker cache (risk 9). Sleeping workflows beyond the cache are evicted and
+   * replayed from history on wake-up; without a limit, thousands of sleeping harnesses exhaust workflow thread memory.
    */
   readonly maxCachedWorkflows?: number;
 }
 
-/** Предел кэша по умолчанию: ~1 МБ на workflow, укладывается в стандартную кучу Node. */
+/** Default cache limit: ~1 MB per workflow, fits within the default Node heap. */
 export const DEFAULT_MAX_CACHED_WORKFLOWS = 1000;
 
 export interface RuntimeOverrides {
   readonly modelResolver?: LanguageModelResolver;
   readonly createSpace?: CreateSpace;
   readonly extraHandlers?: readonly ToolHandler[];
-  /** Загрузка страниц; в тестах — без запрета локальных адресов. */
+  /** Page fetching; in tests, local addresses are allowed. */
   readonly webFetch?: ToolHandler;
+  /** Override sandbox manager (e.g. custom process dir or mock in tests). */
+  readonly sandboxManager?: SandboxManager;
+  /** Override vision model resolver (for `image.analyze` and `page.review` in tests). */
+  readonly visionModelsResolver?: () => Promise<readonly VisionModelTarget[]>;
 }
 
-/** Токены полномочий в Redis: общий кэш для воркеров всех процессов (design, решение 8). */
+/** Authority tokens in Redis: shared cache across workers of all processes (design, decision 8). */
 const TOKEN_RETENTION_MS = 30 * 24 * 60 * 60_000;
 
 class RedisTokenStore implements TokenStore {
@@ -121,8 +148,8 @@ class RedisTokenStore implements TokenStore {
     return this.redis.get(`mb:run-token:${runId}`).then((v) => v ?? undefined);
   }
   async set(runId: string, token: string, ttlMs: number) {
-    // Токен хранится, пока запуск идёт (удаляет `forget`), а не до истечения: простаивающий harness без него
-    // не может продлить права. Срок — только сборка мусора от упавших запусков.
+    // Token is kept while the run is active (removed by `forget`), not until expiry: an idle harness without it
+    // cannot renew permissions. Expiry is only garbage collection for crashed runs.
     await this.redis.set(`mb:run-token:${runId}`, token, "PX", Math.max(ttlMs + 60 * 60_000, TOKEN_RETENTION_MS));
   }
   async delete(runId: string) {
@@ -138,9 +165,9 @@ export interface Runtime {
   readonly bridge: DeviceBridge;
   readonly redis: Redis;
   readonly cortex: CortexClient;
-  /** Токены полномочий запусков (общий кэш в Redis): шлюз берёт токен harness'а для файлов владельца. */
+  /** Run authority tokens (shared Redis cache): the gateway reads the harness token for owner files. */
   readonly permissions: PermissionCache;
-  /** Код подтверждения номера и пробное уведомление — по событиям cortex. */
+  /** Phone verification code and test notification — driven by cortex events. */
   readonly notifications: {
     sendPhoneCode(tenant: string, userId: string, verificationId: string): Promise<void>;
     sendTest(tenant: string, userId: string, eventId: string): Promise<void>;
@@ -149,7 +176,7 @@ export interface Runtime {
   shutdown(): Promise<void>;
 }
 
-/** Собирает исполняющий контур: workflow harness'а и фермы, все очереди инструментов, общие хранилища. */
+/** Assembles the execution plane: harness and farm workflows, all tool queues, shared stores. */
 export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}): Promise<Runtime> {
   const native = await NativeConnection.connect({ address: cfg.temporalAddress });
   const client = new Client({ connection: await Connection.connect({ address: cfg.temporalAddress }), namespace: cfg.namespace });
@@ -172,8 +199,8 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
   const harnessTaskQueue = cfg.harnessTaskQueue ?? DEPLOYMENTS.harness.taskQueue;
   const farmTaskQueue = cfg.farmTaskQueue ?? DEPLOYMENTS.farm.taskQueue;
 
-  // Модель агента — из подключений LLM в настройках системы cortex (`model.provider` = идентификатор подключения);
-  // DeepSeek из env воркера — запасной вариант для провайдера, которого в настройках нет.
+  // Agent model comes from LLM connections in cortex system settings (`model.provider` = connection ID);
+  // DeepSeek from worker env is a fallback for a provider missing from settings.
   const modelResolver: LanguageModelResolver =
     o.modelResolver ??
     (() => {
@@ -199,21 +226,34 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     : undefined;
   const webFetch = o.webFetch ?? webFetchTool(cfg.egressProxy ? { proxyUrl: cfg.egressProxy } : {});
   const watchModel = cfg.watchModel ?? { provider: "deepseek", id: "deepseek-chat" };
-  const resolveVisionModels = async (): Promise<readonly VisionModelTarget[]> => {
-    const connections = await fetchLlmConnections(cfg).catch(() => []);
-    const refs = selectVisionModelRefs(connections, cfg.visionModel);
-    const resolved: VisionModelTarget[] = [];
-    let firstError: unknown;
-    for (const ref of refs) {
-      try {
-        resolved.push({ model: await modelResolver(ref), ref });
-      } catch (e) {
-        firstError ??= e;
+  const resolveVisionModels =
+    o.visionModelsResolver ??
+    (async (): Promise<readonly VisionModelTarget[]> => {
+      const connections = await fetchLlmConnections(cfg).catch(() => []);
+      const refs = selectVisionModelRefs(connections, cfg.visionModel);
+      const resolved: VisionModelTarget[] = [];
+      let firstError: unknown;
+      for (const ref of refs) {
+        try {
+          resolved.push({ model: await modelResolver(ref), ref });
+        } catch (e) {
+          firstError ??= e;
+        }
       }
-    }
-    if (resolved.length === 0) throw firstError ?? new ModelError("no vision model is configured", false);
-    return resolved;
-  };
+      if (resolved.length === 0) throw firstError ?? new ModelError("no vision model is configured", false);
+      return resolved;
+    });
+  const pageSessions = new RedisPageSessionStore(redis);
+  const sandboxManager: SandboxManager =
+    o.sandboxManager ??
+    createSandboxManager({
+      mode: cfg.sandbox?.mode ?? "process",
+      ...(cfg.sandbox?.maxConcurrent !== undefined ? { maxConcurrent: cfg.sandbox.maxConcurrent } : {}),
+      ...(cfg.sandbox?.image ? { image: cfg.sandbox.image } : {}),
+      ...(cfg.sandbox?.runtime ? { runtime: cfg.sandbox.runtime } : {}),
+      ...(cfg.sandbox?.sandboxDir ? { sandboxDir: cfg.sandbox.sandboxDir } : {}),
+      ...(cfg.sandbox?.runScript ? { runScript: cfg.sandbox.runScript } : {}),
+    });
   const handlers: ToolHandler[] = [
     webFetch,
     ...watchTools({ client, webFetch, taskQueue: harnessTaskQueue, model: watchModel, channels: cfg.whatsapp ? ["email", "whatsapp"] : ["email"], ...(cfg.watchQuotas ? { quotas: cfg.watchQuotas } : {}) }),
@@ -221,7 +261,31 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     skillLoadTool({ specs, blobs, permissions }),
     listAgentsTool(cortex, specAllowedAgents({ specs, permissions })),
     runAgentTool({ client, cortex, permissions, farmTaskQueue, allowedAgents: specAllowedAgents({ specs, permissions }), ...(grant ? { grant } : {}) }),
-    ...(space ? [...spaceTools(space), imageAnalyzeTool({ source: spaceImageSource(space), resolveModels: resolveVisionModels })] : []),
+    pageCreateTool({
+      client,
+      cortex,
+      permissions,
+      farmTaskQueue,
+      sessions: pageSessions,
+      sandbox: sandboxManager,
+      stream,
+      ...(cfg.spaceUrl ? { spaceUrl: cfg.spaceUrl } : {}),
+      ...(cfg.technicalToken ? { technicalToken: cfg.technicalToken } : {}),
+    }),
+    pageReviewTool({
+      blobs,
+      sessions: pageSessions,
+      sandbox: sandboxManager,
+      resolveModels: resolveVisionModels,
+      stream,
+    }),
+    ...(space
+      ? [
+          ...spaceTools(space),
+          imageAnalyzeTool({ source: spaceImageSource(space), resolveModels: resolveVisionModels }),
+          ...pageSandboxTools({ sandbox: sandboxManager, sessions: pageSessions, blobs, space, stream }),
+        ]
+      : []),
     ...mcp,
     ...deviceTools({
       bridge,
@@ -243,35 +307,6 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
       if (!res.ok) throw new Error(`space: HTTP ${res.status}`);
       return (await res.json()) as { created: boolean };
     });
-  const systemActivities = {
-    ...createRunActivities({
-      permissions,
-      specs,
-      blobs,
-      presence,
-      cortex,
-      imageAnalyze: Boolean(space),
-      mcpCatalog: async (conn) => (await mcp.find((m) => m.name === conn)?.listTools()) ?? {},
-    }),
-    ...createStreamActivities(stream, { redis, ...(cfg.agentEventsOutbox ? { key: cfg.agentEventsOutbox } : {}) }),
-    ...createProvisioningActivities({ client, cortex, permissions, harnessTaskQueue, createSpace }),
-    ...createSpaceThreadActivities({
-      client,
-      cortex,
-      permissions,
-      farmTaskQueue,
-      ...(cfg.spaceUrl ? { spaceUrl: cfg.spaceUrl } : {}),
-      ...(cfg.technicalToken ? { technicalToken: cfg.technicalToken } : {}),
-    }),
-    ...tools,
-    async confirmUpload(input: { runId: string; workflowId: string; toolCallId: string; result: unknown }) {
-      if (!uploads) throw new Error("space service is not configured");
-      return uploads.confirmUpload({ ...input, result: input.result as { size: number; sha256: string } });
-    },
-  };
-
-  const modelPort = new AiSdkModelPort(modelResolver);
-  const watchActivities = createWatchActivities({ webFetch, blobs, model: modelPort, limiter: new DomainRateLimiter(redis, cfg.domainRateLimit?.max ?? 10, cfg.domainRateLimit?.windowMs ?? 60_000) });
   const smtp = cfg.smtp ?? { host: "127.0.0.1", port: 25, from: "megabrain@localhost" };
   const notifyActivities = createNotifyActivities({
     stream,
@@ -298,6 +333,45 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     mailbox: mailboxSender({ ...cfg.mailboxApi }),
   });
 
+  const systemActivities = {
+    ...createRunActivities({
+      permissions,
+      specs,
+      blobs,
+      presence,
+      cortex,
+      imageAnalyze: Boolean(space),
+      mcpCatalog: async (conn) => (await mcp.find((m) => m.name === conn)?.listTools()) ?? {},
+    }),
+    ...createStreamActivities(
+      stream,
+      { redis, ...(cfg.agentEventsOutbox ? { key: cfg.agentEventsOutbox } : {}) },
+      {
+        ...(cfg.threadState ? { threadState: cfg.threadState } : {}),
+        ...(cfg.spaceActivity ? { spaceActivity: cfg.spaceActivity } : {}),
+        presence,
+        notifyOwner: notifyActivities.notifyOwner,
+      },
+    ),
+    ...createProvisioningActivities({ client, cortex, permissions, harnessTaskQueue, createSpace }),
+    ...createSpaceThreadActivities({
+      client,
+      cortex,
+      permissions,
+      farmTaskQueue,
+      ...(cfg.spaceUrl ? { spaceUrl: cfg.spaceUrl } : {}),
+      ...(cfg.technicalToken ? { technicalToken: cfg.technicalToken } : {}),
+    }),
+    ...tools,
+    async confirmUpload(input: { runId: string; workflowId: string; toolCallId: string; result: unknown }) {
+      if (!uploads) throw new Error("space service is not configured");
+      return uploads.confirmUpload({ ...input, result: input.result as { size: number; sha256: string } });
+    },
+  };
+
+  const modelPort = new AiSdkModelPort(modelResolver);
+  const watchActivities = createWatchActivities({ webFetch, blobs, model: modelPort, limiter: new DomainRateLimiter(redis, cfg.domainRateLimit?.max ?? 10, cfg.domainRateLimit?.windowMs ?? 60_000) });
+
   const cache = { maxCachedWorkflows: cfg.maxCachedWorkflows ?? DEFAULT_MAX_CACHED_WORKFLOWS };
   const wf = async (role: "harness" | "farm", taskQueue: string) =>
     cfg.unversioned
@@ -311,17 +385,19 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     ...(roles.has("harness") ? [wf("harness", harnessTaskQueue)] : []),
     ...(roles.has("farm") ? [wf("farm", farmTaskQueue)] : []),
     ...(roles.has("tools") ? toolWorkers() : []),
+    ...(!roles.has("tools") && roles.has("sandbox") ? [act("sandbox", tools)] : []),
   ]);
   function toolWorkers() {
     return [
-    act("system", systemActivities),
-    act("llm", { ...createModelActivities({ port: modelPort, sink: streamDeltaSink(stream) }), evaluateWatchCondition: watchActivities.evaluateWatchCondition }),
-    act("mcp", tools),
-    act("web-fetch", { ...tools, checkWatchTarget: watchActivities.checkWatchTarget }),
-    act("notify", notifyActivities),
-    act("docs", tools),
-    act("space", tools),
-    act("device", tools),
+      act("system", systemActivities),
+      act("llm", { ...createModelActivities({ port: modelPort, sink: streamDeltaSink(stream) }), ...tools, evaluateWatchCondition: watchActivities.evaluateWatchCondition }),
+      act("mcp", tools),
+      act("web-fetch", { ...tools, checkWatchTarget: watchActivities.checkWatchTarget }),
+      act("notify", notifyActivities),
+      act("docs", tools),
+      act("space", tools),
+      act("device", tools),
+      act("sandbox", tools),
     ];
   }
 
@@ -337,7 +413,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     redis,
     cortex,
     permissions,
-    /** Обработчики событий cortex о настройке уведомлений: код подтверждения номера и пробное уведомление. */
+    /** Cortex notification setup event handlers: phone verification code and test notification. */
     notifications: {
       sendPhoneCode: async (tenant: string, userId: string, verificationId: string) => void (await notifyActivities.sendPhoneCode(tenant, userId, verificationId)),
       sendTest: async (tenant: string, userId: string, eventId: string) => void (await notifyActivities.sendTest(tenant, userId, eventId)),
@@ -350,6 +426,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     async shutdown() {
       for (const w of workers) if (w.getState() === "RUNNING") w.shutdown();
       await running;
+      await sandboxManager.closeAll();
       await relay?.close();
       await sender?.close();
       for (const m of mcp) await m.close();

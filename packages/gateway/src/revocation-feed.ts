@@ -1,7 +1,7 @@
 import { DEVICE_REVOKED_CHANNEL, SPACE_REVOKED_CHANNEL, type SpaceRevocationMessage } from "@megabrain/stream";
 import type { Gateway } from "./server.js";
 
-/** Подписчик Redis (ioredis в режиме subscribe). */
+/** Redis subscriber (ioredis in subscribe mode). */
 export interface RevocationSubscriber {
   subscribe(channel: string): Promise<unknown>;
   unsubscribe(channel: string): Promise<unknown>;
@@ -16,13 +16,13 @@ function handleSpaceRevocation(gateway: Gateway, message: string): void {
       void gateway.revokeSpace(parsed as SpaceRevocationMessage);
     }
   } catch {
-    // чужое сообщение в канале — пропускаем
+    // message for another recipient on the channel — skip
   }
 }
 
 /**
- * Шлюз слушает отзывы устройств (`mb:device-revoked`) и изменения доступа к общим пространствам
- * (`mb:space-revoked`): каждый экземпляр сбрасывает кэш и закрывает затронутые подписки.
+ * The gateway listens for device revocations (`mb:device-revoked`) and shared space access changes
+ * (`mb:space-revoked`): each instance invalidates its cache and closes affected subscriptions.
  */
 export async function followDeviceRevocations(gateway: Gateway, sub: RevocationSubscriber): Promise<() => Promise<void>> {
   const onMessage = (channel: string, message: string) => {
@@ -35,7 +35,7 @@ export async function followDeviceRevocations(gateway: Gateway, sub: RevocationS
       const { deviceId, revokedAt } = JSON.parse(message) as { deviceId?: unknown; revokedAt?: unknown };
       if (typeof deviceId === "string" && typeof revokedAt === "number") void gateway.revokeDevice(deviceId, revokedAt);
     } catch {
-      // чужое сообщение в канале — пропускаем
+      // message for another recipient on the channel — skip
     }
   };
   sub.on("message", onMessage);
@@ -48,7 +48,7 @@ export async function followDeviceRevocations(gateway: Gateway, sub: RevocationS
   };
 }
 
-/** Отдельная подписка шлюза на события отзыва и изменения ролей в Space (`mb:space-revoked`). */
+/** Dedicated gateway subscription for Space revocation and role-change events (`mb:space-revoked`). */
 export async function followSpaceRevocations(gateway: Gateway, sub: RevocationSubscriber): Promise<() => Promise<void>> {
   const onMessage = (channel: string, message: string) => {
     if (channel === SPACE_REVOKED_CHANNEL) handleSpaceRevocation(gateway, message);

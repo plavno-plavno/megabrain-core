@@ -1,5 +1,5 @@
 #!/bin/sh
-# Роли для MCP Toolbox: чтение (по умолчанию только чтение) и запись заказов. Пароли — из окружения стенда.
+# Roles for MCP Toolbox: read (read-only by default) and order write. Passwords come from the stand environment.
 set -eu
 psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
   -v reader="$DEMO_DB_READER_PASSWORD" -v writer="$DEMO_DB_WRITER_PASSWORD" <<'SQL'

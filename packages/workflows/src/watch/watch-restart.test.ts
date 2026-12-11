@@ -2,7 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createWatchTestEnv, watchSpec, type WatchTestEnv } from "../testing/watch-env.js";
 
-// Задача 12.3: расписание переживает перезапуск воркеров; длинное наблюдение уходит в Continue-As-New.
+// Task 12.3: schedule survives worker restarts; long watch triggers Continue-As-New.
 describe("watches: Цикл проверки по расписанию", () => {
   let t: WatchTestEnv;
   beforeAll(async () => {
@@ -23,7 +23,7 @@ describe("watches: Цикл проверки по расписанию", () => {
     const result = await h.result();
     expect(result.status).toBe("matched");
     expect(result.checks).toBe(4);
-    // Прошлый хэш сохранён: неизменная страница после перезапуска модель не будит.
+    // Previous hash is preserved: an unchanged page after restart does not wake the model.
     expect(t.evaluations).toEqual(["Цены обычные", "Скидка"]);
   }, 120_000);
 });

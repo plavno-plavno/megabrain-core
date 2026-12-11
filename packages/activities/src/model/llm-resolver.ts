@@ -10,22 +10,22 @@ import type { LanguageModelResolver } from "./ai-sdk.js";
 import { ModelError, type ModelRequest } from "./port.js";
 
 export interface LlmResolverOptions {
-  /** Подключения из настроек системы cortex (`GET /internal/v1/llm-connections`). */
+  /** Connections from cortex system settings (`GET /internal/v1/llm-connections`). */
   connections: () => Promise<LlmConnectionInfo[]>;
   secrets: SecretReader;
   /**
-   * Модель для провайдера, которого нет в настройках (DeepSeek из env воркера) — пока в cortex не задано
-   * ни одного подключения, агенты работают как раньше.
+   * Fallback model for a provider absent from settings (DeepSeek from worker env) — while no connections
+   * are configured in cortex, agents continue working as before.
    */
   fallback?: LanguageModelResolver;
-  /** Сколько держать список подключений, мс. Изменения в консоли доходят до runtime за это время. */
+  /** How long to cache the connections list, in ms. Console changes propagate to the runtime within this window. */
   ttlMs?: number;
   now?: () => number;
 }
 
 type Client = (modelId: string) => LanguageModelV4;
 
-/** Клиент AI SDK для вида провайдера; ключ передаётся только сюда и нигде не хранится в открытом виде. */
+/** AI SDK client for a provider kind; the API key is passed only here and never stored in plaintext. */
 export function providerClient(c: Pick<LlmConnectionInfo, "id" | "kind" | "baseUrl">, apiKey: string | undefined): Client {
   switch (c.kind) {
     case "deepseek": {
@@ -41,7 +41,7 @@ export function providerClient(c: Pick<LlmConnectionInfo, "id" | "kind" | "baseU
       return (id) => p(id);
     }
     case "openai-compatible": {
-      // includeUsage: без него многие совместимые серверы не присылают расход токенов в потоке, и лимит токенов агента не считается.
+      // includeUsage: without it, many compatible servers omit token usage from streams and the agent token limit cannot be tracked.
       const p = createOpenAICompatible({ name: c.id, baseURL: c.baseUrl, includeUsage: true, ...(apiKey ? { apiKey } : {}) });
       return (id) => p.chatModel(id);
     }
@@ -51,9 +51,9 @@ export function providerClient(c: Pick<LlmConnectionInfo, "id" | "kind" | "baseU
 const fingerprint = (key: string | undefined) => (key ? createHash("sha256").update(key).digest("hex").slice(0, 16) : "-");
 
 /**
- * Выбор модели по ссылке из спеки: `model.provider` — идентификатор подключения LLM в настройках cortex,
- * `model.id` — модель в нём. Нет подключения — запасная модель (если задана), иначе ошибка без повтора;
- * закрытое подключение и модель не из списка — тоже без повтора: повтор не поможет, нужна правка в консоли.
+ * Resolves a model from a spec reference: `model.provider` is the LLM connection ID in cortex settings,
+ * `model.id` is the model within it. Missing connection uses the fallback model (if set), otherwise fails non-retryably;
+ * disabled connection or unlisted model also fails non-retryably: retrying will not help, console update required.
  */
 export function createLlmResolver(o: LlmResolverOptions): LanguageModelResolver {
   const ttl = o.ttlMs ?? 30_000;
@@ -76,7 +76,7 @@ export function createLlmResolver(o: LlmResolverOptions): LanguageModelResolver 
     try {
       return await loading;
     } catch (e) {
-      // Cortex недоступен: работаем по последнему известному списку, если он был.
+      // Cortex unavailable: fall back to the last known list if available.
       if (cache) return cache.list;
       throw new ModelError(`LLM connections are unavailable: ${e instanceof Error ? e.message : String(e)}`, true);
     }
@@ -99,7 +99,7 @@ export function createLlmResolver(o: LlmResolverOptions): LanguageModelResolver 
     if (c.models.length && !c.models.some((m) => m.id === ref.id))
       throw new ModelError(`model "${ref.id}" is not enabled in LLM connection "${c.id}"`, false);
     const key = c.auth.mode === "api_key" ? await o.secrets.read(c.auth.secretRef) : undefined;
-    // Ключ меняется в консоли — меняется отпечаток, создаётся новый клиент.
+    // When the key changes in the console, the fingerprint changes and a new client is created.
     const cacheKey = `${c.id}|${c.kind}|${c.baseUrl}|${fingerprint(key)}`;
     let client = clients.get(cacheKey);
     if (!client) {

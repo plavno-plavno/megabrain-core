@@ -18,16 +18,16 @@ export interface GatewayOptions extends ConnectionDeps {
 export interface Gateway {
   readonly url: string;
   readonly server: Server;
-  /** Открытые соединения этого экземпляра. */
+  /** Open connections on this instance. */
   readonly connections: ReadonlySet<ClientConnection>;
-  /** Закрыть соединения отозванного устройства (событие `device.revoked`). */
+  /** Close connections for a revoked device (`device.revoked` event). */
   revokeDevice(deviceId: string, revokedAtMs: number): Promise<number>;
-  /** Сбросить кэш ролей и закрыть подписки на Space при исключении участника / смене роли / архивации. */
+  /** Invalidate the role cache and close Space subscriptions when a member is removed / role changes / Space is archived. */
   revokeSpace(msg: SpaceRevocationMessage): Promise<number>;
   close(): Promise<void>;
 }
 
-/** Токен из `Authorization: Bearer` или подпротокола `bearer.<токен>` (браузерный WebSocket заголовков не задаёт). */
+/** Token from `Authorization: Bearer` or the `bearer.<token>` subprotocol (browser WebSocket cannot set headers). */
 function tokenOf(req: IncomingMessage): string | undefined {
   const auth = req.headers.authorization;
   if (auth?.startsWith("Bearer ")) return auth.slice(7);
@@ -36,8 +36,8 @@ function tokenOf(req: IncomingMessage): string | undefined {
 }
 
 /**
- * WebSocket-шлюз (спека `client-gateway`). Соединение принимается только с действительным сессионным токеном,
- * проверенным локально по ключам cortex; токен отозванного устройства отклоняется до открытия соединения.
+ * WebSocket gateway (spec `client-gateway`). Accepts connections only with a valid session token
+ * verified locally against cortex keys; a revoked device token is rejected before opening the connection.
  */
 export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
   const connections = new Set<ClientConnection>();
@@ -75,7 +75,7 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
         opts,
       );
       connections.add(conn);
-      // Сообщения одного соединения обрабатываются по порядку.
+      // Messages on a single connection are processed in order.
       let chain: Promise<void> = Promise.resolve();
       ws.on("message", (data) => {
         chain = chain.then(() => conn.onMessage(data.toString()));

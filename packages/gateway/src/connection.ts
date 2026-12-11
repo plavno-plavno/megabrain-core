@@ -6,16 +6,24 @@ import {
   type DeviceCall,
   type ErrorCode,
   type ServerMessage,
+  type ShownMessage,
   type StreamEvent,
 } from "@megabrain/contracts";
 import type { SessionTokenClaims } from "@megabrain/contracts/cortex";
-import type { DeviceBridge, PresenceRegistry, SpacePresenceRegistry, StreamHub } from "@megabrain/stream";
+import type {
+  DeviceBridge,
+  PresenceRegistry,
+  SpaceActivityBus,
+  SpacePresenceRegistry,
+  StreamHub,
+  ThreadStatePort,
+} from "@megabrain/stream";
 import { harnessWorkflowId, spaceThreadWorkflowId } from "@megabrain/workflows";
 import { ApprovalRejectedError, ConversationError, type RuntimePort } from "./runtime-port.js";
 import type { SpaceAccessPort } from "./space-access.js";
 import { FilesError, type FilesPort } from "./space-files.js";
 
-/** Транспорт одного соединения: отправить сообщение и закрыть. Под ним — WebSocket. */
+/** Single-connection transport: send a message and close. Backed by WebSocket. */
 export interface ClientSocket {
   send(message: ServerMessage): void;
   close(code: number, reason: string): void;
@@ -27,17 +35,23 @@ export interface ConnectionDeps {
   readonly presence: PresenceRegistry;
   readonly bridge: DeviceBridge;
   readonly gatewayId: string;
-  /** Подписка на адресные `device.call` устройства; возвращает отписку. */
+  /** Subscribes to targeted `device.call` messages for a device; returns an unsubscribe function. */
   readonly subscribeDeviceCalls: (deviceId: string, onCall: (call: DeviceCall) => void) => Promise<() => void>;
-  /** Файлы пространства владельца и общих Space; без Space-сервиса `files.*` получают `unavailable`. */
+  /** Files in the owner's space and shared Spaces; without the Space service, `files.*` returns `unavailable`. */
   readonly files?: FilesPort;
-  /** Проверка членства и ролей участников общих пространств (через cortex + кэш). */
+  /** Membership and role verification for shared space participants (via cortex + cache). */
   readonly spaceAccess?: SpaceAccessPort;
-  /** Присутствие участников в общих пространствах. */
+  /** Participant presence in shared spaces. */
   readonly spacePresence?: SpacePresenceRegistry;
-  /** Предел размера результата локального инструмента, байт (спека `device-tools-bridge`). */
+  /** Lightweight projection of thread indices, read cursors, and Top-2 Watermark. */
+  readonly threadState?: ThreadStatePort;
+  /** O(1) Space activity bus (message and read-receipt notifications). */
+  readonly spaceActivity?: SpaceActivityBus;
+  /** List of Space IDs accessible to the user for activity subscriptions and counter synchronization. */
+  readonly listUserSpaces?: (tenant: string, userId: string) => Promise<string[]>;
+  /** Size limit for a local tool result in bytes (spec `device-tools-bridge`). */
   readonly maxDeviceResultBytes?: number;
-  /** Как часто продлевать запись присутствия, мс. */
+  /** How often to renew the presence record, ms. */
   readonly presenceRefreshMs?: number;
   readonly now?: () => number;
 }
@@ -46,14 +60,15 @@ export const CLOSE_AUTH_EXPIRED = 4401;
 export const CLOSE_REVOKED = 4403;
 
 /**
- * Одно соединение клиента (спека `client-gateway`, `collaborative-spaces`). Состояния диалога здесь нет: всё в Temporal и Redis,
- * поэтому соединение может обслуживать любой экземпляр шлюза («Шлюз без состояния диалога»).
+ * Single client connection (specs `client-gateway`, `collaborative-spaces`). No dialog state is held here: everything lives in Temporal and Redis,
+ * so any gateway instance can serve the connection ("Stateless dialog gateway").
  */
 export class ClientConnection {
   readonly id = randomUUID();
   private deviceId: string | undefined;
   private readonly subscriptions = new Map<string, () => void>();
   private readonly spaceRefs = new Map<string, Set<string>>();
+  private readonly activitySubs = new Map<string, () => void>();
   private unsubscribeDevice: (() => void) | undefined;
   private presenceTimer: NodeJS.Timeout | undefined;
   private spacePresenceTimer: NodeJS.Timeout | undefined;
@@ -66,7 +81,7 @@ export class ClientConnection {
     private readonly deps: ConnectionDeps,
   ) {
     const now = deps.now ?? Date.now;
-    // Токен истёк при открытом соединении — сообщения больше не принимаются (спека «Токен истёк во время сессии»).
+    // Token expired while connection is open — messages are no longer accepted (spec "Token expired during session").
     const ms = claims.exp * 1000 - now();
     this.expiryTimer = setTimeout(() => this.terminate(CLOSE_AUTH_EXPIRED, "auth_expired", "session token expired, sign in again"), Math.max(0, ms));
     this.expiryTimer.unref?.();
@@ -89,12 +104,12 @@ export class ClientConnection {
     this.socket.send({ type: "error", code, message, ...(ref ? { ref } : {}) });
   }
 
-  /** Сырое сообщение клиента. */
+  /** Raw client message. */
   async onMessage(raw: string): Promise<void> {
     if (this.closed) return;
     const parsed = parseClientMessage(raw);
     if (!parsed.ok) {
-      this.socket.send(parsed.error); // соединение остаётся открытым
+      this.socket.send(parsed.error); // connection remains open
       return;
     }
     try {
@@ -119,7 +134,7 @@ export class ClientConnection {
           const ok = await this.deps.runtime.sendSpaceMessage(this.tenant, m.spaceId, m.threadId, {
             clientMessageId: m.clientMessageId,
             userId: this.userId,
-            userName: this.userId,
+            userName: member.userName ?? this.userId,
             text: m.text,
             ...(m.attachments?.length ? { attachments: m.attachments } : {}),
             ...(m.mentions?.length ? { mentions: m.mentions } : {}),
@@ -127,7 +142,7 @@ export class ClientConnection {
           if (!ok) this.error("not_found", "space thread not found", m.type);
           return;
         }
-        // Адресат — только harness из проверенного токена; значения из тела сообщения не используются.
+        // Recipient is strictly the harness from the verified token; values from the message body are ignored.
         const ok = await this.deps.runtime.sendUserMessage(this.tenant, this.userId, {
           clientMessageId: m.clientMessageId,
           text: m.text,
@@ -160,7 +175,16 @@ export class ClientConnection {
       case "threads.list":
       case "threads.create":
       case "threads.read":
+      case "threads.delete":
         return this.onThreads(m);
+      case "spaces.unread.sync":
+        return this.onSpacesUnreadSync(m);
+      case "thread.mark_read":
+        return this.onThreadMarkRead(m);
+      case "thread.readers":
+        return this.onThreadReaders(m);
+      case "thread.notify_mode":
+        return this.onThreadNotifyMode(m);
       case "artifacts.pin":
         return this.onArtifactsPin(m);
       case "device.result":
@@ -209,19 +233,44 @@ export class ClientConnection {
     if (sub.stale) {
       const last = await this.deps.hub.lastCursor(streamKey);
       const snap = await this.spaceThreadSnapshotWhenReady(m.spaceId, m.threadId);
+      const all = snap ? snap.messages : [];
+      const messages = normalizeThreadMessages(all);
+      if (snap && this.deps.threadState && all.length > 0) {
+        const lastSeq = messages[messages.length - 1]?.seq ?? all.length;
+        await this.deps.threadState
+          .upsertThread({
+            tenant: this.tenant,
+            spaceId: m.spaceId,
+            threadId: m.threadId,
+            title: snap.title,
+            updatedAt: snap.updatedAt,
+            latestSeq: lastSeq,
+          })
+          .catch(() => undefined);
+      }
+      const meta = await this.deps.threadState
+        ?.getThreadReadMeta({
+          tenant: this.tenant,
+          spaceId: m.spaceId,
+          threadId: m.threadId,
+          userId: this.userId,
+        })
+        .catch(() => undefined);
       this.socket.send({
         type: "stream.snapshot",
         cursor: last ?? "0-0",
         spaceId: m.spaceId,
         threadId: m.threadId,
-        messages: snap ? [...snap.messages] : [],
+        messages,
         pendingApprovals: [],
         tasks: [],
+        ...(meta ? { lastReadSeq: meta.lastReadSeq, otherReadWatermark: meta.otherReadWatermark } : {}),
       });
       sub = await this.deps.hub.subscribe(streamKey, last, send);
       if (sub.stale) return;
     }
     this.subscriptions.set(streamKey, sub.unsubscribe);
+    this.ensureSpaceActivity(m.spaceId);
 
     let refs = this.spaceRefs.get(m.spaceId);
     if (!refs) {
@@ -234,6 +283,7 @@ export class ClientConnection {
       const ts = (this.deps.now ?? Date.now)();
       await this.deps.spacePresence.join(this.tenant, m.spaceId, {
         userId: this.userId,
+        ...(member.userName ? { userName: member.userName } : {}),
         gatewayId: this.deps.gatewayId,
         connectionId: this.id,
         joinedAt: ts,
@@ -267,17 +317,82 @@ export class ClientConnection {
   }
 
   private async onThreads(m: Extract<ClientMessage, { type: `threads.${string}` }>): Promise<void> {
-    const isWrite = m.type === "threads.create";
+    const isWrite = m.type === "threads.create" || m.type === "threads.delete";
     const member = await this.requireSpaceMember(m.spaceId, m.requestId, isWrite);
     if (!member) return;
     if (m.type === "threads.list") {
+      if (this.deps.threadState) {
+        let threads = await this.deps.threadState.listThreads({
+          tenant: this.tenant,
+          spaceId: m.spaceId,
+          userId: this.userId,
+        });
+        if (threads.length === 0) {
+          const fallback = await this.deps.runtime.listSpaceThreads(this.tenant, m.spaceId);
+          if (fallback.length > 0) {
+            await Promise.all(
+              fallback.map((th) =>
+                this.deps.threadState!.upsertThread({
+                  tenant: this.tenant,
+                  spaceId: m.spaceId,
+                  threadId: th.id,
+                  title: th.title,
+                  updatedAt: th.updatedAt,
+                  latestSeq: th.messageCount,
+                }),
+              ),
+            ).catch(() => undefined);
+            threads = await this.deps.threadState.listThreads({
+              tenant: this.tenant,
+              spaceId: m.spaceId,
+              userId: this.userId,
+            });
+          }
+        }
+        this.socket.send({ type: "threads.listing", requestId: m.requestId, spaceId: m.spaceId, threads: threads.slice(0, 500) });
+        return;
+      }
       const threads = await this.deps.runtime.listSpaceThreads(this.tenant, m.spaceId);
       this.socket.send({ type: "threads.listing", requestId: m.requestId, spaceId: m.spaceId, threads: threads.slice(0, 500) });
       return;
     }
     if (m.type === "threads.create") {
       const thread = await this.deps.runtime.createSpaceThread(this.tenant, m.spaceId, this.userId, m.title);
+      await this.deps.threadState
+        ?.upsertThread({
+          tenant: this.tenant,
+          spaceId: m.spaceId,
+          threadId: thread.id,
+          title: thread.title,
+          updatedAt: thread.updatedAt,
+          latestSeq: thread.messageCount,
+        })
+        .catch(() => undefined);
+      this.ensureSpaceActivity(m.spaceId);
       this.socket.send({ type: "thread.created", requestId: m.requestId, thread });
+      return;
+    }
+    if (m.type === "threads.delete") {
+      const deleted = await this.deps.runtime.deleteSpaceThread(this.tenant, m.spaceId, m.threadId, this.userId);
+      if (!deleted) {
+        this.error("not_found", "thread not found", m.requestId);
+        return;
+      }
+      await this.deps.threadState
+        ?.archiveThread({ tenant: this.tenant, spaceId: m.spaceId, threadId: m.threadId })
+        .catch(() => undefined);
+      await this.deps.spaceActivity
+        ?.publish(this.tenant, m.spaceId, {
+          type: "thread.deleted_activity",
+          spaceId: m.spaceId,
+          threadId: m.threadId,
+        })
+        .catch(() => undefined);
+      const streamKey = spaceThreadWorkflowId(this.tenant, m.spaceId, m.threadId);
+      this.subscriptions.get(streamKey)?.();
+      this.subscriptions.delete(streamKey);
+      this.spaceRefs.get(m.spaceId)?.delete(streamKey);
+      this.socket.send({ type: "thread.deleted", requestId: m.requestId, spaceId: m.spaceId, threadId: m.threadId });
       return;
     }
     const snap = await this.spaceThreadSnapshotWhenReady(m.spaceId, m.threadId);
@@ -290,7 +405,125 @@ export class ClientConnection {
       requestId: m.requestId,
       spaceId: m.spaceId,
       threadId: m.threadId,
-      messages: [...snap.messages].slice(-1000),
+      messages: normalizeThreadMessages(snap.messages),
+    });
+  }
+
+  private ensureSpaceActivity(spaceId: string): void {
+    if (this.closed || !this.deps.spaceActivity || this.activitySubs.has(spaceId)) return;
+    const unsub = this.deps.spaceActivity.subscribe(this.tenant, spaceId, (ev) => {
+      if (this.closed) return;
+      if (ev.type === "thread.activity" || ev.type === "thread.read_watermark") {
+        this.socket.send(ev);
+        return;
+      }
+      if (ev.type === "thread.deleted_activity") {
+        void this.pushUnreadSnapshot().catch(() => undefined);
+      }
+    });
+    this.activitySubs.set(spaceId, unsub);
+  }
+
+  private async ensureAllSpaceActivities(): Promise<string[]> {
+    const spaceIds = this.deps.listUserSpaces
+      ? await this.deps.listUserSpaces(this.tenant, this.userId).catch(() => [...this.activitySubs.keys()])
+      : [...new Set([...this.activitySubs.keys(), ...this.spaceRefs.keys()])];
+    const allowed = new Set(spaceIds);
+    for (const [sid, unsub] of this.activitySubs) {
+      if (!allowed.has(sid)) {
+        unsub();
+        this.activitySubs.delete(sid);
+      }
+    }
+    for (const sid of spaceIds) this.ensureSpaceActivity(sid);
+    return spaceIds;
+  }
+
+  private async pushUnreadSnapshot(requestId?: string): Promise<void> {
+    const spaceIds = await this.ensureAllSpaceActivities();
+    const spaces = this.deps.threadState
+      ? await this.deps.threadState.getSpaceUnreadSummaries({
+          tenant: this.tenant,
+          userId: this.userId,
+          spaceIds,
+        })
+      : spaceIds.map((spaceId) => ({ spaceId, unreadCount: 0, unreadMentions: 0 }));
+    this.socket.send({
+      type: "spaces.unread.snapshot",
+      ...(requestId ? { requestId } : {}),
+      spaces: spaces.slice(0, 500),
+    });
+  }
+
+  private async onSpacesUnreadSync(m: Extract<ClientMessage, { type: "spaces.unread.sync" }>): Promise<void> {
+    await this.pushUnreadSnapshot(m.requestId);
+  }
+
+  private async onThreadMarkRead(m: Extract<ClientMessage, { type: "thread.mark_read" }>): Promise<void> {
+    const ref = m.requestId ?? m.type;
+    const member = await this.requireSpaceMember(m.spaceId, ref);
+    if (!member) return;
+    if (!this.deps.threadState) return;
+    const res = await this.deps.threadState.markRead({
+      tenant: this.tenant,
+      spaceId: m.spaceId,
+      threadId: m.threadId,
+      userId: this.userId,
+      seq: m.seq,
+    });
+    if (res.userCursorAdvanced || res.watermarkChanged) {
+      await this.deps.spaceActivity?.publish(this.tenant, m.spaceId, {
+        type: "thread.read_watermark",
+        spaceId: m.spaceId,
+        threadId: m.threadId,
+        readerUserId: this.userId,
+        readerLastReadSeq: res.userLastReadSeq,
+        maxReadSeq: res.maxReadSeq,
+        maxReadByUser: res.maxReadByUser,
+        secondReadSeq: res.secondReadSeq,
+      });
+    }
+  }
+
+  private async onThreadReaders(m: Extract<ClientMessage, { type: "thread.readers" }>): Promise<void> {
+    const member = await this.requireSpaceMember(m.spaceId, m.requestId);
+    if (!member) return;
+    const readers = this.deps.threadState
+      ? await this.deps.threadState.listReaders({
+          tenant: this.tenant,
+          spaceId: m.spaceId,
+          threadId: m.threadId,
+          seq: m.seq,
+        })
+      : [];
+    this.socket.send({
+      type: "thread.readers.result",
+      requestId: m.requestId,
+      spaceId: m.spaceId,
+      threadId: m.threadId,
+      seq: m.seq,
+      readers: readers.slice(0, 200),
+    });
+  }
+
+  private async onThreadNotifyMode(m: Extract<ClientMessage, { type: "thread.notify_mode" }>): Promise<void> {
+    const member = await this.requireSpaceMember(m.spaceId, m.requestId);
+    if (!member) return;
+    if (this.deps.threadState) {
+      await this.deps.threadState.setNotifyMode({
+        tenant: this.tenant,
+        spaceId: m.spaceId,
+        threadId: m.threadId,
+        userId: this.userId,
+        mode: m.mode,
+      });
+    }
+    this.socket.send({
+      type: "thread.notify_mode.updated",
+      requestId: m.requestId,
+      spaceId: m.spaceId,
+      threadId: m.threadId,
+      mode: m.mode,
     });
   }
 
@@ -321,7 +554,7 @@ export class ClientConnection {
     }
   }
 
-  /** Диалоги harness'а владельца (спека «Список и переключение диалогов»): ответ с тем же `requestId`. */
+  /** Owner harness conversations (spec "Listing and switching conversations"): responds with the same `requestId`. */
   private async onConversations(m: Extract<ClientMessage, { type: `conversations.${string}` }>): Promise<void> {
     try {
       if (m.type === "conversations.list") {
@@ -348,7 +581,7 @@ export class ClientConnection {
     }
   }
 
-  /** Файлы пространства владельца или общего Space: ответ с тем же `requestId`, ошибка — `error` с `ref = requestId`. */
+  /** Files in the owner's space or a shared Space: responds with the same `requestId`, or `error` with `ref = requestId` on failure. */
   private async onFiles(m: Extract<ClientMessage, { type: `files.${string}` }>): Promise<void> {
     const files = this.deps.files;
     if (!files) {
@@ -424,7 +657,8 @@ export class ClientConnection {
   }
 
   private async onHello(m: Extract<ClientMessage, { type: "client.hello" }>): Promise<void> {
-    // Устройство — только то, для которого выпущен токен (спека «Соединение привязано к зарегистрированному устройству»).
+    void this.ensureAllSpaceActivities().catch(() => undefined);
+    // Device is strictly the one the token was issued for (spec "Connection is bound to a registered device").
     if (!this.claims.device_id) {
       if (m.capabilities.length > 0 || m.roots.length > 0) {
         this.error("device_mismatch", "session token has no registered device, local tools are not available", m.type);
@@ -451,7 +685,7 @@ export class ClientConnection {
         if (this.deviceId) void this.deps.presence.touch(this.tenant, this.userId, this.deviceId, this.id).catch(() => undefined);
       }, this.deps.presenceRefreshMs ?? 20_000);
       this.presenceTimer.unref?.();
-      // Адресат переподключился, пока вызов ждёт ответа: отправить ему неотвеченные вызовы ещё раз.
+      // Recipient reconnected while the call was awaiting a response: resend pending calls.
       for (const call of await this.deps.bridge.pendingFor(m.deviceId)) this.socket.send(call);
     }
   }
@@ -479,7 +713,7 @@ export class ClientConnection {
     const send = (e: StreamEvent): void => this.socket.send(e);
     let sub = await this.deps.hub.subscribe(this.harnessId, cursor, send);
     if (sub.stale) {
-      // Курсор старше хранимого: снимок из workflow вместо молчаливого пропуска (спека «Курсор за пределами хранимого потока»).
+      // Cursor is older than retained history: send workflow snapshot instead of silently skipping (spec "Cursor outside retained stream").
       const last = await this.deps.hub.lastCursor(this.harnessId);
       const snap = await this.snapshotWhenReady();
       this.socket.send({
@@ -515,14 +749,14 @@ export class ClientConnection {
 
   private async onDeviceResult(m: Extract<ClientMessage, { type: "device.result" }>): Promise<void> {
     if (!this.deviceId) return;
-    // Принимается только от адресата и только один раз (спека `device-tools-bridge`).
+    // Accepted only from the recipient and only once (spec `device-tools-bridge`).
     const pending = await this.deps.bridge.take(m.callId, { tenant: this.tenant, userId: this.userId, deviceId: this.deviceId });
     if (!pending) return;
     let outcome: unknown;
     if (!m.ok) {
       outcome = { ok: false, error: { code: m.error.code, message: m.error.message } };
     } else if (Buffer.byteLength(JSON.stringify(m.result ?? null), "utf8") > (this.deps.maxDeviceResultBytes ?? 512 * 1024)) {
-      // Крупный результат через диалог не идёт: целый документ — через fs.upload (спека «Крупные файлы не идут через диалог»).
+      // Large results do not go through the conversation: upload the full document via fs.upload (spec "Large files do not go through the conversation").
       outcome = { ok: false, error: { code: "too_large", message: "device result is too large; use fs.upload for whole documents" } };
     } else {
       outcome = { ok: true, output: m.result };
@@ -530,9 +764,11 @@ export class ClientConnection {
     await this.deps.runtime.completeDeviceCall(pending.workflowId, pending.activityId, outcome);
   }
 
-  /** Закрыть подписки отозванного/архивированного Space, сохраняя соединение для личного harness. */
+  /** Close subscriptions for a revoked/archived Space while keeping the connection open for the personal harness. */
   async revokeSpace(spaceId: string, reason: string): Promise<number> {
     if (this.closed) return 0;
+    this.activitySubs.get(spaceId)?.();
+    this.activitySubs.delete(spaceId);
     const refs = this.spaceRefs.get(spaceId);
     if (!refs || refs.size === 0) return 0;
     let count = 0;
@@ -549,7 +785,7 @@ export class ClientConnection {
     return count;
   }
 
-  /** Закрыть соединение с ошибкой (истёк токен, отозвано устройство). */
+  /** Close the connection with an error (expired token, revoked device). */
   terminate(code: number, errorCode: ErrorCode, message: string): void {
     if (this.closed) return;
     this.error(errorCode, message);
@@ -565,6 +801,8 @@ export class ClientConnection {
     clearInterval(this.spacePresenceTimer);
     for (const unsub of this.subscriptions.values()) unsub();
     this.subscriptions.clear();
+    for (const unsub of this.activitySubs.values()) unsub();
+    this.activitySubs.clear();
     const spaceIds = [...this.spaceRefs.keys()];
     this.spaceRefs.clear();
     this.unsubscribeDevice?.();
@@ -575,4 +813,10 @@ export class ClientConnection {
       }
     }
   }
+}
+
+/** Assigns 1-based `seq` to legacy messages without an index before trimming to the last 1000 entries. */
+function normalizeThreadMessages(all: readonly ShownMessage[]): ShownMessage[] {
+  const start = Math.max(0, all.length - 1000);
+  return all.slice(start).map((msg, idx) => (msg.seq !== undefined ? msg : { ...msg, seq: start + idx + 1 }));
 }

@@ -14,7 +14,7 @@ async function until(fn: () => boolean, ms = 20_000): Promise<void> {
 
 const answers = (t: AgentTestEnv) => t.published.filter((e) => e.type === "assistant.message").length;
 
-/** Текст отказа валидатора Update. */
+/** Rejection message from the Update validator. */
 async function rejection(p: Promise<unknown>): Promise<string> {
   try {
     await p;
@@ -30,7 +30,7 @@ describe("harness: Несколько диалогов пользователя"
   beforeAll(async () => {
     t = await createAgentTestEnv({
       tools: [tool("mcp:erp/po.create", { approval: "always", risk: "irreversible" })],
-      // Модель называет, сколько реплик пользователя видит, и последнюю из них.
+      // The model reports how many user messages it sees and the last one.
       model: (req) =>
         lastUserText(req.messages) === "закажи"
           ? callTools([{ id: "c1", tool: "mcp:erp/po.create", input: { qty: 1 } }])
@@ -48,7 +48,7 @@ describe("harness: Несколько диалогов пользователя"
       await until(() => answers(t) >= 1);
       const first = (await t.run(() => handle.query(snapshotQuery))).conversationId as string;
 
-      // Новый диалог: модель видит только новую реплику, прежний — в архиве с названием по первой реплике.
+      // New conversation: the model sees only the new message; the previous one is archived, titled after its first message.
       const fresh = await t.run(() => handle.executeUpdate(switchConversationUpdate, { args: [{ userId: "user:42" }] }));
       expect(fresh.conversationId).not.toBe(first);
       expect(fresh.messages).toEqual([]);
@@ -62,11 +62,11 @@ describe("harness: Несколько диалогов пользователя"
         [first, "Остаток болтов М8?", 2],
       ]);
 
-      // Прежний диалог читается без переключения.
+      // The previous conversation can be read without switching.
       const read = await t.run(() => handle.executeUpdate(readConversationUpdate, { args: [{ userId: "user:42", conversationId: first }] }));
       expect(read.messages.map((m) => m.text)).toEqual(["Остаток болтов М8?", "видно 1: Остаток болтов М8?"]);
 
-      // Возврат: прежний диалог текущий, модель видит его реплики, покинутый — в архиве.
+      // Switch back: the previous conversation is current, the model sees its messages, and the vacated one is archived.
       const back = await t.run(() => handle.executeUpdate(switchConversationUpdate, { args: [{ userId: "user:42", conversationId: first }] }));
       expect(back.conversationId).toBe(first);
       expect(back.messages).toHaveLength(2);
@@ -77,7 +77,7 @@ describe("harness: Несколько диалогов пользователя"
       expect(after.conversationId).toBe(first);
       expect(after.conversations?.map((c) => c.id)).toEqual([first, fresh.conversationId]);
 
-      // Чужой пользователь и неизвестный диалог.
+      // Foreign user and unknown conversation.
       expect(await rejection(t.run(() => handle.executeUpdate(readConversationUpdate, { args: [{ userId: "user:7", conversationId: first }] })))).toMatch(/^forbidden:/);
       expect(await rejection(t.run(() => handle.executeUpdate(switchConversationUpdate, { args: [{ userId: "user:42", conversationId: "c-none" }] })))).toMatch(/^not_found:/);
     } finally {

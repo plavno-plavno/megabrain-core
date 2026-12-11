@@ -1,6 +1,6 @@
--- Эволюция Space-сервиса: общие пространства (collaborative-spaces).
--- Идемпотентна при повторном прогоне поверх `001_space.sql`: сохраняет существующие личные пространства
--- (`personal:{owner}`), включает RLS `space_scoped` по `mb.tenant` и `mb.space`, добавляет закрепление артефактов.
+-- Space service evolution: shared spaces (collaborative-spaces).
+-- Idempotent when re-run on top of `001_space.sql`: preserves existing personal spaces
+-- (`personal:{owner}`), enables `space_scoped` RLS on `mb.tenant` and `mb.space`, and adds artifact pinning.
 
 ALTER TABLE spaces
   ADD COLUMN IF NOT EXISTS space_id text,

@@ -2,16 +2,16 @@ import { isWorkerRole, type WorkerRole } from "./deployments.js";
 
 export interface WorkerConfig {
   readonly temporalAddress: string;
-  /** Namespace Temporal — клиент установки (design, решение 13: один клиент на установку). */
+  /** Temporal namespace — installation tenant (design, decision 13: single tenant per installation). */
   readonly namespace: string;
   readonly role: WorkerRole;
-  /** Build ID версии кода; в CI — хэш коммита. */
+  /** Code version Build ID; in CI — commit hash. */
   readonly buildId: string;
 }
 
 export class ConfigError extends Error {}
 
-/** Читает настройки воркера из окружения. Без Build ID воркер не стартует: версия обязана быть явной. */
+/** Reads worker settings from environment. Without a Build ID the worker refuses to start: version must be explicit. */
 export function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env): WorkerConfig {
   const role = env.MB_WORKER_ROLE ?? "";
   if (!isWorkerRole(role)) throw new ConfigError(`MB_WORKER_ROLE must be "harness" or "farm", got "${role}"`);
@@ -22,8 +22,17 @@ export function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env): WorkerCo
   return { temporalAddress: env.TEMPORAL_ADDRESS ?? "127.0.0.1:7233", namespace, role, buildId };
 }
 
-/** Что исполняет процесс: workflow harness'а, workflow фермы, очереди инструментов. По умолчанию — всё. */
-export type ProcessRole = "harness" | "farm" | "tools";
+/** What the process executes: harness workflows, farm workflows, tool queues, or dedicated sandbox queue. Defaults to harness,farm,tools. */
+export type ProcessRole = "harness" | "farm" | "tools" | "sandbox";
+
+export interface SandboxProcessConfig {
+  readonly mode: "process" | "container";
+  readonly maxConcurrent: number;
+  readonly image?: string;
+  readonly runtime?: string;
+  readonly sandboxDir?: string;
+  readonly runScript?: string;
+}
 
 export interface ProcessConfig {
   readonly roles: readonly ProcessRole[];
@@ -41,12 +50,14 @@ export interface ProcessConfig {
   readonly spaceUrl?: string;
   readonly technicalToken?: string;
   readonly visionModel?: { readonly provider: string; readonly id: string };
+  readonly sandbox?: SandboxProcessConfig;
+  readonly maxCachedWorkflows?: number;
   readonly kafkaBrokers?: readonly string[];
   readonly smtp?: { readonly host: string; readonly port: number; readonly from: string; readonly secure?: boolean; readonly user?: string; readonly pass?: string };
   readonly whatsapp?: { readonly phoneNumberId: string; readonly tokenSecretPath: string; readonly template: { readonly name: string; readonly language: string }; readonly codeTemplate?: { readonly name: string; readonly language: string } };
 }
 
-/** Настройки процесса исполняющего контура из окружения (см. docs/runbook/deploy.md, «Переменные окружения»). */
+/** Execution runtime process settings from environment (see docs/runbook/deploy.md, "Environment variables"). */
 export function loadProcessConfig(env: NodeJS.ProcessEnv = process.env): ProcessConfig {
   const need = (name: string): string => {
     const v = env[name];
@@ -60,9 +71,31 @@ export function loadProcessConfig(env: NodeJS.ProcessEnv = process.env): Process
   };
   const list = (v: string | undefined) => (v ?? "").split(",").map((x) => x.trim()).filter(Boolean);
   const roles = list(env.MB_ROLES ?? "harness,farm,tools");
-  for (const r of roles) if (r !== "harness" && r !== "farm" && r !== "tools") throw new ConfigError(`MB_ROLES: unknown role "${r}"`);
+  for (const r of roles) if (r !== "harness" && r !== "farm" && r !== "tools" && r !== "sandbox") throw new ConfigError(`MB_ROLES: unknown role "${r}"`);
   if (roles.length === 0) throw new ConfigError("MB_ROLES must not be empty");
   const brokers = list(env.MB_KAFKA_BROKERS);
+  const sandboxModeRaw = env.MB_SANDBOX_MODE;
+  if (sandboxModeRaw !== undefined && sandboxModeRaw !== "process" && sandboxModeRaw !== "container") {
+    throw new ConfigError(`MB_SANDBOX_MODE must be "process" or "container", got "${sandboxModeRaw}"`);
+  }
+  const hasSandboxCfg = Boolean(
+    sandboxModeRaw ||
+      env.MB_SANDBOX_MAX_CONCURRENT ||
+      env.MB_SANDBOX_IMAGE ||
+      env.MB_SANDBOX_RUNTIME ||
+      env.MB_SANDBOX_DIR ||
+      env.MB_SANDBOX_RUN_SCRIPT,
+  );
+  const sandbox: SandboxProcessConfig | undefined = hasSandboxCfg
+    ? {
+        mode: sandboxModeRaw ?? "process",
+        maxConcurrent: env.MB_SANDBOX_MAX_CONCURRENT ? positiveInt("MB_SANDBOX_MAX_CONCURRENT", env.MB_SANDBOX_MAX_CONCURRENT) : 4,
+        ...(env.MB_SANDBOX_IMAGE ? { image: env.MB_SANDBOX_IMAGE } : {}),
+        ...(env.MB_SANDBOX_RUNTIME ? { runtime: env.MB_SANDBOX_RUNTIME } : {}),
+        ...(env.MB_SANDBOX_DIR ? { sandboxDir: env.MB_SANDBOX_DIR } : {}),
+        ...(env.MB_SANDBOX_RUN_SCRIPT ? { runScript: env.MB_SANDBOX_RUN_SCRIPT } : {}),
+      }
+    : undefined;
   return {
     roles: roles as ProcessRole[],
     temporalAddress: env.TEMPORAL_ADDRESS ?? "127.0.0.1:7233",
@@ -79,6 +112,7 @@ export function loadProcessConfig(env: NodeJS.ProcessEnv = process.env): Process
     ...(env.MB_SPACE_URL ? { spaceUrl: env.MB_SPACE_URL } : {}),
     ...(env.MB_TECHNICAL_TOKEN ? { technicalToken: env.MB_TECHNICAL_TOKEN } : {}),
     ...(env.MB_VISION_PROVIDER && env.MB_VISION_MODEL ? { visionModel: { provider: env.MB_VISION_PROVIDER, id: env.MB_VISION_MODEL } } : {}),
+    ...(sandbox ? { sandbox } : {}),
     ...(brokers.length ? { kafkaBrokers: brokers } : {}),
     ...(env.MB_MAX_CACHED_WORKFLOWS ? { maxCachedWorkflows: positiveInt("MB_MAX_CACHED_WORKFLOWS", env.MB_MAX_CACHED_WORKFLOWS) } : {}),
     ...(env.MB_SMTP_HOST
@@ -98,7 +132,7 @@ export function loadProcessConfig(env: NodeJS.ProcessEnv = process.env): Process
             phoneNumberId: env.MB_WHATSAPP_PHONE_ID,
             tokenSecretPath: need("MB_WHATSAPP_TOKEN_REF"),
             template: { name: env.MB_WHATSAPP_TEMPLATE ?? "megabrain_notification", language: env.MB_WHATSAPP_LANG ?? "ru" },
-            // Шаблон категории «аутентификация» для кода подтверждения номера.
+            // "Authentication" category template for the phone verification code.
             codeTemplate: { name: env.MB_WHATSAPP_CODE_TEMPLATE ?? "megabrain_verification_code", language: env.MB_WHATSAPP_LANG ?? "ru" },
           },
         }

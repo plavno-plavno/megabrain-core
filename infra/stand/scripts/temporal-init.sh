@@ -1,5 +1,5 @@
 #!/bin/sh
-# Создаёт namespace клиента установки и регистрирует поисковые атрибуты (design, решение 13).
+# Creates the installation tenant namespace and registers search attributes (design, decision 13).
 set -eu
 NS="${MB_NAMESPACE:?MB_NAMESPACE is required}"
 i=0

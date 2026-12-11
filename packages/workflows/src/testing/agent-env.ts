@@ -9,7 +9,7 @@ import { toolTaskQueue } from "../agent/dispatch.js";
 import type { ModelActivities, RunActivities } from "../agent/agent-workflow.js";
 import type { AgentRunInput, ChatMessageData, ModelResponseData, RunSetup, RunTool, ToolOutcomeData } from "../agent/types.js";
 
-/** Шаг поддельной модели: ответ по запросу (видит сообщения и инструменты). */
+/** Fake model step: response to a request (sees messages and tools). */
 export type ModelScript = (request: Parameters<ModelActivities["callModel"]>[0]["request"], call: number) => ModelResponseData & { object?: unknown };
 
 export interface AgentTestOptions {
@@ -17,12 +17,19 @@ export interface AgentTestOptions {
   readonly tools?: readonly RunTool[];
   readonly turnTools?: readonly RunTool[];
   readonly model: ModelScript;
-  /** Исполнение инструмента; по умолчанию `{ ok: true, output: { ok: true } }`. */
-  readonly executeTool?: (input: { tool: string; input: unknown; toolCallId: string }) => Promise<ToolOutcomeData> | ToolOutcomeData;
+  /** Tool execution; defaults to `{ ok: true, output: { ok: true } }`. */
+  readonly executeTool?: (input: {
+    tool: string;
+    input: unknown;
+    toolCallId: string;
+    spaceId?: string;
+    threadId?: string;
+    streamKey?: string;
+  }) => Promise<ToolOutcomeData> | ToolOutcomeData;
   readonly currentAgentVersion?: () => number | null;
-  /** Подмена `prepareRun` (например, отказ cortex для новой версии). */
+  /** `prepareRun` override (e.g., cortex failure for a new version). */
   readonly onPrepare?: (input: Parameters<RunActivities["prepareRun"]>[0], setup: RunSetup) => RunSetup | Promise<RunSetup>;
-  /** Динамическая конфигурация тестового сервера, например `limit.historyCount.suggestContinueAsNew=40`. */
+  /** Dynamic test server configuration, e.g., `limit.historyCount.suggestContinueAsNew=40`. */
   readonly dynamicConfig?: readonly string[];
 }
 
@@ -30,17 +37,24 @@ export interface AgentTestEnv {
   readonly env: TestWorkflowEnvironment;
   readonly published: StreamEventDraft[];
   readonly modelCalls: Parameters<ModelActivities["callModel"]>[0][];
-  readonly toolCalls: { tool: string; input: unknown; toolCallId: string }[];
+  readonly toolCalls: {
+    tool: string;
+    input: unknown;
+    toolCallId: string;
+    spaceId?: string;
+    threadId?: string;
+    streamKey?: string;
+  }[];
   readonly prepareCalls: Parameters<RunActivities["prepareRun"]>[0][];
   readonly transcripts: Map<string, ChatMessageData[]>;
-  /** События `mb.agent.events`, отданные вместе с публикациями в поток. */
+  /** `mb.agent.events` events emitted alongside stream publications. */
   readonly agentEvents: AgentEvent[];
-  /** Уведомления владельцу, отправленные через очередь `notify`. */
+  /** Owner notifications sent via the `notify` queue. */
   readonly notifications: { notificationId: string; title: string; body: string }[];
   readonly taskQueue: string;
-  /** Выполняет код; воркеры workflow и всех очередей инструментов уже работают в фоне. */
+  /** Runs the code; workflow and all tool queue workers are already running in the background. */
   run<T>(fn: () => Promise<T>): Promise<T>;
-  /** Останавливает все воркеры и запускает новые — как перезапуск процессов воркеров. */
+  /** Stops all workers and starts new ones — simulating a worker process restart. */
   restartWorkers(pauseMs?: number): Promise<void>;
   teardown(): Promise<void>;
 }
@@ -75,7 +89,7 @@ export function lastUserText(messages: readonly ChatMessageData[]): string {
   return m && m.role === "user" ? m.content : "";
 }
 
-// Из исходников (тесты) — `index.ts`, из сборки (скрипты записи историй) — `index.js`.
+// From source (tests) — `index.ts`, from build (history recording scripts) — `index.js`.
 const workflowsPath = fileURLToPath(
   new URL(existsSync(fileURLToPath(new URL("../workflows/index.ts", import.meta.url))) ? "../workflows/index.ts" : "../workflows/index.js", import.meta.url),
 );
@@ -84,7 +98,7 @@ const TEST_SEARCH_ATTRIBUTES = ["tenant", "owner", "kind", "status", "agent", "s
   defineSearchAttributeKey(name, SearchAttributeType.KEYWORD),
 );
 
-/** Окружение для тестов цикла агента: локальный сервер Temporal, подменённые модель и инструменты. */
+/** Environment for agent loop tests: local Temporal server, mocked model and tools. */
 export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentTestEnv> {
   const env = await TestWorkflowEnvironment.createLocal({
     server: {
@@ -139,8 +153,22 @@ export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentT
     },
   };
   const toolActs = {
-    async executeTool(input: { tool: string; input: unknown; toolCallId: string }) {
-      toolCalls.push({ tool: input.tool, input: input.input, toolCallId: input.toolCallId });
+    async executeTool(input: {
+      tool: string;
+      input: unknown;
+      toolCallId: string;
+      spaceId?: string;
+      threadId?: string;
+      streamKey?: string;
+    }) {
+      toolCalls.push({
+        tool: input.tool,
+        input: input.input,
+        toolCallId: input.toolCallId,
+        ...(input.spaceId ? { spaceId: input.spaceId } : {}),
+        ...(input.threadId ? { threadId: input.threadId } : {}),
+        ...(input.streamKey ? { streamKey: input.streamKey } : {}),
+      });
       return opts.executeTool ? opts.executeTool(input) : { ok: true as const, output: { ok: true } };
     },
   };
@@ -149,9 +177,9 @@ export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentT
   const createWorkers = () =>
     Promise.all([
       Worker.create({ connection: conn, taskQueue, workflowsPath }),
-      Worker.create({ connection: conn, taskQueue: toolTaskQueue("system"), activities: runActivities }),
-      Worker.create({ connection: conn, taskQueue: toolTaskQueue("llm"), activities: modelActivities }),
-      ...(["mcp", "web-fetch", "docs", "space", "device"] as const).map((q) =>
+      Worker.create({ connection: conn, taskQueue: toolTaskQueue("system"), activities: { ...runActivities, ...toolActs } }),
+      Worker.create({ connection: conn, taskQueue: toolTaskQueue("llm"), activities: { ...modelActivities, ...toolActs } }),
+      ...(["mcp", "web-fetch", "docs", "space", "device", "sandbox"] as const).map((q) =>
         Worker.create({ connection: conn, taskQueue: toolTaskQueue(q), activities: toolActs }),
       ),
       Worker.create({
@@ -165,7 +193,7 @@ export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentT
         },
       }),
     ]);
-  // Воркеры работают в фоне всё время жизни окружения; `restartWorkers` имитирует перезапуск процессов.
+  // Workers run in the background for the environment lifetime; `restartWorkers` simulates process restarts.
   let workers = await createWorkers();
   let running = Promise.allSettled(workers.map((w) => w.run()));
   const stopWorkers = async () => {
@@ -197,7 +225,7 @@ export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentT
   };
 }
 
-/** Вход запуска для тестов. */
+/** Run input for tests. */
 export function runInput(overrides: Partial<AgentRunInput> = {}): AgentRunInput {
   return {
     runId: `run-${randomUUID().slice(0, 8)}`,

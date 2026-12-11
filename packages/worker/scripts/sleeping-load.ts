@@ -1,5 +1,5 @@
-// Задача 14.3 (риск 9): 10 тыс. спящих workflow на стенде — harness'ы и наблюдения. Потребление ресурсов и время пробуждения.
-// Запуск после `pnpm build`: node --experimental-strip-types scripts/sleeping-load.ts [harnesses] [watches]
+// Task 14.3 (risk 9): 10,000 sleeping workflows on the test bench — harnesses and watches. Resource usage and wakeup latency.
+// Run after `pnpm build`: node --experimental-strip-types scripts/sleeping-load.ts [harnesses] [watches]
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
@@ -38,7 +38,7 @@ async function pool<T>(items: T[], fn: (x: T) => Promise<void>): Promise<void> {
 const page = createServer((_q, res) => res.writeHead(200, { "content-type": "text/html" }).end("<p>Цены обычные</p>"));
 await new Promise<void>((r) => page.listen(0, "127.0.0.1", r));
 const port = (page.address() as AddressInfo).port;
-// 1000 доменов по 5 наблюдений: общий лимит на домен (10 в минуту) не тормозит прогон, как и в жизни у разных сайтов.
+// 1000 domains with 5 watches each: the shared per-domain limit (10 per minute) does not throttle the run, matching different real-world sites.
 const urlOf = (i: number) => `http://shop-${i % 1000}.example.test:${port}/promo`;
 const toLocal = (_h: string, o: unknown, cb?: unknown) => {
   const done = (typeof o === "function" ? o : cb) as (e: null, a: unknown, f?: number) => void;
@@ -72,14 +72,14 @@ const rt = await createRuntime(
   },
   { modelResolver: () => model, webFetch: webFetchTool({ dispatcher: new Agent({ connect: { lookup: toLocal as never } }) }) },
 );
-// Падение воркера — провал прогона, а не зависание.
+// A worker crash fails the run rather than hanging.
 rt.run().catch((e: unknown) => {
   log(`ВОРКЕР УПАЛ: ${e instanceof Error ? e.message : String(e)}`);
   process.exit(1);
 });
 log(`Перед стартом: воркер ${rt ? rss() : ""}, Postgres Temporal ${pgSize()}\n${docker()}`);
 
-// --- Старт ---
+// --- Start ---
 let t = Date.now();
 await pool(users, async (u) => {
   await rt.client.workflow.execute("provisionUserWorkflow", { taskQueue: `harness-${tag}`, workflowId: `provision/acme/${u}`, args: [{ tenant: "acme", userId: u }] });
@@ -95,7 +95,7 @@ await pool(watchIds, async (id) => {
     owner: { tenant: "acme", userId: users[0] ?? "user:42" },
     title: "load",
     target: { kind: "web", url },
-    // Все проснутся почти одновременно через 4 минуты: проверка пачки пробуждений; разброс 30 с.
+    // All wake up almost simultaneously after 4 minutes: burst wakeup check; 30 s jitter.
     schedule: { interval: "4m", jitter: "30s" },
     condition: "скидка",
     onMatch: { then: "stop" },
@@ -108,11 +108,11 @@ await pool(watchIds, async (id) => {
 log(`${WATCHES} наблюдений запущено за ${((Date.now() - t) / 1000).toFixed(0)} с`);
 const watchStart = Date.now();
 
-// Все спят: harness'ы ждут реплику, наблюдения — таймер.
+// All sleeping: harnesses wait for input, watches wait for a timer.
 await delay(30_000);
 log(`Спят ${HARNESSES + WATCHES} workflow: воркер ${rss()}, Postgres Temporal ${pgSize()}\n${docker()}`);
 
-// --- Пробуждение одного harness'а репликой: задержка до ответа ---
+// --- Waking a single harness with input: latency to response ---
 const replyLatency: number[] = [];
 const sample = users.slice(0, 200);
 await pool(sample, async (u) => {
@@ -129,14 +129,14 @@ await pool(sample, async (u) => {
 });
 log(`Реплика спящему harness'у → ответ (200 шт., по 100 одновременно): p50 ${pct(replyLatency, 50)} мс, p95 ${pct(replyLatency, 95)} мс, max ${pct(replyLatency, 100)} мс`);
 
-// --- Массовое пробуждение: сигнал всем harness'ам ---
+// --- Mass wakeup: signal to all harnesses ---
 t = Date.now();
 await pool(users, async (u) => {
   await rt.client.workflow.getHandle(`harness/acme/${u}`).signal(wakeSignal);
 });
 log(`Сигнал «разбудить» ${HARNESSES} harness'ам доставлен за ${((Date.now() - t) / 1000).toFixed(1)} с`);
 
-// --- Пробуждение наблюдений по таймеру ---
+// --- Timer-driven wakeup of watches ---
 const checksOf = async () => {
   let second = 0;
   for (const id of watchIds.filter((_, i) => i % 50 === 0)) {
@@ -157,7 +157,7 @@ while (done < WATCHES && Date.now() - wakeStart < 180_000) {
 }
 log(`${done >= WATCHES ? "Все наблюдения сделали" : `Вторую проверку сделали ≈ ${done} из ${WATCHES} наблюдений`} за ${((Date.now() - firstWake) / 1000).toFixed(0)} с от момента пробуждения; воркер ${rss()}, Postgres Temporal ${pgSize()}`);
 
-// --- Уборка ---
+// --- Cleanup ---
 t = Date.now();
 await pool([...users.map((u) => `harness/acme/${u}`), ...watchIds], async (id) => {
   await rt.client.workflow.getHandle(id).terminate("load test done").catch(() => undefined);

@@ -6,28 +6,28 @@ import { ToolError, type ToolHandler } from "./types.js";
 export interface DeviceToolOptions {
   readonly bridge: DeviceBridge;
   readonly presence: PresenceRegistry;
-  /** Сколько ждать ответа устройства, мс; таймаут activity очереди `device` должен быть не меньше. */
+  /** How long to wait for a device response, ms; the `device` queue activity timeout must be at least this long. */
   readonly callTimeoutMs?: number;
-  /** Доп. подготовка аргументов (например, ссылка загрузки для `fs.upload`). */
+  /** Additional argument preparation (e.g., upload URL for `fs.upload`). */
   readonly prepareArgs?: (tool: LocalToolName, args: Record<string, unknown>, ctx: { workflowId: string; toolCallId: string; tenant: string; userId: string }) => Promise<Record<string, unknown>>;
 }
 
-/** Идентификатор вызова на устройстве: уникален в установке и не меняется при повторе activity. */
+/** Device call ID: unique within the installation and unchanged across activity retries. */
 export function deviceCallId(workflowId: string, toolCallId: string): string {
   return `${workflowId}#${toolCallId}`;
 }
 
 /**
- * Локальные инструменты `fs.*` (спека `device-tools-bridge`; design, решение 6). Вызов уходит на устройство
- * текущей реплики через шлюз, activity завершается асинхронно — по паре «ID workflow + ID activity»,
- * когда любой экземпляр шлюза получит `device.result`. Воркер при ожидании не занят.
+ * Local `fs.*` tools (spec `device-tools-bridge`; design, decision 6). The call goes to the current
+ * replica's device via the gateway, and the activity completes asynchronously by the "workflow ID + activity ID"
+ * pair when any gateway instance receives `device.result`. The worker is not blocked while waiting.
  */
 export function deviceTools(opts: DeviceToolOptions): ToolHandler[] {
   const timeout = opts.callTimeoutMs ?? 25_000;
   const make = (tool: LocalToolName): ToolHandler => ({
     name: tool,
     async execute(_key, input, ctx) {
-      // Только harness владельца в живой сессии; агенты фермы локальных инструментов не получают.
+      // Only the owner's harness in a live session; farm agents do not receive local tools.
       if (!ctx.workflowId.startsWith(`harness/${ctx.tenant}/`) || ctx.workflowId !== `harness/${ctx.tenant}/${ctx.userId}`) {
         throw new ToolError("denied", "local tools are available only to the owner's personal agent");
       }

@@ -20,6 +20,7 @@
     "@aws-sdk/s3-request-presigner": "^3.1185.0",
     "@megabrain/auth": "workspace:*",
     "@megabrain/contracts": "workspace:*",
+    "@megabrain/stream": "workspace:*",
     "fastify": "^5.12.8",
     "pg": "^8.23.1",
     "zod": "^4.6.7"

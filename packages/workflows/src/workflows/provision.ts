@@ -19,8 +19,8 @@ export interface ProvisionResult {
 }
 
 /**
- * Подготовка пользователя (design, решение 15): пространство, затем harness. Запускает cortex с
- * детерминированным ID `provision/{tenant}/{user}`; оба шага идемпотентны, сбой между ними повторяется.
+ * User provisioning (design, decision 15): space, then harness. Started by cortex with
+ * deterministic ID `provision/{tenant}/{user}`; both steps are idempotent, and failure between them is retried.
  */
 export async function provisionUserWorkflow(input: { tenant: string; userId: string; quotas?: { spaceBytes: number } }): Promise<ProvisionResult> {
   const space = await acts.createUserSpace(input);

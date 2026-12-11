@@ -1,6 +1,6 @@
--- Space-сервис: каталог, загрузки, гранты, артефакты (design, решение 10; спека `user-space`).
--- Защита на уровне строк: сервис ходит в базу ролью megabrain_space без BYPASSRLS и в каждой транзакции
--- выставляет mb.tenant и mb.owner; строки других пользователей ему не видны даже при ошибке в запросе.
+-- Space service: catalog, uploads, grants, artifacts (design, decision 10; `user-space` spec).
+-- Row-level security: the service accesses the database as role megabrain_space without BYPASSRLS and in each transaction
+-- sets mb.tenant and mb.owner; rows belonging to other users remain invisible even if a query has a bug.
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 

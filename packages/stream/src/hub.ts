@@ -13,8 +13,8 @@ interface Subscription {
 export type SubscribeResult = { readonly stale: true } | { readonly stale: false; readonly unsubscribe: () => void };
 
 /**
- * Подписки шлюза на потоки (design, решение 3). Все потоки экземпляра шлюза читаются одним блокирующим
- * `XREAD` на отдельном соединении; события раздаются подписчикам — по одному на подключённое устройство.
+ * Gateway stream subscriptions (design decision 3). All streams on a gateway instance are read via a single
+ * blocking `XREAD` on a dedicated connection; events are fanned out to subscribers, one per connected device.
  */
 export class StreamHub {
   private readonly subs = new Map<number, Subscription>();
@@ -32,8 +32,8 @@ export class StreamHub {
   }
 
   /**
-   * Подписка с позиции после `cursor`. Сначала отдаёт пропущенное (догон), затем живые события.
-   * `stale` — курсор старше хранимого, нужен снимок.
+   * Subscribes starting after `cursor`. Delivers missed events first (catch-up), then live events.
+   * `stale` indicates the cursor is older than retained history and a snapshot is required.
    */
   async subscribe(streamKey: string, cursor: string | undefined, listener: StreamListener): Promise<SubscribeResult> {
     const catchUp = await this.port.readAfter(streamKey, cursor);
@@ -49,7 +49,7 @@ export class StreamHub {
     return { stale: false, unsubscribe: () => void this.subs.delete(id) };
   }
 
-  /** Курсор последнего события потока. */
+  /** Cursor of the latest stream event. */
   lastCursor(streamKey: string): Promise<string | undefined> {
     return this.port.lastCursor(streamKey);
   }
@@ -60,7 +60,7 @@ export class StreamHub {
 
   private async run(): Promise<void> {
     while (this.running) {
-      // Для каждого потока читаем с наименьшего курсора среди его подписчиков.
+      // For each stream, read from the lowest cursor among its subscribers.
       const byKey = new Map<string, string>();
       for (const s of this.subs.values()) {
         const cur = byKey.get(s.key);

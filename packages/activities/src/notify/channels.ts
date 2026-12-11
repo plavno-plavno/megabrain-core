@@ -1,7 +1,7 @@
 import nodemailer from "nodemailer";
 import { ChannelRejectedError, type ExternalChannel, type NotifyInput } from "./notify.js";
 
-/** E-mail через SMTP клиента (адаптер этапа 1). Идентификатор уведомления — в Message-ID. */
+/** Email via client SMTP (stage 1 adapter). Notification ID is placed in Message-ID. */
 export function emailChannel(opts: { host: string; port: number; secure?: boolean; from: string; auth?: { user: string; pass: string } }): ExternalChannel {
   const transport = nodemailer.createTransport({ host: opts.host, port: opts.port, secure: opts.secure ?? false, ...(opts.auth ? { auth: opts.auth } : {}) });
   return {
@@ -25,8 +25,8 @@ export function emailChannel(opts: { host: string; port: number; secure?: boolea
 }
 
 /**
- * WhatsApp через WhatsApp Business Platform (Cloud API): сообщение по заранее утверждённому шаблону, потому что
- * уведомление инициирует платформа (спека «Канал WhatsApp»). Аккаунт один на установку, токен — из хранилища секретов.
+ * WhatsApp via WhatsApp Business Platform (Cloud API): uses a pre-approved template because the notification
+ * is platform-initiated ("WhatsApp Channel" spec). One account per installation; token comes from secret storage.
  */
 export function whatsappChannel(opts: {
   phoneNumberId: string;
@@ -62,12 +62,12 @@ export function whatsappChannel(opts: {
   };
 }
 
-/** Письмо от имени подключённого ящика самому пользователю: Gmail API или Microsoft Graph (cortex `notification-channels`). */
+/** Email sent from the user's connected mailbox to themselves: Gmail API or Microsoft Graph (cortex `notification-channels`). */
 export interface MailboxSender {
   send(box: { provider: "google" | "microsoft"; address: string; accessToken: string }, n: NotifyInput): Promise<void>;
 }
 
-/** RFC 2047 для заголовка с кириллицей. */
+/** RFC 2047 encoding for headers containing Cyrillic characters. */
 const mimeWord = (s: string) => `=?UTF-8?B?${Buffer.from(s, "utf8").toString("base64")}?=`;
 
 export function mailboxSender(opts: { gmailBaseUrl?: string; graphBaseUrl?: string; fetch?: typeof fetch } = {}): MailboxSender {
@@ -75,7 +75,7 @@ export function mailboxSender(opts: { gmailBaseUrl?: string; graphBaseUrl?: stri
   const gmail = opts.gmailBaseUrl ?? "https://gmail.googleapis.com";
   const graph = opts.graphBaseUrl ?? "https://graph.microsoft.com";
   const fail = (res: Response, who: string) => {
-    // 401/403 — доступ отозван или нет разрешения: повтор не поможет, письмо уходит по резервному каналу.
+    // 401/403 — access revoked or missing permission: retrying will not help, email falls back to the backup channel.
     if (res.status === 401 || res.status === 403 || res.status === 400) throw new ChannelRejectedError(`${who} rejected: HTTP ${res.status}`);
     throw new Error(`${who}: HTTP ${res.status}`);
   };
@@ -122,7 +122,7 @@ export function mailboxSender(opts: { gmailBaseUrl?: string; graphBaseUrl?: stri
   };
 }
 
-/** Отправка кода подтверждения номера шаблоном WhatsApp категории «аутентификация» (код в тексте и в кнопке «Скопировать»). */
+/** Sends a phone verification code using an authentication-category WhatsApp template (code in body text and Copy button). */
 export interface PhoneCodeSender {
   send(phone: string, code: string, verificationId: string): Promise<void>;
 }

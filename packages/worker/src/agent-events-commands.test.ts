@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
-// Спека `agent-events`, «Команды не идут через шину»: ядро только публикует в mb.agent.events и ничего из него не читает.
+// Spec `agent-events`, "Commands do not go through the bus": core only publishes to mb.agent.events and never reads from it.
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const sources = (dir: string): string[] =>
   readdirSync(dir, { withFileTypes: true }).flatMap((d) => {
@@ -18,7 +18,7 @@ describe("agent-events: Команды не идут через шину", () =>
     expect(files.length).toBeGreaterThan(0);
     for (const f of files) {
       const text = readFileSync(f, "utf8");
-      // Топик упоминается только у производителя: никаких Consumer/subscribe рядом с ним.
+      // The topic is referenced only on the producer side: no Consumer/subscribe anywhere near it.
       expect(/new Consumer|\.consume\(|subscribe\(/.test(text) && /AGENT_EVENTS_TOPIC/.test(text), f).toBe(false);
     }
   });

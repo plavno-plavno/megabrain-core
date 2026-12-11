@@ -1,0 +1,10 @@
+{
+  "runtimes": {
+    "runsc-sandbox": {
+      "path": "/usr/local/bin/runsc",
+      "runtimeArgs": [
+        "--host-uds=create"
+      ]
+    }
+  }
+}

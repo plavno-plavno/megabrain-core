@@ -30,7 +30,7 @@ describe("harness: Один harness на пользователя — подго
   it("harness идёт, токен потерян — права выдаются заново на его версии, workflow не перезапускается", async () => {
     const { d, authorize, start } = deps({ hasToken: false, version: 8 });
     expect(await ensureHarness(d, "acme", "user:2")).toEqual({ workflowId: "harness/acme/user:2", started: false });
-    expect(authorize).toHaveBeenCalledWith({ runId: "harness/acme/user:2", userId: "user:2", agentId: "harness", version: 8 });
+    expect(authorize).toHaveBeenCalledWith({ runId: "harness/acme/user:2", userId: "user:2", agentId: "harness", version: 8, clientFacing: true });
     expect(start).not.toHaveBeenCalled();
   });
 });

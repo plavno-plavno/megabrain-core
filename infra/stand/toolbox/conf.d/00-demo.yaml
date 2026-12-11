@@ -1,9 +1,9 @@
-# MCP Toolbox for Databases (googleapis/mcp-toolbox): демо-базы стенда, по набору инструментов на базу.
-# Набор = MCP-подключение в cortex: /mcp/erp (Postgres), /mcp/hr (MySQL), /mcp/sales (SQLite).
-# Имена инструментов в toolbox общие на все наборы, поэтому общие инструменты с префиксом базы.
-# Чтение идёт под erp_reader (транзакции только на чтение), создание заказа — под erp_writer.
-# Пароли подставляются из окружения контейнера.
-# Формат — JSON по документу (JSON — это YAML): так cortex может править параметры подключения из консоли.
+# MCP Toolbox for Databases (googleapis/mcp-toolbox): testbed demo databases, one toolset per database.
+# Toolset = MCP connection in cortex: /mcp/erp (Postgres), /mcp/hr (MySQL), /mcp/sales (SQLite).
+# Tool names in toolbox are shared across all toolsets, so shared tools are prefixed with the database name.
+# Reads run under erp_reader (read-only transactions); order creation runs under erp_writer.
+# Passwords are substituted from the container environment.
+# Format is one JSON document (JSON is valid YAML) so cortex can edit connection parameters from the console.
 {
   "kind": "source",
   "name": "erp-read",

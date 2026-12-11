@@ -9,15 +9,15 @@ import type {
   ThreadMessageInput,
 } from "@megabrain/workflows";
 
-/** Всё, что шлюз делает с исполняющим контуром (Temporal), за одним интерфейсом — для тестов без сервера. */
+/** Everything the gateway does with the execution runtime (Temporal) behind a single interface — for serverless tests. */
 export interface RuntimePort {
-  /** Реплика в harness пользователя `harness/{tenant}/{user}`; `false` — harness не найден. */
+  /** Sends a turn to the user's harness `harness/{tenant}/{user}`; `false` if harness is not found. */
   sendUserMessage(tenant: string, userId: string, msg: { clientMessageId: string; text: string; attachments?: string[]; deviceId?: string }): Promise<boolean>;
-  /** Реплика в тред общего пространства `thread/{tenant}/{spaceId}/{threadId}`; `false` — тред не найден. */
+  /** Sends a turn to a shared space thread `thread/{tenant}/{spaceId}/{threadId}`; `false` if thread is not found. */
   sendSpaceMessage(tenant: string, spaceId: string, threadId: string, msg: ThreadMessageInput): Promise<boolean>;
-  /** Решение по согласованию в workflow, указанный в идентификаторе запроса. */
+  /** Sends an approval decision to the workflow identified in the request ID. */
   decideApproval(workflowId: string, input: ApprovalDecisionInput): Promise<ApprovalDecisionAck>;
-  /** Команда задаче; в личном пространстве — владельцу, в общем Space — владельцу или `owner`/`editor`. */
+  /** Sends a command to a task; in a personal space — to the owner, in a shared Space — to the owner or `owner`/`editor`. */
   controlTask(
     tenant: string,
     userId: string,
@@ -25,24 +25,26 @@ export interface RuntimePort {
     command: "cancel" | "pause",
     spaceRoleOf?: (spaceId: string) => Promise<CortexSpaceRole | undefined>,
   ): Promise<"ok" | "forbidden" | "not_found">;
-  /** Снимок диалога harness'а (для `stream.snapshot`). */
+  /** Snapshot of the harness conversation (for `stream.snapshot`). */
   snapshot(workflowId: string): Promise<RunSnapshot | undefined>;
-  /** Снимок треда общего пространства (для `stream.snapshot` и `threads.read`). */
+  /** Snapshot of a shared space thread (for `stream.snapshot` and `threads.read`). */
   spaceThreadSnapshot(tenant: string, spaceId: string, threadId: string): Promise<SpaceThreadSnapshot | undefined>;
-  /** Список активных тредов общего пространства. */
+  /** List of active threads in a shared space. */
   listSpaceThreads(tenant: string, spaceId: string): Promise<ThreadSummary[]>;
-  /** Создать и запустить workflow нового треда общего пространства. */
+  /** Create and start the workflow for a new shared space thread. */
   createSpaceThread(tenant: string, spaceId: string, userId: string, title: string): Promise<ThreadSummary>;
+  /** Delete (archive) a shared space thread; `false` if thread is not found. */
+  deleteSpaceThread(tenant: string, spaceId: string, threadId: string, userId: string): Promise<boolean>;
   /**
-   * Диалоги harness'а пользователя: переключение (без `conversationId` — новый) или чтение текста.
-   * Отказ — `ConversationError` с кодом протокола.
+   * User harness conversations: switch (or create new if `conversationId` is omitted) or read transcript.
+   * Throws `ConversationError` with a protocol error code on failure.
    */
   conversation(tenant: string, userId: string, action: { kind: "switch"; conversationId?: string } | { kind: "read"; conversationId: string }): Promise<ConversationResult>;
-  /** Завершает activity моста результатом устройства; `gone` — activity уже завершена или истекла. */
+  /** Completes the bridge activity with the device result; `gone` if the activity has already completed or expired. */
   completeDeviceCall(workflowId: string, activityId: string, result: unknown): Promise<"ok" | "gone">;
 }
 
-/** Отказ в операции с диалогом: код протокола (`conflict`, `not_found`, `forbidden`, `unavailable`, `timeout`). */
+/** Conversation operation failure: protocol code (`conflict`, `not_found`, `forbidden`, `unavailable`, `timeout`). */
 export class ConversationError extends Error {
   constructor(
     readonly code: "conflict" | "not_found" | "forbidden" | "unavailable" | "timeout",
@@ -52,5 +54,5 @@ export class ConversationError extends Error {
   }
 }
 
-/** Отказ в решении по согласованию: решено раньше, чужое, неизвестное. */
+/** Approval decision failure: already decided, not yours, or unknown. */
 export class ApprovalRejectedError extends Error {}

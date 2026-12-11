@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { callTools, createAgentTestEnv, reply, runInput, tool, type AgentTestEnv } from "../testing/agent-env.js";
 import { decideApprovalUpdate } from "./messages.js";
 
-// Задача 7.8 и сценарии «Долговечность цикла», «Долгое ожидание»: перезапуск воркеров посреди хода.
+// Task 7.8 and scenarios "Loop durability", "Long wait": worker restart mid-turn.
 async function until(fn: () => boolean, ms = 30_000): Promise<void> {
   const deadline = Date.now() + ms;
   while (!fn()) {
@@ -20,7 +20,7 @@ describe("agent-workflow: Долговечность цикла", () => {
       tools: [tool("mcp:erp/stock.get"), tool("mcp:erp/po.create", { approval: "always", risk: "irreversible" })],
       model: async (req, n) => {
         if (req.messages.at(-1)?.role === "user") return callTools([{ id: `c${n}`, tool: "mcp:erp/stock.get" }]);
-        // Второй шаг модели временно недоступен, пока тест перезапускает воркеры: activity повторяется.
+        // The second model step is temporarily unavailable while the test restarts workers: the activity retries.
         if (!allowSecondStep) throw ApplicationFailure.retryable("model busy");
         return reply("Остаток 5");
       },

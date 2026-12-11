@@ -1,12 +1,12 @@
-// Пилот 2.3: нагрузка на StreamPort (Redis Streams). 300 диалогов × 3 устройства, у каждого диалога
-// ответ модели фрагментами. Устройства распределены по трём экземплярам шлюза (StreamHub).
-// Запуск: node --experimental-strip-types scripts/pilot-stream.ts [диалогов] [фрагментов] [фрагментов/с]
+// Pilot 2.3: StreamPort (Redis Streams) load test. 300 conversations × 3 devices; each conversation receives
+// chunked model responses. Devices are distributed across three gateway instances (StreamHub).
+// Usage: node --experimental-strip-types scripts/pilot-stream.ts [conversations] [chunks] [chunks/s]
 import { randomUUID } from "node:crypto";
 import { RedisStreamPort, StreamHub } from "../dist/index.js";
 
 const dialogs = Number(process.argv[2] ?? 300);
 const deltasPerResponse = Number(process.argv[3] ?? 300);
-const rate = Number(process.argv[4] ?? 100); // фрагментов в секунду на диалог
+const rate = Number(process.argv[4] ?? 100); // chunks per second per conversation
 const devices = 3;
 const url = process.env.MB_REDIS_URL ?? "redis://127.0.0.1:16379";
 const prefix = `pilot:${randomUUID().slice(0, 8)}:`;

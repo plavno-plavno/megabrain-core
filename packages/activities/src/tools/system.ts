@@ -9,7 +9,7 @@ import { loadSkill } from "../spec/context.js";
 import type { SpecRepository } from "../spec/repository.js";
 import { ToolError, type ToolCallContext, type ToolHandler } from "./types.js";
 
-/** Поисковые атрибуты workflow (design, решение 13). */
+/** Workflow search attributes (design, decision 13). */
 export const SA_TENANT = defineSearchAttributeKey("tenant", SearchAttributeType.KEYWORD);
 export const SA_OWNER = defineSearchAttributeKey("owner", SearchAttributeType.KEYWORD);
 export const SA_KIND = defineSearchAttributeKey("kind", SearchAttributeType.KEYWORD);
@@ -17,7 +17,7 @@ export const SA_STATUS = defineSearchAttributeKey("status", SearchAttributeType.
 export const SA_AGENT = defineSearchAttributeKey("agent", SearchAttributeType.KEYWORD);
 export const SA_SPACE = defineSearchAttributeKey("space", SearchAttributeType.KEYWORD);
 
-/** `skill.load`: текст скилла по запросу модели (спека `agent-spec`, «Модель запрашивает скилл»). */
+/** `skill.load`: skill text requested by the model (spec `agent-spec`, "Model requests a skill"). */
 export function skillLoadTool(deps: { specs: SpecRepository; blobs: BlobStore; permissions: PermissionCache }): ToolHandler {
   return {
     name: "skill.load",
@@ -33,10 +33,10 @@ export function skillLoadTool(deps: { specs: SpecRepository; blobs: BlobStore; p
   };
 }
 
-/** Агенты, которых запуск может запускать: `capabilities.canRunAgents` спеки его версии (спека `harness`, «Запуск только перечисленных агентов»). */
+/** Agents that the run is allowed to launch: `capabilities.canRunAgents` from its version spec (spec `harness`, "Run only listed agents"). */
 export type AllowedAgents = (ctx: ToolCallContext) => Promise<readonly string[]>;
 
-/** `allowedAgents` по спеке версии запуска из токена полномочий. */
+/** `allowedAgents` per the run's version spec from the authorization token. */
 export function specAllowedAgents(deps: { specs: SpecRepository; permissions: PermissionCache }): AllowedAgents {
   return async (ctx) => {
     const grant = await deps.permissions.get(ctx.runId);
@@ -44,7 +44,7 @@ export function specAllowedAgents(deps: { specs: SpecRepository; permissions: Pe
   };
 }
 
-/** `list_agents` (спека `harness`, «Список доступных агентов»): только агенты, на запуск которых есть право и которые перечислены в спеке. */
+/** `list_agents` (spec `harness`, "List of available agents"): only agents the run is authorized to launch and that are listed in the spec. */
 export function listAgentsTool(cortex: CortexClient, allowedAgents?: AllowedAgents): ToolHandler {
   return {
     name: "list_agents",
@@ -58,23 +58,23 @@ export function listAgentsTool(cortex: CortexClient, allowedAgents?: AllowedAgen
 }
 
 export interface RunAgentDeps {
-  /** Создание грантов на вложения запуска (Space-сервис, от имени harness'а-владельца). */
+  /** Creating grants for run attachments (Space service, on behalf of the owner harness). */
   readonly grant?: (ownerRunId: string, childRunId: string, resource: string, expiresAt: string) => Promise<void>;
   readonly client: Client;
   readonly cortex: CortexClient;
   readonly permissions: PermissionCache;
-  /** Очередь workflow развёртывания фермы. */
+  /** Farm deployment workflow queue. */
   readonly farmTaskQueue: string;
-  /** Список разрешённых спекой агентов; без него проверка не выполняется (тесты с заглушкой). */
+  /** List of agents allowed by the spec; if omitted, the check is skipped (stubbed tests). */
   readonly allowedAgents?: AllowedAgents;
 }
 
 const RunAgentInput = z.object({ agentId: z.string().min(1), task: z.string().min(1).max(20_000), attach: z.array(z.string()).max(50).optional() });
 
 /**
- * `run_agent` (спека `harness`, «Запуск агента фермы»): сначала токен полномочий запуска (права не шире
- * прав harness'а-инициатора), затем старт workflow фермы; ответ — сразу, без ожидания итога.
- * Идентификатор запуска выводится из ключа операции: повтор activity не стартует второй запуск.
+ * `run_agent` (spec `harness`, "Launching a farm agent"): first acquire the run authorization token
+ * (permissions no broader than the initiating harness), then start the farm workflow; returns immediately
+ * without waiting for completion. Run ID is derived from the operation key: activity retry does not start a second run.
  */
 export function runAgentTool(deps: RunAgentDeps): ToolHandler {
   return {
@@ -97,7 +97,7 @@ export function runAgentTool(deps: RunAgentDeps): ToolHandler {
         if (e instanceof CortexRefusedError) throw new ToolError(e.code, `cortex refused the run: ${e.code}`);
         throw e;
       }
-      // Вложения: грант на чтение только этому запуску (согласование пользователя — в цикле агента, до вызова).
+      // Attachments: read grant scoped to this run only (user approval happens in the agent loop before the call).
       for (const resource of input.data.attach ?? []) {
         if (!deps.grant) throw new ToolError("attachments_unavailable", "space service is not configured");
         if (!/^files:(inbox|docs|artifacts)\/\S*$/.test(resource)) throw new ToolError("invalid_input", `attachment ${resource} must be files:{path}`);

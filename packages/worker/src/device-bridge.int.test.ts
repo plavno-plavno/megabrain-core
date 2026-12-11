@@ -11,10 +11,10 @@ import { snapshotQuery } from "@megabrain/workflows";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createRuntime, type Runtime } from "./runtime.js";
 
-// Задачи 10.1–10.3, 10.5 на стенде: вызов локального инструмента из harness'а доходит до устройства через шлюз,
-// ответ принимает другой экземпляр шлюза и завершает activity; офлайн — быстрая ошибка; ферма — отказ.
+// Tasks 10.1–10.3, 10.5 on staging: a local tool call from the harness reaches the device through the gateway,
+// another gateway instance receives the response and completes the activity; offline fails fast; farm is denied.
 const env = { temporal: "127.0.0.1:7233", redis: process.env.MB_REDIS_URL ?? "redis://127.0.0.1:16379" };
-const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret", prefix: `test/${process.pid}-${Date.now()}/` };  // свой префикс: тесты не трогают тексты стенда (platform/)
+const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret", prefix: `test/${process.pid}-${Date.now()}/` };  // separate prefix: tests do not touch staging texts (platform/)
 
 type Prompt = LanguageModelV4CallOptions["prompt"];
 const userText = (p: Prompt) => {
@@ -112,7 +112,7 @@ describe("device-tools-bridge: сквозной на стенде", () => {
   }, 60_000);
 
   it("device-tools-bridge: Успешный локальный вызов и Фрагмент в пределах лимита — устройство отвечает через другой экземпляр шлюза", async () => {
-    // Устройство подключено к шлюзу 0 (получает device.call), ответ отправляется через шлюз 1.
+    // Device is connected to gateway 0 (receives device.call); response is sent via gateway 1.
     const desk = await openClient(gateways[0]!.url, await session("dev-1"));
     clients.push(desk);
     desk.send({ type: "client.hello", protocol: 1, deviceId: "dev-1", capabilities: ["fs.search", "fs.read"], roots: [{ id: "r1", name: "Договоры", path: "/d" }] });
@@ -140,7 +140,7 @@ describe("device-tools-bridge: сквозной на стенде", () => {
   it("device-tools-bridge: Устройство отключилось до вызова — быстрая ошибка «устройство недоступно»", async () => {
     for (const c of clients.splice(0)) await c.close();
     await until(async () => (await rt.presence.list("acme", "user:42")).length === 0, 10_000);
-    // Устройство ещё числится подключённым в начале хода, но уходит, пока модель думает.
+    // Device is still listed as connected at the start of the turn, but disconnects while the model is thinking.
     await rt.presence.announce("acme", "user:42", { deviceId: "dev-1", capabilities: ["fs.search"], roots: [], gatewayId: "g", connectionId: "c-gone", updatedAt: Date.now() });
     const { userMessageSignal } = await import("@megabrain/workflows");
     const h = rt.client.workflow.getHandle(key);
@@ -181,7 +181,7 @@ describe("device-tools-bridge: сквозной на стенде", () => {
     const seen = desk.received.filter((m) => m.type === "device.call").length;
     await until(() => desk.received.filter((m) => m.type === "device.call").length > seen, 20_000);
     const call = desk.received.filter((m) => m.type === "device.call")[seen] as Extract<ServerMessage, { type: "device.call" }>;
-    // Устройство молчит: вызов завершается по таймауту очереди `device` (30 с), модель получает код timeout.
+    // Device is silent: call ends on `device` queue timeout (30 s), and the model receives the timeout code.
     await until(async () => (await events()).some((e) => e.type === "assistant.message" && e.text.includes("timeout")), 60_000);
     const before = await replies();
     const errorsBefore = desk.received.filter((m) => m.type === "error").length;
@@ -204,7 +204,7 @@ describe("device-tools-bridge: сквозной на стенде", () => {
     expect(resolved).toMatchObject({ type: "approval.resolved", requestId: req.requestId, outcome: "approved" });
     await until(async () => (await replies()) > start);
 
-    // Третье устройство было офлайн: при возобновлении потока запрос приходит вместе с решением, ожидающим не остаётся.
+    // The third device was offline: on stream resume, the request arrives along with the decision, leaving nothing pending.
     const late = await desktop("dev-3");
     await late.waitFor((m) => m.type === "approval.resolved" && m.requestId === req.requestId, 10_000);
     const reqIdx = late.received.findIndex((m) => m.type === "approval.request" && m.requestId === req.requestId);
@@ -219,7 +219,7 @@ describe("device-tools-bridge: сквозной на стенде", () => {
     await until(async () => model.calls.some((x) => userText(x.prompt).includes("медленно")), 10_000);
     await c.close();
     clients.splice(clients.indexOf(c), 1);
-    // Клиент закрыт, пока модель отвечает; ход доходит до конца без него.
+    // Client closed while the model is responding; the turn runs to completion without it.
     await until(async () => (await events()).some((e) => e.type === "assistant.message" && e.text === "Готово медленно"), 20_000);
     const back = await desktop("dev-1");
     await back.waitFor((m) => m.type === "assistant.message" && m.text === "Готово медленно", 10_000);

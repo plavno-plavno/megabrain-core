@@ -7,7 +7,7 @@ export interface ToolProbeOverrides {
   readonly maximumAttempts?: number;
 }
 
-/** Проверочный workflow: один вызов инструмента через очередь его класса (тесты задачи 6.1). */
+/** Smoke test workflow: single tool call via its class queue (task 6.1 tests). */
 export async function toolProbeWorkflow(tool: string, input: unknown, overrides?: ToolProbeOverrides): Promise<ToolOutcomeLike> {
   const route = routeTool(tool);
   if (!route) return { ok: false, error: { code: "tool_unavailable", message: tool } };
