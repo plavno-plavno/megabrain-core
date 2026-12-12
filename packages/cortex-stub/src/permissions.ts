@@ -1,5 +1,5 @@
 import { combineApproval, specTools, type AgentSpec } from "@megabrain/contracts";
-import { PAGE_BUILDER_AGENT_ID, PAGE_CREATE_TOOL_KEY, type GrantedTool } from "@megabrain/contracts/cortex";
+import { DOC_TOOL_KEYS, PAGE_BUILDER_AGENT_ID, PAGE_CREATE_TOOL_KEY, type GrantedTool } from "@megabrain/contracts/cortex";
 import type { StubConfig } from "./config.js";
 
 /**
@@ -54,15 +54,47 @@ export function narrowToParent(
   return tools.filter((t) => allowed.has(t.key));
 }
 
-/** Auto-attaches `page.create@1` (`approval: never`, `risk: read`) to eligible client-facing runs. */
+/**
+ * Auto-attaches platform client-facing tools:
+ * - `page.create@1` (+ `canRunAgents: [page-builder]`) when `page-builder` is active;
+ * - `DOC_TOOL_KEYS` (`doc.create@1`, `doc.read@1`, `doc.edit@1`) when registered in `toolRisk` and not denied for the user.
+ * System agents (e.g. `page-builder`) and background runs (`clientFacing: false`) never receive auto-attached tools.
+ */
 export function withPlatformAutoAttach(
   tools: GrantedTool[],
-  opts: { clientFacing: boolean; isSystem: boolean; pageBuilderActive: boolean },
+  opts: {
+    clientFacing: boolean;
+    isSystem: boolean;
+    pageBuilderActive: boolean;
+    deniedTools?: readonly string[];
+    toolRisk?: Readonly<Record<string, GrantedTool["risk"]>>;
+  },
 ): { tools: GrantedTool[]; canRunAgents?: string[] } {
-  if (!opts.clientFacing || opts.isSystem || !opts.pageBuilderActive) {
+  if (!opts.clientFacing || opts.isSystem) {
     return { tools };
   }
-  const hasCreate = tools.some((t) => t.key === PAGE_CREATE_TOOL_KEY);
-  const next = hasCreate ? tools : [...tools, { key: PAGE_CREATE_TOOL_KEY, approval: "never" as const, risk: "read" as const }];
-  return { tools: next, canRunAgents: [PAGE_BUILDER_AGENT_ID] };
+  const denied = new Set(opts.deniedTools ?? []);
+  const existing = new Set(tools.map((t) => t.key));
+  const added: GrantedTool[] = [];
+  let canRunAgents: string[] | undefined;
+
+  if (opts.pageBuilderActive && !denied.has(PAGE_CREATE_TOOL_KEY)) {
+    if (!existing.has(PAGE_CREATE_TOOL_KEY)) {
+      added.push({ key: PAGE_CREATE_TOOL_KEY, approval: "never", risk: "read" });
+      existing.add(PAGE_CREATE_TOOL_KEY);
+    }
+    canRunAgents = [PAGE_BUILDER_AGENT_ID];
+  }
+
+  for (const key of DOC_TOOL_KEYS) {
+    if (denied.has(key)) continue;
+    if (opts.toolRisk && !opts.toolRisk[key]) continue;
+    if (!existing.has(key)) {
+      added.push({ key, approval: "never", risk: "read" });
+      existing.add(key);
+    }
+  }
+
+  const next = added.length ? [...tools, ...added] : tools;
+  return canRunAgents ? { tools: next, canRunAgents } : { tools: next };
 }

@@ -57,9 +57,15 @@ export async function handleCortexEvent(raw: unknown, deps: CortexEventDeps): Pr
   const { client } = deps;
   const tenant = `tenant = ${quote(e.tenant)}`;
   switch (e.type) {
-    case "user.disabled":
-      // User's harness, runs, and watches are stopped.
-      return { handled: true, affected: await signalAll(client, `${tenant} AND owner = ${quote(e.userId)}`, (id) => client.workflow.getHandle(id).signal(cancelSignal, { reason: "user disabled" })) };
+    case "user.disabled": {
+      // User's harness, runs, and watches are stopped, and active gateway caches/connections are immediately revoked.
+      const affected = await signalAll(client, `${tenant} AND owner = ${quote(e.userId)}`, (id) =>
+        client.workflow.getHandle(id).signal(cancelSignal, { reason: "user disabled" }),
+      );
+      const msg: SpaceRevocationMessage = { kind: "user_disabled", tenant: e.tenant, spaceId: "*", userId: e.userId };
+      await deps.redis.publish(SPACE_REVOKED_CHANNEL, JSON.stringify(msg));
+      return { handled: true, affected };
+    }
     case "agent.stopped":
       return { handled: true, affected: await signalAll(client, `${tenant} AND agent = ${quote(e.agentId)}`, (id) => client.workflow.getHandle(id).signal(cancelSignal, { reason: "agent stopped" })) };
     case "user.roles_changed":

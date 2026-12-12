@@ -18,6 +18,8 @@ export interface ToolActivityDeps {
   readonly summaryChars?: number;
   /** Secrets that must not be returned to the model: values are redacted from results and errors. */
   readonly secrets?: () => readonly string[];
+  /** Optional activity context provider (defaults to Temporal `Context.current()`). */
+  readonly context?: () => { readonly cancellationSignal: AbortSignal; heartbeat(details?: unknown): void };
 }
 
 /**
@@ -38,7 +40,7 @@ export function createToolActivities(deps: ToolActivityDeps) {
 
   return {
     async executeTool(input: ExecuteToolInput): Promise<ToolOutcome> {
-      const ctx = Context.current();
+      const ctx = deps.context ? deps.context() : Context.current();
       const route = routeTool(input.tool);
       const handler = handlerFor(input.tool);
       if (!route || !handler) return { ok: false, error: { code: "tool_unavailable", message: `tool ${input.tool} is not available` } };

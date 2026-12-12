@@ -5,18 +5,23 @@ import {
   type ClientMessage,
   type DeviceCall,
   type ErrorCode,
+  type SearchHit,
   type ServerMessage,
   type ShownMessage,
   type StreamEvent,
 } from "@megabrain/contracts";
-import type { SessionTokenClaims } from "@megabrain/contracts/cortex";
-import type {
-  DeviceBridge,
-  PresenceRegistry,
-  SpaceActivityBus,
-  SpacePresenceRegistry,
-  StreamHub,
-  ThreadStatePort,
+import type { SessionTokenClaims, UserSpaceSummary } from "@megabrain/contracts/cortex";
+import {
+  emptyCategoryTotals,
+  matchSpacesInMemory,
+  type DeviceBridge,
+  type IndexedEntityType,
+  type PresenceRegistry,
+  type SpaceActivityBus,
+  type SpacePresenceRegistry,
+  type StreamHub,
+  type ThreadStatePort,
+  type WorkspaceSearchStore,
 } from "@megabrain/stream";
 import { harnessWorkflowId, spaceThreadWorkflowId } from "@megabrain/workflows";
 import { ApprovalRejectedError, ConversationError, type RuntimePort } from "./runtime-port.js";
@@ -45,6 +50,8 @@ export interface ConnectionDeps {
   readonly spacePresence?: SpacePresenceRegistry;
   /** Lightweight projection of thread indices, read cursors, and Top-2 Watermark. */
   readonly threadState?: ThreadStatePort;
+  /** Server-side global workspace search index (PostgreSQL FTS+trigram or in-memory store). */
+  readonly workspaceSearch?: WorkspaceSearchStore;
   /** O(1) Space activity bus (message and read-receipt notifications). */
   readonly spaceActivity?: SpaceActivityBus;
   /** List of Space IDs accessible to the user for activity subscriptions and counter synchronization. */
@@ -200,6 +207,10 @@ export class ClientConnection {
       case "conversations.read":
       case "conversations.switch":
         return this.onConversations(m);
+      case "search.query":
+        return this.onSearchQuery(m);
+      case "search.context":
+        return this.onSearchContext(m);
     }
   }
 
@@ -368,6 +379,19 @@ export class ClientConnection {
           latestSeq: thread.messageCount,
         })
         .catch(() => undefined);
+      await this.deps.workspaceSearch
+        ?.upsert({
+          tenant: this.tenant,
+          scope: `shared:${m.spaceId}`,
+          entityType: "thread",
+          entityId: thread.id,
+          spaceId: m.spaceId,
+          threadId: thread.id,
+          title: thread.title,
+          body: "",
+          updatedAt: thread.updatedAt,
+        })
+        .catch(() => undefined);
       this.ensureSpaceActivity(m.spaceId);
       this.socket.send({ type: "thread.created", requestId: m.requestId, thread });
       return;
@@ -380,6 +404,9 @@ export class ClientConnection {
       }
       await this.deps.threadState
         ?.archiveThread({ tenant: this.tenant, spaceId: m.spaceId, threadId: m.threadId })
+        .catch(() => undefined);
+      await this.deps.workspaceSearch
+        ?.deleteThread(this.tenant, m.spaceId, m.threadId)
         .catch(() => undefined);
       await this.deps.spaceActivity
         ?.publish(this.tenant, m.spaceId, {
@@ -581,6 +608,208 @@ export class ClientConnection {
     }
   }
 
+  /**
+   * Global workspace search (`workspace-search` spec, concept §11.10).
+   * Allowed scopes are always computed server-side from active Cortex Spaces (`status === "active"`).
+   */
+  private async onSearchQuery(m: Extract<ClientMessage, { type: "search.query" }>): Promise<void> {
+    const searchStore = this.deps.workspaceSearch;
+    if (!searchStore) {
+      this.error("unavailable", "workspace search is not configured", m.requestId);
+      return;
+    }
+    const limit = m.limit ?? 20;
+    const offset = m.offset ?? 0;
+
+    const activeSpaces: UserSpaceSummary[] = this.deps.spaceAccess?.listActiveSpaces
+      ? await this.deps.spaceAccess.listActiveSpaces(this.tenant, this.userId)
+      : [];
+    const activeById = new Map(activeSpaces.map((s) => [s.id, s]));
+    const personalScope = `personal:${this.userId}`;
+
+    let allowedScopes: string[];
+    let spacesToMatch: UserSpaceSummary[];
+    if (m.spaceId === "personal") {
+      allowedScopes = [personalScope];
+      spacesToMatch = [];
+    } else if (m.spaceId !== undefined) {
+      const target = activeById.get(m.spaceId);
+      if (!target) {
+        // Foreign, archived, or non-existent spaceId: return empty results without leaking existence.
+        this.socket.send({
+          type: "search.results",
+          requestId: m.requestId,
+          query: m.query,
+          totalByCategory: emptyCategoryTotals(),
+          hits: [],
+          hasMore: false,
+        });
+        return;
+      }
+      allowedScopes = [`shared:${target.id}`];
+      spacesToMatch = [target];
+    } else {
+      allowedScopes = [personalScope, ...activeSpaces.map((s) => `shared:${s.id}`)];
+      spacesToMatch = activeSpaces;
+    }
+
+    const nowIso = new Date((this.deps.now ?? Date.now)()).toISOString();
+    const matchedSpaces = matchSpacesInMemory(spacesToMatch, m.query, nowIso);
+    const requestedTypes = m.types;
+    const includeSpaces = !requestedTypes || requestedTypes.includes("space");
+    const dbTypes: IndexedEntityType[] | undefined = requestedTypes
+      ? requestedTypes.filter((t): t is IndexedEntityType => t !== "space")
+      : undefined;
+
+    if (requestedTypes && dbTypes && dbTypes.length === 0) {
+      const pageHits = matchedSpaces.slice(offset, offset + limit);
+      this.socket.send({
+        type: "search.results",
+        requestId: m.requestId,
+        query: m.query,
+        totalByCategory: { spaces: matchedSpaces.length, chats: 0, threads: 0, files: 0 },
+        hits: pageHits,
+        hasMore: offset + pageHits.length < matchedSpaces.length,
+      });
+      return;
+    }
+
+    const enrichHit = (hit: SearchHit): SearchHit => {
+      if (!hit.spaceId) return hit;
+      const sp = activeById.get(hit.spaceId);
+      if (!sp) return hit;
+      return {
+        ...hit,
+        ...(hit.spaceTitle ? {} : { spaceTitle: sp.title.slice(0, 200) }),
+        ...(hit.spaceRole ? {} : { spaceRole: sp.role }),
+      };
+    };
+
+    if (includeSpaces && matchedSpaces.length > 0) {
+      const windowLimit = Math.min(200, offset + limit);
+      const dbRes = await searchStore.search({
+        tenant: this.tenant,
+        allowedScopes,
+        query: m.query,
+        ...(dbTypes ? { types: dbTypes } : {}),
+        limit: windowLimit,
+        offset: 0,
+      });
+      const merged = [...matchedSpaces, ...dbRes.hits.map(enrichHit)].sort(
+        (a, b) => b.score - a.score || b.updatedAt.localeCompare(a.updatedAt),
+      );
+      const pageHits = merged.slice(offset, offset + limit);
+      const totalFiltered = matchedSpaces.length + dbRes.filteredTotal;
+      this.socket.send({
+        type: "search.results",
+        requestId: m.requestId,
+        query: m.query,
+        totalByCategory: {
+          spaces: matchedSpaces.length,
+          chats: dbRes.totalByCategory.chats,
+          threads: dbRes.totalByCategory.threads,
+          files: dbRes.totalByCategory.files,
+        },
+        hits: pageHits,
+        hasMore: offset + pageHits.length < totalFiltered,
+      });
+      return;
+    }
+
+    const dbRes = await searchStore.search({
+      tenant: this.tenant,
+      allowedScopes,
+      query: m.query,
+      ...(dbTypes ? { types: dbTypes } : {}),
+      limit,
+      offset,
+    });
+    this.socket.send({
+      type: "search.results",
+      requestId: m.requestId,
+      query: m.query,
+      totalByCategory: {
+        spaces: matchedSpaces.length,
+        chats: dbRes.totalByCategory.chats,
+        threads: dbRes.totalByCategory.threads,
+        files: dbRes.totalByCategory.files,
+      },
+      hits: dbRes.hits.map(enrichHit),
+      hasMore: dbRes.hasMore,
+    });
+  }
+
+  /** Loads a window of messages around `messageId` (or `seq`) for jumping into personal chat or Space thread context. */
+  private async onSearchContext(m: Extract<ClientMessage, { type: "search.context" }>): Promise<void> {
+    const radius = m.radius ?? 25;
+    if (m.scope === "personal") {
+      const conversationId = m.conversationId as string;
+      let res;
+      try {
+        res = await this.deps.runtime.conversation(this.tenant, this.userId, { kind: "read", conversationId });
+      } catch (e) {
+        if (e instanceof ConversationError) this.error(e.code, e.message, m.requestId);
+        else this.error("internal", e instanceof Error ? e.message : "internal error", m.requestId);
+        return;
+      }
+      const all: ShownMessage[] = res.messages.map((msg, idx) => (msg.seq !== undefined ? msg : { ...msg, seq: idx + 1 }));
+      let focusIdx = all.findIndex((msg) => msg.id === m.messageId);
+      if (focusIdx < 0 && m.seq !== undefined) {
+        focusIdx = all.findIndex((msg) => msg.seq === m.seq);
+      }
+      if (focusIdx < 0) {
+        this.error("not_found", "message not found in conversation", m.requestId);
+        return;
+      }
+      const start = Math.max(0, focusIdx - radius);
+      const end = Math.min(all.length, focusIdx + radius + 1);
+      this.socket.send({
+        type: "search.context.result",
+        requestId: m.requestId,
+        scope: "personal",
+        conversationId: res.conversationId,
+        focusMessageId: all[focusIdx]!.id,
+        messages: all.slice(start, end),
+        hasOlder: start > 0,
+        hasNewer: end < all.length,
+      });
+      return;
+    }
+
+    const spaceId = m.spaceId as string;
+    const threadId = m.threadId as string;
+    const member = await this.requireSpaceMember(spaceId, m.requestId);
+    if (!member) return;
+    const snap = await this.spaceThreadSnapshotWhenReady(spaceId, threadId);
+    if (!snap || snap.archived) {
+      this.error("not_found", "thread not found", m.requestId);
+      return;
+    }
+    // Use the full thread message array (normalized with 1-based seq) so messages beyond the last 1000 remain reachable.
+    const all: ShownMessage[] = snap.messages.map((msg, idx) => (msg.seq !== undefined ? msg : { ...msg, seq: idx + 1 }));
+    let focusIdx = all.findIndex((msg) => msg.id === m.messageId);
+    if (focusIdx < 0 && m.seq !== undefined) {
+      focusIdx = all.findIndex((msg) => msg.seq === m.seq);
+    }
+    if (focusIdx < 0) {
+      this.error("not_found", "message not found in thread", m.requestId);
+      return;
+    }
+    const start = Math.max(0, focusIdx - radius);
+    const end = Math.min(all.length, focusIdx + radius + 1);
+    this.socket.send({
+      type: "search.context.result",
+      requestId: m.requestId,
+      scope: "space",
+      spaceId,
+      threadId,
+      focusMessageId: all[focusIdx]!.id,
+      messages: all.slice(start, end),
+      hasOlder: start > 0,
+      hasNewer: end < all.length,
+    });
+  }
+
   /** Files in the owner's space or a shared Space: responds with the same `requestId`, or `error` with `ref = requestId` on failure. */
   private async onFiles(m: Extract<ClientMessage, { type: `files.${string}` }>): Promise<void> {
     const files = this.deps.files;
@@ -638,8 +867,10 @@ export class ClientConnection {
           const file = await files.writeFile(this.tenant, this.userId, {
             path: m.path,
             content: m.content,
+            ...(m.encoding ? { encoding: m.encoding } : {}),
             ...(m.mediaType ? { mediaType: m.mediaType } : {}),
             ...(m.spaceId ? { spaceId: m.spaceId } : {}),
+            ...(m.expectedSha256 ? { expectedSha256: m.expectedSha256 } : {}),
           });
           this.socket.send({ type: "files.written", requestId: m.requestId, file });
           return;

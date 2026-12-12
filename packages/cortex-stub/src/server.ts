@@ -103,10 +103,13 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
         systemOnlyTools: config.systemOnlyTools,
       }),
     );
+    const user = config.users[run.userId];
     const { tools, canRunAgents } = withPlatformAutoAttach(base, {
       clientFacing: run.clientFacing,
       isSystem,
       pageBuilderActive,
+      deniedTools: user?.deniedTools ?? [],
+      toolRisk: config.toolRisk,
     });
     run.tools = tools;
     const memberRole = run.spaceId ? config.spaces[run.spaceId]?.members[run.userId] : undefined;
@@ -239,6 +242,7 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
         return v;
       });
 
+      api.get("/llm-connections/engines", async () => config.harnessEngines);
       api.get("/llm-connections", async () => ({ connections: config.llmConnections }));
 
       api.get<{ Params: { connectionId: string } }>("/connections/:connectionId", async (req, reply) => {
@@ -296,6 +300,8 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
             title: sp.title,
             role: sp.members[req.params.userId] as "owner" | "editor" | "viewer",
             status: sp.status,
+            ...(sp.slug !== undefined ? { slug: sp.slug } : {}),
+            ...(sp.description !== undefined ? { description: sp.description } : {}),
           }));
         return { spaces };
       });

@@ -77,6 +77,10 @@ export class SandboxHttpClient {
     return this.request("POST", "/files", payload, timeoutMs);
   }
 
+  restore(hash: string): Promise<{ ok: true; thumbnail?: string; hash: string; iterations: number; maxIterations: number }> {
+    return this.request("POST", "/restore", { hash }, 30_000);
+  }
+
   build(timeoutMs = 120_000): Promise<BuildResponse> {
     return this.request<BuildResponse>("POST", "/build", {}, timeoutMs);
   }

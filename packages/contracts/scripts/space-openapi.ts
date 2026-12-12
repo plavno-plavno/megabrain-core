@@ -139,7 +139,12 @@ const doc = {
         operationId: "writeFile",
         summary: "Записать файл (новая версия поверх существующего)",
         requestBody: { required: true, content: json("WriteFileRequest") },
-        responses: { "200": ok("FileEntry"), ...errors, "413": err("Квота превышена") },
+        responses: {
+          "200": ok("FileEntry"),
+          ...errors,
+          "409": err("Конфликт версий (expectedSha256 не совпал с текущей версией)"),
+          "413": err("Квота превышена"),
+        },
       },
     },
     "/files/download-url": {

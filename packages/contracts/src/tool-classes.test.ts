@@ -21,4 +21,10 @@ describe("tool-classes: маршрутизация очереди sandbox и и�
     expect(routeTool("page.review@1")).toEqual({ source: "registry", queue: "llm", name: "page.review" });
     expect(PAGE_SYSTEM_TOOL_KEYS).toHaveLength(7);
   });
+
+  it("routeTool направляет doc.create@1, doc.read@1, doc.edit@1 в очередь docs", () => {
+    expect(routeTool("doc.create@1")).toEqual({ source: "registry", queue: "docs", name: "doc.create" });
+    expect(routeTool("doc.read@1")).toEqual({ source: "registry", queue: "docs", name: "doc.read" });
+    expect(routeTool("doc.edit@1")).toEqual({ source: "registry", queue: "docs", name: "doc.edit" });
+  });
 });

@@ -2,7 +2,7 @@
 
 export const SANDBOX_ELECTRON_VERSION = "45.7.0";
 export const MAX_BUNDLE_BYTES = 10 * 1024 * 1024;
-export const DEFAULT_MAX_ITERATIONS = 5;
+export const DEFAULT_MAX_ITERATIONS = 8;
 export const MIN_MAX_ITERATIONS = 1;
 export const MAX_MAX_ITERATIONS = 8;
 
@@ -51,6 +51,7 @@ export type CheckRule =
   | "no-dangerous-html"
   | "no-local-storage"
   | "deck-fit"
+  | "empty-page"
   | "BUNDLE_TOO_LARGE";
 
 export interface CheckRect {
@@ -110,6 +111,7 @@ export type PreviewRuntimeEvent =
 
 export interface ViewportCheckResult {
   readonly viewport: string;
+  readonly visibleText?: string;
   readonly width: number;
   readonly height: number;
   readonly pass: boolean;
@@ -120,6 +122,7 @@ export interface ViewportCheckResult {
   readonly consoleErrors: readonly ConsoleErrorEntry[];
   readonly runtime: readonly PreviewRuntimeEvent[];
   readonly axe: readonly AxeViolation[];
+  readonly thumbnail?: string;
   readonly screenshot?: string;
   readonly annotated?: string;
   readonly fatal?: string;
@@ -152,8 +155,16 @@ export interface BehaveAssertion {
 }
 
 export type BehaveStep =
-  | { readonly action: "click"; readonly selector: string; readonly checkpoint?: boolean; readonly timeoutMs?: number }
-  | { readonly action: "hover"; readonly selector: string; readonly checkpoint?: boolean; readonly timeoutMs?: number }
+  | {
+      readonly action: "click" | "hover";
+      readonly selector: string;
+      /** CSS pixels from the top left of the rendered bounding box. */
+      readonly position?: { readonly x: number; readonly y: number };
+      readonly offsetX?: number;
+      readonly offsetY?: number;
+      readonly checkpoint?: boolean;
+      readonly timeoutMs?: number;
+    }
   | { readonly action: "type"; readonly selector: string; readonly text: string; readonly clear?: boolean; readonly checkpoint?: boolean; readonly timeoutMs?: number }
   | { readonly action: "select"; readonly selector: string; readonly value: string; readonly checkpoint?: boolean; readonly timeoutMs?: number }
   | { readonly action: "press"; readonly key: string; readonly selector?: string; readonly checkpoint?: boolean; readonly timeoutMs?: number }
@@ -180,6 +191,7 @@ export interface BehaveScenarioResult {
   readonly consoleErrors: readonly ConsoleErrorEntry[];
   readonly runtime: readonly PreviewRuntimeEvent[];
   readonly screenshot?: string;
+  readonly hoverProof?: { readonly path: string; readonly hoverStep: number; readonly assertStep: number };
 }
 
 export interface BehaveResponse {
@@ -195,6 +207,8 @@ export interface ReviewGateVerdict {
   readonly minScore: number;
   readonly scores: Readonly<Record<string, number>>;
   readonly kindChecksPassed: boolean;
+  readonly briefSatisfied: boolean;
+  readonly decision: "accept" | "refine" | "repair";
   readonly pass: boolean;
   readonly model?: string;
   readonly issues?: readonly string[];
@@ -203,6 +217,7 @@ export interface ReviewGateVerdict {
 export type PageDeliveryStatus = "passed" | "passed_with_warnings" | "best_effort";
 
 export interface BuildResponse {
+  readonly thumbnail?: string;
   readonly ok: boolean;
   readonly code?: "MAX_ITERATIONS_EXCEEDED" | "BUNDLE_TOO_LARGE" | "BUILD_FAILED";
   readonly durationMs: number;
@@ -230,6 +245,7 @@ export interface SnapshotResponse {
   readonly chromium: string;
   readonly createdAt: string;
   readonly gates: {
+    readonly runtime: boolean;
     readonly check: boolean;
     readonly behaveRequired: boolean;
     readonly behave: boolean;

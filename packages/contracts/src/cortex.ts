@@ -9,10 +9,26 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { ApprovalPolicy } from "./approval.js";
 import { AgentSpec } from "./agent-spec.js";
-import { PAGE_BUILDER_AGENT_ID, PAGE_CREATE_TOOL_KEY, SpacePath } from "./space.js";
+import {
+  DOC_CREATE_TOOL_KEY,
+  DOC_EDIT_TOOL_KEY,
+  DOC_READ_TOOL_KEY,
+  DOC_TOOL_KEYS,
+  PAGE_BUILDER_AGENT_ID,
+  PAGE_CREATE_TOOL_KEY,
+  SpacePath,
+} from "./space.js";
 import { PAGE_SYSTEM_TOOL_KEYS } from "./tool-classes.js";
 
-export { PAGE_BUILDER_AGENT_ID, PAGE_CREATE_TOOL_KEY, PAGE_SYSTEM_TOOL_KEYS };
+export {
+  DOC_CREATE_TOOL_KEY,
+  DOC_EDIT_TOOL_KEY,
+  DOC_READ_TOOL_KEY,
+  DOC_TOOL_KEYS,
+  PAGE_BUILDER_AGENT_ID,
+  PAGE_CREATE_TOOL_KEY,
+  PAGE_SYSTEM_TOOL_KEYS,
+};
 
 // ---------------------------------------------------------------------------------------------
 // Tokens
@@ -291,6 +307,15 @@ export const ConnectionInfo = z.object({
 });
 export type ConnectionInfo = z.infer<typeof ConnectionInfo>;
 
+/** GET /internal/v1/llm-connections/engines. The loop is independent of the model provider. */
+export const HarnessEngine = z.enum(["megabrain", "deepseek"]);
+export type HarnessEngine = z.infer<typeof HarnessEngine>;
+export const HarnessEngines = z.strictObject({
+  defaultEngine: HarnessEngine,
+  overrides: z.strictObject({ harness: HarnessEngine.optional(), "page-builder": HarnessEngine.optional() }),
+});
+export type HarnessEngines = z.infer<typeof HarnessEngines>;
+
 /** LLM provider type: determines the runtime client and connection check format. */
 export const LlmProviderKind = z.enum(["deepseek", "openai", "anthropic", "openai-compatible"]);
 export type LlmProviderKind = z.infer<typeof LlmProviderKind>;
@@ -379,16 +404,20 @@ export const InternalSpaceMember = z.object({
 });
 export type InternalSpaceMember = z.infer<typeof InternalSpaceMember>;
 
+/** Summary of a Space the user belongs to (`GET /internal/v1/users/{userId}/spaces`). */
+export const UserSpaceSummary = z.object({
+  id: z.string().min(1),
+  title: z.string(),
+  role: CortexSpaceRole,
+  status: z.enum(["active", "archived"]),
+  slug: z.string().min(1).optional(),
+  description: z.string().optional(),
+});
+export type UserSpaceSummary = z.infer<typeof UserSpaceSummary>;
+
 /** `GET /internal/v1/users/{userId}/spaces` — list of the user's Spaces. */
 export const InternalUserSpaces = z.object({
-  spaces: z.array(
-    z.object({
-      id: z.string().min(1),
-      title: z.string(),
-      role: CortexSpaceRole,
-      status: z.enum(["active", "archived"]),
-    }),
-  ),
+  spaces: z.array(UserSpaceSummary),
 });
 export type InternalUserSpaces = z.infer<typeof InternalUserSpaces>;
 

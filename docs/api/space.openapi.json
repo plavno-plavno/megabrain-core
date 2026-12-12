@@ -443,6 +443,16 @@
               }
             }
           },
+          "409": {
+            "description": "Конфликт версий (expectedSha256 не совпал с текущей версией)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SpaceError"
+                }
+              }
+            }
+          },
           "413": {
             "description": "Квота превышена",
             "content": {
@@ -1176,6 +1186,10 @@
           },
           "message": {
             "type": "string"
+          },
+          "currentSha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
           }
         },
         "required": [
@@ -1474,7 +1488,15 @@
           },
           "content": {
             "type": "string",
-            "maxLength": 10485760
+            "maxLength": 14000000
+          },
+          "encoding": {
+            "default": "utf8",
+            "type": "string",
+            "enum": [
+              "utf8",
+              "base64"
+            ]
           },
           "mediaType": {
             "default": "text/plain; charset=utf-8",
@@ -1487,6 +1509,10 @@
             "items": {
               "type": "string"
             }
+          },
+          "expectedSha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
           }
         },
         "required": [
@@ -1635,7 +1661,15 @@
           },
           "content": {
             "type": "string",
-            "maxLength": 10485760
+            "maxLength": 14000000
+          },
+          "encoding": {
+            "default": "utf8",
+            "type": "string",
+            "enum": [
+              "utf8",
+              "base64"
+            ]
           },
           "sources": {
             "default": [],

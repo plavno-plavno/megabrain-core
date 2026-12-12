@@ -15,6 +15,7 @@ import {
   InternalSpaceInfo,
   InternalSpaceMember,
   InternalUserSpaces,
+  UserSpaceSummary,
   JWKS_PATH,
   PAGE_BUILDER_AGENT_ID,
   PAGE_CREATE_TOOL_KEY,
@@ -322,9 +323,15 @@ describe("collaborative-spaces: Схемы Space токенов, API и собы
 
     expect(
       InternalUserSpaces.safeParse({
-        spaces: [{ id: "spc_01", title: "Финансы", role: "owner", status: "active" }],
+        spaces: [
+          { id: "spc_01", title: "Финансы", role: "owner", status: "active" },
+          { id: "spc_02", title: "Продажи", role: "editor", status: "active", slug: "sales", description: "План продаж" },
+          { id: "spc_03", title: "Архив", role: "viewer", status: "archived", slug: "archive", description: "" },
+        ],
       }).success,
     ).toBe(true);
+
+    expect(UserSpaceSummary.safeParse({ id: "spc_bad", title: "X", role: "owner", status: "active", slug: "" }).success).toBe(false);
   });
 
   it("CortexEvent парсит все 4 события space.*", () => {

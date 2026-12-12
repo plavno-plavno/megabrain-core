@@ -37,7 +37,7 @@
 
 3. **Регистрация в воркере очереди.** В процессе воркера этой очереди добавить обработчик в `createToolActivities({ handlers: [..., textStatsTool()] })`.
 
-4. **Реестр cortex.** Инструмент становится доступен агентам только после того, как в реестре инструментов cortex у него есть версия, класс очереди и класс риска (cortex, `tool-registry`). Низкоуровневые платформенные инструменты песочницы (`page.write_files@1`, `page.load_data@1`, `page.build@1`, `page.behave@1`, `page.check@1`, `page.review@1`, `page.snapshot@1`) помечаются `systemOnly: true` и выдаются исключительно системному агенту `page-builder`, а `page.create@1` автоподключается ко всем клиентским запускам. Для заглушки — строки в `toolRisk` и `systemOnlyTools` файла `packages/cortex-stub/fixtures/stub.json`.
+4. **Реестр cortex.** Инструмент становится доступен агентам только после того, как в реестре инструментов cortex у него есть версия, класс очереди и класс риска (cortex, `tool-registry`). Низкоуровневые платформенные инструменты песочницы (`page.write_files@1`, `page.load_data@1`, `page.build@1`, `page.behave@1`, `page.check@1`, `page.review@1`, `page.snapshot@1`) помечаются `systemOnly: true` и выдаются исключительно системному агенту `page-builder`, а `page.create@1` и набор инструментов документов Word (`doc.create@1`, `doc.read@1`, `doc.edit@1`, очередь `docs`, `riskClass: "read"`, `approval: "never"`) автоподключаются ко всем клиентским запускам (кроме системного `page-builder`, фоновых/watch запусков и запрещённых пользователю инструментов). Для заглушки — строки в `toolRisk` и `systemOnlyTools` файла `packages/cortex-stub/fixtures/stub.json`.
 
 5. **Спека агента** ссылается на инструмент: `{ "ref": "registry:text.stats@1" }`, при необходимости с `approval`.
 
@@ -52,3 +52,13 @@
 | Таймауты, heartbeat, повторы | Параметры очереди (`QUEUE_ACTIVITY_OPTIONS`, `packages/workflows/src/agent/dispatch.ts`) |
 | Вынос крупного результата в хранилище | `executeTool` |
 | Пометка результата как недоверенного текста | Цикл агента |
+
+## Встроенные инструменты документов Word (очередь `docs`)
+
+Инструменты реализуются в `packages/activities/src/tools/builtin/doc-tools.ts` (визуальный QA — `doc-visual-qa.ts`) поверх общего ядра `@megabrain/docx-kit`, маршрутизируются на очередь `docs` (`tools-docs`) и регистрируются в `packages/worker/src/runtime.ts`:
+
+| Инструмент | Очередь | Риск | Назначение |
+|---|---|---|---|
+| `doc.create@1` | `docs` | `read` | Валидирует `DocBlueprint` v1, выполняет структурные проверки, компилирует `.docx` (≤ 10 MiB, с `megabrain/blueprint.json`), запускает опциональный визуальный QA (`soffice` → `pdftoppm` 150 DPI до 8 стр. → VLM, мягкая деградация в `visualStatus: "skipped"`), сохраняет в `artifacts/{agent}/{run}/{slug}.docx` или `docs/{slug}.docx` и возвращает метаданные для `tool.finished.artifact.doc`. |
+| `doc.read@1` | `docs` | `read` | Скачивает `.docx` через `POST /v1/files/download-url` (с проверкой грантов Space), разбирает через `@megabrain/docx-kit` и возвращает структуру блоков с устойчивыми `id`, `sha256`, `fidelity`, `warnings` и `untrusted: true`. |
+| `doc.edit@1` | `docs` | `read` | Читает текущую версию `.docx`, сверяет `expectedSha256`, атомарно применяет `applyDocPatch`, компилирует новую версию, опционально запускает визуальный QA и записывает новую S3-версию через `POST /v1/files/write` (`encoding: "base64"`, `expectedSha256`) с проверкой прав записи Space (`owner`/`editor`, отказ `403` для `viewer`). |

@@ -7,7 +7,7 @@ import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { Worker } from "@temporalio/worker";
 import { toolTaskQueue } from "../agent/dispatch.js";
 import type { ModelActivities, RunActivities } from "../agent/agent-workflow.js";
-import type { AgentRunInput, ChatMessageData, ModelResponseData, RunSetup, RunTool, ToolOutcomeData } from "../agent/types.js";
+import type { AgentRunInput, ChatMessageData, ModelResponseData, RunSetup, RunTool, StreamPublish, ToolOutcomeData } from "../agent/types.js";
 
 /** Fake model step: response to a request (sees messages and tools). */
 export type ModelScript = (request: Parameters<ModelActivities["callModel"]>[0]["request"], call: number) => ModelResponseData & { object?: unknown };
@@ -36,6 +36,7 @@ export interface AgentTestOptions {
 export interface AgentTestEnv {
   readonly env: TestWorkflowEnvironment;
   readonly published: StreamEventDraft[];
+  readonly streamPublishes: StreamPublish[];
   readonly modelCalls: Parameters<ModelActivities["callModel"]>[0][];
   readonly toolCalls: {
     tool: string;
@@ -107,6 +108,7 @@ export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentT
     },
   });
   const published: StreamEventDraft[] = [];
+  const streamPublishes: StreamPublish[] = [];
   const modelCalls: AgentTestEnv["modelCalls"] = [];
   const toolCalls: AgentTestEnv["toolCalls"] = [];
   const prepareCalls: AgentTestEnv["prepareCalls"] = [];
@@ -126,6 +128,7 @@ export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentT
       return [...(opts.turnTools ?? [])];
     },
     async publishStream(p) {
+      streamPublishes.push(p);
       published.push(...p.events);
       agentEvents.push(...(p.agentEvents ?? []));
     },
@@ -204,6 +207,7 @@ export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentT
   return {
     env,
     published,
+    streamPublishes,
     modelCalls,
     toolCalls,
     prepareCalls,

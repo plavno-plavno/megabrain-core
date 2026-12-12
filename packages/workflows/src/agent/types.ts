@@ -1,4 +1,5 @@
 /** Agent loop types (spec `agent-workflow`; design, decisions 2, 4, 7, 8). Data only: workflow code is deterministic. */
+import type { HarnessEngine } from "@megabrain/contracts/cortex";
 import type { AgentEvent, ApprovalPolicy, StreamEventDraft } from "@megabrain/contracts";
 
 export type RunKind = "harness" | "farm";
@@ -54,6 +55,7 @@ export interface UsageData {
 }
 
 export interface ModelResponseData {
+  readonly engine?: HarnessEngine;
   readonly text: string;
   readonly toolCalls: readonly ToolCallData[];
   readonly finishReason: string;
@@ -88,6 +90,8 @@ export interface CallState {
 
 /** Unfinished turn — carried over if Continue-As-New occurred while awaiting approval. */
 export interface TurnState {
+  engine?: HarnessEngine;
+  pageDraft?: { runId: string; brief: string; retried: boolean };
   steps: number;
   tokens: number;
   /** Active turn duration excluding approval wait time, ms. */
@@ -180,6 +184,32 @@ export interface ThreadPublishMeta {
   readonly autoReadUserId?: string;
 }
 
+export interface PersonalSearchMessageMeta {
+  readonly role: "user" | "assistant";
+  /** Matches `ShownMessage.id` (`String(index)` in `toShownMessages(messages)`). */
+  readonly messageId: string;
+  /** 1-based display sequence in the conversation. */
+  readonly seq: number;
+  readonly text: string;
+  readonly attachments?: readonly string[];
+  readonly ts?: string;
+}
+
+export interface PersonalPublishMeta {
+  readonly tenant: string;
+  readonly userId: string;
+  readonly conversationId: string;
+  readonly title: string;
+  readonly updatedAt: string;
+  readonly messages?: readonly PersonalSearchMessageMeta[];
+}
+
+export interface ThreadArchiveMeta {
+  readonly tenant: string;
+  readonly spaceId: string;
+  readonly threadId: string;
+}
+
 export interface StreamPublish {
   readonly streamKey: string;
   readonly events: readonly StreamEventDraft[];
@@ -187,4 +217,8 @@ export interface StreamPublish {
   readonly agentEvents?: readonly AgentEvent[];
   /** Thread message metadata for background index projection, counters, and Space Pub/Sub without a separate activity. */
   readonly threadMeta?: ThreadPublishMeta;
+  /** Personal harness conversation/message metadata for background workspace search indexing. */
+  readonly personalMeta?: PersonalPublishMeta;
+  /** Thread archival metadata for clearing search index rows when a thread is archived. */
+  readonly archiveThread?: ThreadArchiveMeta;
 }

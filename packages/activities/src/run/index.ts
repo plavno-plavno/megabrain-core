@@ -1,4 +1,13 @@
-export { AGENT_EVENTS_OUTBOX, createStreamActivities, streamDeltaSink } from "./stream-sink.js";
+export {
+  AGENT_EVENTS_OUTBOX,
+  createStreamActivities,
+  streamDeltaSink,
+  type PersonalPublishMeta,
+  type PersonalSearchMessageMeta,
+  type StreamThreadSync,
+  type ThreadArchiveMeta,
+  type ThreadPublishMeta,
+} from "./stream-sink.js";
 export { BUILTIN_DESCRIPTORS, LOCAL_DESCRIPTORS, SYSTEM_DESCRIPTORS, type ToolDescriptor } from "./catalog.js";
 export { createRunActivities, type McpCatalog, type RunActivityDeps, type RunSetupData, type RunToolData } from "./activities.js";
 export { createSpaceThreadActivities, type SpaceThreadActivityDeps } from "./space-thread.js";

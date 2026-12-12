@@ -36,6 +36,7 @@
 | POST | `/runs/{runId}/upgrade` `{ token, version }` | `{ token, expiresAt }` — новая версия | 403 `forbidden`; 404 `version_not_found`; 409 `version_not_published` |
 | GET | `/runs/{runId}/permissions?hash=…` | `{ hash, tools }` | 409 `permissions_outdated` |
 | GET | `/users/{userId}/contacts` | `{ email, phone, preferredChannel }` | 404 `not_found` |
+| GET | `/users/{userId}/spaces` | `{ spaces: [{ id, title, role, status, slug?, description? }] }` | 404 `not_found` |
 | GET | `/connections/{connectionId}` | `{ id, url, transport, auth, status }` — секрета нет, только `auth.secretRef` (`путь#поле` в KV хранилища секретов) | 404 `not_found` |
 
 ## События `mb.cortex.events`
@@ -44,7 +45,7 @@
 
 | `type` | Поля | Реакция runtime |
 |---|---|---|
-| `user.disabled` | `userId` | Остановить harness, запуски и наблюдения пользователя |
+| `user.disabled` | `userId` | Остановить harness, запуски и наблюдения пользователя; опубликовать `user_disabled` в `mb:space-revoked`, сбросить кеш `mb:user-spaces:*` и закрыть активные WS-соединения |
 | `user.roles_changed` | `userId` | Сигнал «пересчитать права» затронутым workflow; сброс одобрений `once` |
 | `agent.stopped` | `agentId` | Отменить идущие запуски агента |
 | `device.revoked` | `userId`, `deviceId`, `revokedAt` | Шлюз закрывает соединения устройства и отклоняет его токены с `iat` ≤ `revokedAt` |
@@ -69,3 +70,22 @@
 - **`POST /internal/v1/tools`:** поддерживает очередь `sandbox` и опциональный признак `systemOnly: boolean`. Все 8 платформенных инструментов (`page.create@1` на `system`, 6 инструментов сборки/проверок на `sandbox`, `page.review@1` на `llm`) имеют фиксированный класс риска `read` (`approval: "never"`).
 - **Автоподключение `page.create@1`:** при `POST /internal/v1/runs` с `clientFacing = true` (либо fallback `agentId === "harness" || Boolean(spaceId)`) для несистемного агента при активном `page-builder` cortex включает `page.create@1` в `tools` и `"page-builder"` в claim `can_run_agents`. Не-клиентские запуски (`watch`/CI/headless) и сам `page-builder` инструмент не получают.
 - **Контролируемое исключение из `narrowToParent` для `page-builder`:** при `POST /internal/v1/runs` для `agentId = "page-builder"` с `parentRunId` cortex проверяет владельца, отсутствие рекурсии (`parent.agentId !== "page-builder"`), наличие `page.create@1` в правах родителя и статус `page-builder === "active"`, после чего (без пересечения с инструментами родителя) выдаёт ровно 7 системных `page.*@1` (runtime добавляет `skill.load` и `image.analyze`), claim `space_access: { read: dataSources, writePrefix: "artifacts/page-builder/{runId}/" }` и (в Space) `space_role: "agent"`. Инструменты `space.read@1`, `space.save_artifact@1`, `page.create@1`, `fs.*`, `mcp:*` и `web.fetch` в дочерний токен не выдаются.
+
+## Выбор движка агентов
+
+В Cortex откройте **Подключения LLM → Движки агентов Megabrain**. Поле «По умолчанию» задаёт движок для всех агентов. Для основного чата и HTML-агента можно выбрать собственное значение или наследовать общее. Изменение применяется к следующему ходу каждого агента. Настройки модели, провайдера и ключей остаются прежними.
+
+Для первого запуска оставьте общий движок Megabrain, выберите DeepSeek Harness для HTML-агента и сохраните. Чтобы вернуть прежнее поведение, выберите для HTML-агента наследование. Обновите Core и Cortex до переключения, включая воркеры очереди LLM и консоль. Дополнительная миграция БД не требуется.
+
+Консоль читает и целиком заменяет конфигурацию через `GET` и `PUT /api/v1/admin/settings/llm/engines`. Требуются соответственно `admin:settings:read` и `admin:settings:edit`. Cortex хранит запись `llm.harness_engines` в `system_setting` и записывает изменение в аудит. Воркер получает тот же объект через `GET /internal/v1/llm-connections/engines` с правом `internal:runtime`.
+
+```json
+{
+  "defaultEngine": "megabrain",
+  "overrides": { "page-builder": "deepseek" }
+}
+```
+
+Допустимы значения `megabrain` и `deepseek`. Отсутствие ключа `harness` или `page-builder` в `overrides` означает наследование. При отсутствии записи или ответе 404 от старого Cortex используется Megabrain. Ошибки доступа и некорректные ответы завершают вызов с ошибкой.
+
+В режиме DeepSeek Harness воркер запускает `@deepseek-ai/dsh-agent-loop` с адаптером модели Cortex, инструментами текущего агента и подсказками о повторных вызовах. На каждом шаге он восстанавливает текущий ход по сохранённым ответам и результатам инструментов. Восстановление не вызывает провайдера и не выполняет действия повторно. Новые вызовы проходят через обычные проверки прав, подтверждения и ограничения Temporal. Для HTML сохраняются проверки перед публикацией. Профиль CLI, доступ к терминалу и локальной файловой системе DeepSeek не подключаются.

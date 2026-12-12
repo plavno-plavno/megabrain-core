@@ -48,6 +48,7 @@ export interface ProcessConfig {
   readonly egressProxy?: string;
   readonly mcpConnections: readonly string[];
   readonly spaceUrl?: string;
+  readonly spaceDbUrl?: string;
   readonly technicalToken?: string;
   readonly visionModel?: { readonly provider: string; readonly id: string };
   readonly sandbox?: SandboxProcessConfig;
@@ -110,6 +111,7 @@ export function loadProcessConfig(env: NodeJS.ProcessEnv = process.env): Process
     ...(env.MB_EGRESS_PROXY ? { egressProxy: env.MB_EGRESS_PROXY } : {}),
     mcpConnections: list(env.MB_MCP_CONNECTIONS),
     ...(env.MB_SPACE_URL ? { spaceUrl: env.MB_SPACE_URL } : {}),
+    ...(env.MB_SPACE_DB ? { spaceDbUrl: env.MB_SPACE_DB } : {}),
     ...(env.MB_TECHNICAL_TOKEN ? { technicalToken: env.MB_TECHNICAL_TOKEN } : {}),
     ...(env.MB_VISION_PROVIDER && env.MB_VISION_MODEL ? { visionModel: { provider: env.MB_VISION_PROVIDER, id: env.MB_VISION_MODEL } } : {}),
     ...(sandbox ? { sandbox } : {}),

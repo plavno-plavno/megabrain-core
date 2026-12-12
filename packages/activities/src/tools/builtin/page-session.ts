@@ -27,6 +27,7 @@ export interface PageCheckRecord {
   readonly warnings: number;
   readonly interactiveControls: number;
   readonly screenshots: readonly PageScreenshotRef[];
+  readonly visibleText?: readonly string[];
   readonly summary: unknown;
 }
 
@@ -35,15 +36,21 @@ export interface PageBehaveRecord {
   readonly pass: boolean;
   readonly scenarios: number;
   readonly failed: number;
+  readonly hoverProofs?: readonly { scenario: number; hoverStep: number; assertStep: number; blobRef: string }[];
+  readonly evidence?: readonly { name: string; pass: boolean; steps?: readonly string[] }[];
   readonly summary: unknown;
 }
 
 export interface PageReviewRecord {
+  readonly evidence: readonly string[];
   readonly buildHash: string;
   readonly overall: number;
   readonly minScore: number;
   readonly scores: Readonly<Record<string, number>>;
   readonly kindChecksPassed: boolean;
+  readonly briefSatisfied: boolean;
+  readonly needsVerification?: boolean;
+  readonly decision: "accept" | "refine" | "repair";
   readonly pass: boolean;
   readonly model?: string;
   readonly issues: readonly string[];
@@ -70,7 +77,16 @@ export interface PageSnapshotRecord {
 export interface PageSessionState {
   readonly runId: string;
   readonly parentRunId: string;
+  readonly resumedFrom?: string;
+  readonly resumable?: boolean;
   readonly parentStreamKey: string;
+  /** Captured by page.create, never supplied by the child at review time. */
+  readonly brief?: string;
+  readonly revision?: string;
+  readonly locale?: string;
+  readonly requestedKind?: PageKind;
+  readonly plan?: { readonly acceptanceCriteria: readonly string[]; readonly scenarios: readonly string[] };
+  readonly previousReview?: PageReviewRecord;
   readonly tenant: string;
   readonly userId: string;
   readonly spaceId?: string;
@@ -83,6 +99,9 @@ export interface PageSessionState {
   readonly planPath?: string;
   readonly skillsUsed?: readonly string[];
   readonly dataSources?: readonly string[];
+  readonly lastFailure?: string;
+  readonly startupFailure?: string;
+  readonly checkpoint?: PageBuildRecord;
   readonly lastBuild?: PageBuildRecord;
   readonly lastCheck?: PageCheckRecord;
   readonly lastBehave?: PageBehaveRecord;
@@ -91,7 +110,16 @@ export interface PageSessionState {
   readonly updatedAt: string;
 }
 
+/** Only accepted editable files, never sandbox credentials or review gates. */
+export interface PageDraft {
+  readonly files: Record<string, string | { base64: string }>;
+  readonly deleted: string[];
+}
+
 export interface PageSessionStore {
+  getDraft(runId: string, slot?: "checked"): Promise<PageDraft | undefined>;
+  saveDraft(runId: string, draft: PageDraft, slot?: "checked"): Promise<void>;
+  deleteDraft(runId: string): Promise<void>;
   get(runId: string): Promise<PageSessionState | undefined>;
   set(state: PageSessionState): Promise<void>;
   update(runId: string, updater: (cur: PageSessionState) => PageSessionState): Promise<PageSessionState | undefined>;
@@ -107,6 +135,19 @@ export class RedisPageSessionStore implements PageSessionStore {
     private readonly redis: Redis,
     private readonly ttlSec = PAGE_SESSION_TTL_SEC,
   ) {}
+
+  async getDraft(runId: string, slot?: "checked"): Promise<PageDraft | undefined> {
+    const raw = await this.redis.get(this.key(runId) + (slot ? ":checked" : ":draft"));
+    return raw ? JSON.parse(raw) as PageDraft : undefined;
+  }
+
+  async saveDraft(runId: string, draft: PageDraft, slot?: "checked"): Promise<void> {
+    await this.redis.set(this.key(runId) + (slot ? ":checked" : ":draft"), JSON.stringify(draft), "EX", this.ttlSec);
+  }
+
+  async deleteDraft(runId: string): Promise<void> {
+    await this.redis.del(this.key(runId) + ":draft", this.key(runId) + ":checked");
+  }
 
   private key(runId: string): string {
     return `${KEY_PREFIX}${runId}`;
@@ -131,13 +172,18 @@ export class RedisPageSessionStore implements PageSessionStore {
   }
 
   async delete(runId: string): Promise<void> {
-    await this.redis.del(this.key(runId));
+    await this.redis.del(this.key(runId), this.key(runId) + ":draft", this.key(runId) + ":checked");
   }
 }
 
 /** In-memory session store for unit tests. */
 export class MemoryPageSessionStore implements PageSessionStore {
   readonly sessions = new Map<string, PageSessionState>();
+  private readonly drafts = new Map<string, PageDraft>();
+
+  async getDraft(runId: string, slot?: "checked") { return this.drafts.get(slot ? runId + ":checked" : runId); }
+  async saveDraft(runId: string, draft: PageDraft, slot?: "checked") { this.drafts.set(slot ? runId + ":checked" : runId, draft); }
+  async deleteDraft(runId: string) { this.drafts.delete(runId); this.drafts.delete(runId + ":checked"); }
 
   async get(runId: string): Promise<PageSessionState | undefined> {
     return this.sessions.get(runId);
@@ -157,6 +203,7 @@ export class MemoryPageSessionStore implements PageSessionStore {
 
   async delete(runId: string): Promise<void> {
     this.sessions.delete(runId);
+    this.drafts.delete(runId); this.drafts.delete(runId + ":checked");
   }
 }
 
@@ -172,6 +219,8 @@ export async function publishPageProgress(
     readonly phase: PageProgressPhase;
     readonly iteration?: number;
     readonly message?: string;
+    readonly plan?: { title: string; sections: string[] };
+    readonly behavior?: { readonly passed: number; readonly total: number };
     readonly checks?: { readonly errors: number; readonly warnings: number };
     readonly review?: { readonly overall: number; readonly pass: boolean };
     readonly thumbnail?: PageThumbnail;
@@ -188,6 +237,8 @@ export async function publishPageProgress(
     iteration: patch.iteration ?? session.iterations,
     maxIterations: session.maxIterations,
     ...(patch.message ? { message: patch.message.slice(0, 500) } : {}),
+    ...(patch.plan ? { plan: patch.plan } : {}),
+    ...(patch.behavior ? { behavior: patch.behavior } : {}),
     ...(patch.checks ? { checks: patch.checks } : {}),
     ...(patch.review ? { review: patch.review } : {}),
     ...(patch.thumbnail ? { thumbnail: patch.thumbnail } : {}),

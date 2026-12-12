@@ -94,4 +94,11 @@ describe("worker: настройки процесса", () => {
     expect(() => loadProcessConfig({ ...base, MB_SANDBOX_MODE: "docker" })).toThrow(/MB_SANDBOX_MODE/);
     expect(() => loadProcessConfig({ ...base, MB_SANDBOX_MAX_CONCURRENT: "0" })).toThrow(/MB_SANDBOX_MAX_CONCURRENT/);
   });
+
+  it("MB_SPACE_DB читается в spaceDbUrl", async () => {
+    const { loadProcessConfig } = await import("./config.js");
+    expect(loadProcessConfig(base).spaceDbUrl).toBeUndefined();
+    const c = loadProcessConfig({ ...base, MB_SPACE_DB: "postgres://megabrain_space:pass@127.0.0.1:15432/megabrain" });
+    expect(c.spaceDbUrl).toBe("postgres://megabrain_space:pass@127.0.0.1:15432/megabrain");
+  });
 });

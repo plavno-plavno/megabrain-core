@@ -251,7 +251,7 @@
           },
           "limits": {
             "maxSteps": 80,
-            "maxTokens": 4000000,
+            "maxTokens": 8000000,
             "timeout": "15m"
           }
         }
@@ -261,6 +261,9 @@
   "toolRisk": {
     "web.fetch@1": "read",
     "doc.parse@1": "read",
+    "doc.create@1": "read",
+    "doc.read@1": "read",
+    "doc.edit@1": "read",
     "space.read@1": "read",
     "space.save_artifact@1": "write",
     "mcp:erp/stock.get": "read",
@@ -289,6 +292,38 @@
       "auth": {
         "mode": "service_account",
         "secretRef": "mcp/erp#token"
+      }
+    }
+  },
+  "spaces": {
+    "spc_finance": {
+      "title": "Финансы и отчётность",
+      "slug": "finance",
+      "description": "Бюджеты, квартальные отчёты и инвойсы",
+      "status": "active",
+      "members": {
+        "user:42": "owner",
+        "user:7": "viewer"
+      },
+      "agents": [
+        "supplier-monitor"
+      ],
+      "connections": [
+        {
+          "id": "mcp:erp",
+          "allowedTools": [
+            "stock.get"
+          ]
+        }
+      ]
+    },
+    "spc_archive": {
+      "title": "Архивный проект",
+      "slug": "archive-2025",
+      "description": "Закрытое пространство прошлого года",
+      "status": "archived",
+      "members": {
+        "user:42": "owner"
       }
     }
   }

@@ -28,6 +28,7 @@
     "@megabrain/activities": "workspace:*",
     "@megabrain/auth": "workspace:*",
     "@megabrain/contracts": "workspace:*",
+    "@megabrain/space": "workspace:*",
     "@megabrain/stream": "workspace:*",
     "@megabrain/workflows": "workspace:*",
     "@platformatic/kafka": "^2.20.0",
@@ -39,8 +40,8 @@
   "devDependencies": {
     "@ai-sdk/provider": "^4.0.40",
     "@megabrain/cortex-stub": "workspace:*",
+    "@megabrain/docx-kit": "workspace:*",
     "@megabrain/gateway": "workspace:*",
-    "@megabrain/space": "workspace:*",
     "undici": "^8.14.1"
   }
 }

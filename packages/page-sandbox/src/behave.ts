@@ -87,6 +87,7 @@ async function evaluateAssertion(preview: AgentPreview, selector: string, expect
           if (anyVis) return { ok: false, reason: 'expected selector to be hidden, but visible match found' };
           return { ok: true, reason: '' };
         }
+        if (exp.count === 0 && els.length === 0) return { ok: true, reason: '' };
         if (els.length === 0) {
           return { ok: false, reason: 'no element matched selector ' + ${JSON.stringify(selector)} };
         }
@@ -121,38 +122,59 @@ async function runStep(preview: AgentPreview, step: BehaveStep, currentVp: Viewp
   const stepTimeout = Math.min(Math.max(step.timeoutMs ?? MAX_STEP_TIMEOUT_MS, 200), MAX_STEP_TIMEOUT_MS);
 
   switch (step.action) {
-    case "click": {
-      await waitForSelector(preview, step.selector, stepTimeout);
-      const pt = await preview.evaluate<{ ok: boolean; x: number; y: number }>(
-        `(() => {
-          const el = document.querySelector(${JSON.stringify(step.selector)});
-          if (!el) return { ok: false, x: 0, y: 0 };
-          el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-          const r = el.getBoundingClientRect();
-          return { ok: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
-        })()`,
-        stepTimeout,
-      );
-      if (!pt.ok) throw new Error(`click failed: ${step.selector}`);
-      await preview.dispatchMouseClick(pt.x, pt.y);
-      await delay(80);
-      return currentVp;
-    }
+    case "click":
     case "hover": {
+      const offset = step.offsetX !== undefined || step.offsetY !== undefined;
+      const position = offset ? { x: step.offsetX, y: step.offsetY } : step.position;
+      if ((offset && step.position !== undefined) ||
+          (position !== undefined && (!position || !Number.isFinite(position.x) || !Number.isFinite(position.y))) ||
+          "x" in step || "y" in step) {
+        throw new Error("Use position:{x,y} or offsetX and offsetY in CSS pixels relative to the selector");
+      }
       await waitForSelector(preview, step.selector, stepTimeout);
-      const pt = await preview.evaluate<{ ok: boolean; x: number; y: number }>(
+      const pt = await preview.evaluate<{ ok: boolean; x: number; y: number; reason?: string }>(
         `(() => {
           const el = document.querySelector(${JSON.stringify(step.selector)});
           if (!el) return { ok: false, x: 0, y: 0 };
           el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
           const r = el.getBoundingClientRect();
-          return { ok: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+          const hit = (x, y) => {
+            const target = document.elementFromPoint(x, y);
+            return target && (target === el || el.contains(target));
+          };
+          const position = ${JSON.stringify(position ?? null)};
+          if (position) {
+            const { x, y } = position;
+            const bounds = Math.round(r.width) + '×' + Math.round(r.height);
+            if (x < 0 || y < 0 || x >= r.width || y >= r.height) {
+              return { ok: false, reason: 'position outside ' + bounds + ' CSS pixels' };
+            }
+            if (!hit(r.left + x, r.top + y)) return { ok: false, reason: 'position misses target within ' + bounds };
+            return { ok: true, x: r.left + x, y: r.top + y };
+          }
+          const x = r.left + r.width / 2, y = r.top + r.height / 2;
+          if (hit(x, y)) return { ok: true, x, y };
+          // SVG arcs, including dashed circles, often have an empty bounding-box centre.
+          if (typeof el.getTotalLength === 'function' && el.getScreenCTM()) {
+            const matrix = el.getScreenCTM();
+            const length = el.getTotalLength();
+            for (let i = 0; i < 96; i++) {
+              const p = el.getPointAtLength(length * (i + 0.5) / 96).matrixTransform(matrix);
+              if (hit(p.x, p.y)) return { ok: true, x: p.x, y: p.y };
+            }
+          }
+          for (let row = 1; row < 10; row++) for (let col = 1; col < 10; col++) {
+            const x = r.left + r.width * col / 10, y = r.top + r.height * row / 10;
+            if (hit(x, y)) return { ok: true, x, y };
+          }
+          return { ok: false };
         })()`,
         stepTimeout,
       );
-      if (!pt.ok) throw new Error(`hover failed: ${step.selector}`);
-      await preview.dispatchHover(pt.x, pt.y);
-      await delay(60);
+      if (!pt.ok) throw new Error(`${step.action} failed: ${pt.reason ?? "no visible hit target"} for ${step.selector}`);
+      if (step.action === "click") await preview.dispatchMouseClick(pt.x, pt.y);
+      else await preview.dispatchHover(pt.x, pt.y);
+      await delay(step.action === "click" ? 80 : 60);
       return currentVp;
     }
     case "type": {
@@ -249,6 +271,8 @@ async function runStep(preview: AgentPreview, step: BehaveStep, currentVp: Viewp
       await evaluateAssertion(preview, step.selector, step.expect, stepTimeout);
       return currentVp;
     }
+    default:
+      throw new Error("unknown scenario action");
   }
 }
 
@@ -278,6 +302,7 @@ export async function runBehaveScenarios(
   const shotDir = path.join(deps.outDir, "behave", `${startedAt}-${deps.buildHash.slice(0, 12)}`);
   await fs.mkdir(shotDir, { recursive: true });
   const results: BehaveScenarioResult[] = [];
+  let proofCount = 0;
 
   for (let scIdx = 0; scIdx < scenarios.length; scIdx += 1) {
     const sc = scenarios[scIdx]!;
@@ -297,6 +322,8 @@ export async function runBehaveScenarios(
     }
 
     const scStart = Date.now();
+    let hoverStep: number | undefined;
+    let hoverProof: BehaveScenarioResult["hoverProof"];
     const events: PreviewEvent[] = [];
     const defaultVp: ViewportSpec =
       sc.viewport ??
@@ -364,6 +391,17 @@ export async function runBehaveScenarios(
               throw new Error(`checkpoint failed at step ${i} (${step.action}): ${errs[0]!.rule} — ${errs[0]!.detail}`);
             }
           }
+          if (step.action === "hover") hoverStep = i;
+          else if (step.action !== "assert" && step.action !== "wait") hoverStep = undefined;
+          if (step.action === "assert" && hoverStep !== undefined && step.expect.visible === true &&
+              !step.expect.hidden && step.expect.count !== 0 && !hoverProof && proofCount < 4) {
+            // Capture before the next action can dismiss the tooltip. A failed scenario
+            // never contributes a proof to the reviewer.
+            const file = path.join(shotDir, `${scIdx + 1}-hover.png`);
+            await fs.writeFile(file, await preview.screenshot());
+            hoverProof = { path: file, hoverStep, assertStep: i };
+            proofCount++;
+          }
           stepsCompleted = i + 1;
         } catch (err) {
           failedStepIndex = i;
@@ -371,6 +409,8 @@ export async function runBehaveScenarios(
         }
       }
 
+      // Let scheduled effects and promise rejections surface after the last interaction.
+      await new Promise((resolve) => setTimeout(resolve, 250));
       // Final deterministic check on the resulting state of the scenario.
       latestIssues = await runCheckpoint();
       const finalErrs = latestIssues.filter((x) => x.severity === "error");
@@ -386,7 +426,7 @@ export async function runBehaveScenarios(
       .map((e) => ({ message: e.message.slice(0, 500), source: e.source, line: e.line }));
     const runtime: PreviewRuntimeEvent[] = events.filter((e): e is PreviewRuntimeEvent => e.kind !== "console");
     const runtimeFatal = runtime.some(
-      (e) => e.kind === "exception" || e.kind === "crash" || e.kind === "hang" || e.kind === "network-blocked",
+      (e) => e.kind === "exception" || e.kind === "crash" || e.kind === "hang" || e.kind === "network-blocked" || e.kind === "dialog" || e.kind === "navigation-blocked",
     );
     const hasErrors =
       Boolean(errorMsg) ||
@@ -429,6 +469,7 @@ export async function runBehaveScenarios(
       consoleErrors,
       runtime,
       ...(failureShot ? { screenshot: failureShot } : {}),
+      ...(!hasErrors && hoverProof ? { hoverProof } : {}),
     });
   }
 

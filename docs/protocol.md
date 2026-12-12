@@ -25,8 +25,9 @@
 | `approval.decision` | Решение по запросу согласования; `decisionId` защищает от повтора |
 | `task.cancel`, `task.pause` | Управление своей задачей фермы |
 | `device.result` | Результат локального инструмента по `callId` |
-| `files.list`, `files.upload`, `files.upload.confirm`, `files.download`, `files.delete` | Файлы личного пространства или общего Space (`spaceId?`); ответ несёт тот же `requestId` |
+| `files.list`, `files.upload`, `files.upload.confirm`, `files.download`, `files.write`, `files.delete` | Файлы личного пространства или общего Space (`spaceId?`); `files.write` поддерживает `encoding?: "utf8" \| "base64"` и `expectedSha256?`; ответ несёт тот же `requestId` |
 | `conversations.list`, `conversations.read`, `conversations.switch` | Список диалогов, текст диалога, переключение (без `conversationId` — новый диалог); ответ несёт тот же `requestId` |
+| `search.query`, `search.context` | Глобальный поиск по личным чатам, активным пространствам, тредам и файлам (`query`, `types?`, `spaceId?`, `limit?`, `offset?`) и загрузка окна контекста вокруг сообщения (`scope`, `messageId`, `seq?`, `radius?`); ответ несёт тот же `requestId` |
 
 | Шлюз → клиент | Назначение |
 |---|---|
@@ -38,9 +39,10 @@
 | `task.update`, `notification` | Статус задач и уведомления |
 | `stream.snapshot` | Состояние диалога или треда (`spaceId?`, `threadId?`) вместо пропуска, если курсор клиента старше хранимого |
 | `device.call` | Вызов локального инструмента на этом устройстве |
-| `files.listing`, `files.upload.ready`, `files.uploaded`, `files.download.ready`, `files.deleted` | Ответы на `files.*` |
+| `files.listing`, `files.upload.ready`, `files.uploaded`, `files.download.ready`, `files.written`, `files.deleted` | Ответы на `files.*` (`SpaceFile` включает опциональное поле `sha256`) |
 | `conversations.listing`, `conversations.transcript`, `conversations.switched` | Ответы на `conversations.*`; текст диалога — только реплики пользователя и ассистента |
 | `threads.listing`, `thread.created`, `thread.transcript`, `artifact.pinned` | Ответы на `threads.*` и `artifacts.pin` |
+| `search.results`, `search.context.result` | Результаты глобального поиска (`totalByCategory`, `hits` с безопасными plain-text сниппетами и диапазонами подсветки, `hasMore`) и окно сообщений вокруг `focusMessageId` (`messages`, `hasOlder`, `hasNewer`) |
 | `conversation.switched` | Событие потока: harness сменил текущий диалог, устройство запрашивает его текст через `conversations.read` |
 | `error` | Ошибка с кодом из `ErrorCode` |
 
@@ -95,11 +97,22 @@
 
 - `GET /internal/v1/spaces/{spaceId}` — метаданные и ростер (`agents`, `connections` с `allowedTools`).
 - `GET /internal/v1/spaces/{spaceId}/members/{userId}` — роль участника и короткоживущий ES256 `spaceToken` (`space_id = "shared:{spaceId}"`, `space_role`).
-- `GET /internal/v1/users/{userId}/spaces` — список доступных Space пользователя.
+- `GET /internal/v1/users/{userId}/spaces` — список доступных Space пользователя (`id`, `title`, `role`, `status`, опциональные `slug`, `description`).
 - `POST /internal/v1/runs` — опциональные `spaceId`, `threadId`, `clientFacing`, `dataSources`; при наличии `spaceId` токен полномочий содержит `space_id`, `space_role` и не содержит `fs.*`.
 - События `mb.cortex.events`: `space.member_removed`, `space.member_role_changed`, `space.roster_changed`, `space.archived`.
 
 ## Генерация HTML-страниц (`page-builder`, концепт §11.5.1)
 
-- **`page.progress` (сервер → клиент, долговечное событие `StreamEvent` с `cursor`):** публикуется в родительский поток (личный harness или тред Space) во время работы делегированного `page-builder`, воспроизводится на `stream.resume { cursor }` и дедуплицируется по курсору. Поля: `runId` (дочерний запуск), `parentRunId`, `phase` (`analyze | plan | generate | behavior | check | visual | snapshot | done | failed`), `iteration`, `maxIterations` (1..8), опциональные `message`, `checks: { errors, warnings }`, `review: { overall (0..5), pass }`, `thumbnail` (Space-путь внутри `artifacts/` или растровый `data:image/(png|jpeg|webp);base64,...` ≤ 512 КБ; SVG и `http(s)://` запрещены), а также `spaceId`, `threadId`, `author`.
+- **`page.progress` (сервер → клиент, долговечное событие `StreamEvent` с `cursor`):** публикуется в родительский поток (личный harness или тред Space) во время работы делегированного `page-builder`, воспроизводится на `stream.resume { cursor }` и дедуплицируется по курсору. Поля: `runId` (дочерний запуск), `parentRunId`, `phase` (`analyze | plan | generate | behavior | check | visual | snapshot | done | failed`), `iteration`, `maxIterations` (1..8, по умолчанию 8), опциональные `message`, `plan: { title, sections }`, `checks: { errors, warnings }`, `behavior: { passed, total }`, `review: { overall (0..5), pass }`, `thumbnail` (Space-путь внутри `artifacts/` или растровый `data:image/(png|jpeg|webp);base64,...` ≤ 512 КБ; SVG и `http(s)://` запрещены), а также `spaceId`, `threadId`, `author`.
 - **`tool.finished.artifact.page` (опциональное расширение):** при завершении `registry:page.create@1` с сохранённым HTML-артефактом карточка артефакта включает `page: { sha256, status: "passed" | "passed_with_warnings" | "best_effort", electron: "45.7.0", reportPath?, kind? }`. Клиент открывает HTML в изолированной правой 60% сплит-панели и сверяет `electron` с локальной версией. Обычные артефакты без поля `page` полностью совместимы.
+
+## Глобальный поиск (`workspace-search`, концепт §11.10)
+
+- **`search.query` → `search.results`:** клиент отправляет `{ type: "search.query", requestId, query, types?, spaceId?, limit?, offset? }` (`query` 1..200 символов после trim, `limit` 1..50 по умолчанию 20, `offset >= 0` по умолчанию 0). Шлюз определяет допустимые области (`personal:{userId}` и активные `shared:{spaceId}` из Cortex) строго на сервере, сопоставляет сами пространства по `title`/`slug`/`description` в памяти, объединяет с двуязычным FTS+trigram поиском по `search_documents` и отвечает `search.results { requestId, query, totalByCategory: { spaces, chats, threads, files }, hits, hasMore }`. При `spaceId = "personal"` поиск ограничен личным пространством; при чужом/архивном `spaceId` возвращается пустой список без раскрытия существования пространства; если индекс не подключён — `error` с кодом `unavailable` и `ref = requestId`.
+- **`search.context` → `search.context.result`:** клиент запрашивает окно контекста вокруг сообщения `{ type: "search.context", requestId, scope: "personal" | "space", spaceId?, conversationId?, threadId?, messageId, seq?, radius? }` (`radius` 1..100, по умолчанию 25). Шлюз проверяет права (личный harness или активное членство в Space) и возвращает `search.context.result { requestId, scope, spaceId?, conversationId?, threadId?, focusMessageId, messages, hasOlder, hasNewer }`.
+- **Безопасность сниппетов:** поля `title` и `snippet` в `SearchHit` всегда содержат обычный текст без сырого HTML; позиции подсветки передаются в `titleHighlights` и `snippetHighlights` (`{ start, end }[]`).
+
+## Структурированные документы Word (`.docx`, концепт §11.5.2)
+
+- **`files.write` → `files.written` (`encoding`, `expectedSha256`, `SpaceFile.sha256`):** клиент может записывать как текстовые (`encoding: "utf8"` по умолчанию, до `2_000_000` символов), так и бинарные файлы (`encoding: "base64"`, строка до `14_000_000` символов, декодированный буфер до `10_485_760` байт). Опциональное поле `expectedSha256` (64 hex-символа) включает оптимистическую блокировку: при успехе `files.written` (а также `files.listing` и `files.uploaded`) возвращает `SpaceFile` с актуальным `sha256`; при конкурентном изменении (HTTP `409` от Space) шлюз отправляет `error { code: "conflict", message, ref: requestId }` без разрыва соединения. Лимит фрейма WebSocket шлюза — `20 MiB`.
+- **`tool.finished.artifact.doc` (опциональное расширение):** при завершении `registry:doc.create@1` или `registry:doc.edit@1` с сохранённым `.docx` карточка артефакта включает `doc: { pageCount?, wordCount, sectionsCount, fidelity: "lossless" | "imported", visualStatus?: "passed" | "skipped" | "warnings", visualIssues? }`. Существующие события `tool.finished` без `artifact.doc` полностью совместимы.

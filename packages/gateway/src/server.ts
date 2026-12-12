@@ -47,6 +47,7 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
   });
   const wss = new WebSocketServer({
     noServer: true,
+    maxPayload: 20 * 1024 * 1024,
     handleProtocols: (protocols) => (protocols.has("megabrain.v1") ? "megabrain.v1" : false),
   });
 
@@ -106,6 +107,21 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
     },
     async revokeSpace(msg) {
       await opts.spaceAccess?.invalidate(msg.tenant, msg.spaceId, msg.userId);
+      if (msg.kind === "archived") {
+        await opts.spaceAccess?.invalidateUserSpaces?.(msg.tenant);
+      } else if (msg.kind === "member_removed" || msg.kind === "member_role_changed" || msg.kind === "user_disabled") {
+        await opts.spaceAccess?.invalidateUserSpaces?.(msg.tenant, msg.userId);
+      }
+      if (msg.kind === "user_disabled") {
+        let n = 0;
+        for (const c of connections) {
+          if (c.tenant !== msg.tenant) continue;
+          if (msg.userId && c.userId !== msg.userId) continue;
+          c.terminate(CLOSE_REVOKED, "forbidden", "user was disabled");
+          n += 1;
+        }
+        return n;
+      }
       if (msg.kind === "roster_changed" || (msg.kind === "member_role_changed" && msg.role !== "viewer")) return 0;
       let n = 0;
       const reason = msg.kind === "archived" ? "space was archived" : "space access revoked";

@@ -12,8 +12,9 @@ export interface RevocationSubscriber {
 function handleSpaceRevocation(gateway: Gateway, message: string): void {
   try {
     const parsed = JSON.parse(message) as Partial<SpaceRevocationMessage>;
-    if (typeof parsed.kind === "string" && typeof parsed.tenant === "string" && typeof parsed.spaceId === "string") {
-      void gateway.revokeSpace(parsed as SpaceRevocationMessage);
+    const spaceId = typeof parsed.spaceId === "string" ? parsed.spaceId : parsed.kind === "user_disabled" ? "*" : undefined;
+    if (typeof parsed.kind === "string" && typeof parsed.tenant === "string" && typeof spaceId === "string") {
+      void gateway.revokeSpace({ ...parsed, spaceId } as SpaceRevocationMessage);
     }
   } catch {
     // message for another recipient on the channel — skip

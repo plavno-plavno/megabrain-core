@@ -13,6 +13,7 @@
 // Environment variables (all optional):
 //   MB_CORTEX_URL      real cortex URL, defaults to http://127.0.0.1:3100
 //   MB_CORTEX_RUNTIME_TOKEN, MB_CORTEX_CI_TOKEN, MB_CORTEX_OPERATOR_EMAIL, MB_CORTEX_OPERATOR_PASSWORD — cortex mode
+//   MB_DEV_PRIMARY_MODEL  optional installed model ID for the stand, Cortex assistant and personal harness
 //   MB_DEV_USERS       stub mode: users allowed by the stub, defaults to user:1,user:2
 //   MB_GATEWAY_PORT    gateway port, defaults to 18443 (client address: ws://127.0.0.1:18443/v1/connect)
 //   MB_KAFKA_BROKERS   bus for cortex events (device.revoked, etc.), defaults to 127.0.0.1:19092
@@ -22,10 +23,11 @@ import { startStub } from "@megabrain/cortex-stub";
 import { CortexSpaceAccess, followDeviceRevocations, SpaceFiles, startGateway, TemporalRuntime } from "@megabrain/gateway";
 import { harnessWorkflowId } from "@megabrain/workflows";
 import { DeviceRevocations, RedisSpaceActivityBus, SpacePresenceRegistry, StreamHub } from "@megabrain/stream";
-import { buildSpaceServer, migrate as migrateSpace, ObjectStore, PostgresThreadStateStore, SpaceDb } from "@megabrain/space";
+import { buildSpaceServer, migrate as migrateSpace, ObjectStore, PostgresThreadStateStore, PostgresWorkspaceSearchStore, SpaceDb } from "@megabrain/space";
 import { Redis } from "ioredis";
 import { startCortexEventsConsumer } from "../dist/cortex-events.js";
 import { createRuntime } from "../dist/runtime.js";
+import { selectStandModel, updateHarnessModel } from "./stand-model.ts";
 
 const cortexUrl = process.env.MB_CORTEX_URL ?? "http://127.0.0.1:3100";
 const users = (process.env.MB_DEV_USERS ?? "user:1,user:2").split(",").map((s) => s.trim()).filter(Boolean);
@@ -61,6 +63,7 @@ if (real) console.log(`cortex: mcp connections ${mcpConnections.join(", ") || "n
 await migrateSpace(process.env.MB_SPACE_ADMIN_DB ?? "postgres://temporal:temporal@127.0.0.1:15432/megabrain");
 const spaceDbUrl = process.env.MB_SPACE_DB ?? "postgres://megabrain_space:megabrain_space@127.0.0.1:15432/megabrain";
 const threadState = new PostgresThreadStateStore(spaceDbUrl);
+const workspaceSearch = new PostgresWorkspaceSearchStore(spaceDbUrl);
 const activityPub = new Redis("redis://127.0.0.1:16379");
 const activitySub = new Redis("redis://127.0.0.1:16379");
 const spaceActivity = new RedisSpaceActivityBus(activityPub, activitySub);
@@ -69,6 +72,7 @@ const space = buildSpaceServer({
   objects: new ObjectStore({ bucket: s3.bucket, config: { endpoint: s3.endpoint, credentials: { accessKeyId: s3.accessKeyId, secretAccessKey: s3.secretAccessKey } } }),
   verifier: new TokenVerifier({ cortexUrl: stub ? stub.baseUrl : cortexUrl }),
   technicalTokens: [stub ? stub.technicalToken : runtimeToken!],
+  search: workspaceSearch,
 });
 await space.listen({ port: Number(process.env.MB_SPACE_PORT ?? 18480), host: "127.0.0.1" });
 const spaceUrl = `http://127.0.0.1:${Number(process.env.MB_SPACE_PORT ?? 18480)}`;
@@ -93,6 +97,7 @@ const rt = await createRuntime({
   smtp: { host: "127.0.0.1", port: 11025, from: "megabrain@example.com" },
   spaceUrl,
   threadState,
+  workspaceSearch,
   spaceActivity,
 });
 void rt.run();
@@ -124,6 +129,7 @@ const gw = await startGateway({
   spacePresence,
   spaceAccess,
   threadState,
+  workspaceSearch,
   spaceActivity,
   listUserSpaces: async (_tenant, userId) => {
     const res = await rt.cortex.listUserSpaces(userId);
@@ -171,6 +177,7 @@ const stop = async () => {
   await spaceActivity.close();
   activityPub.disconnect();
   await threadState.close();
+  await workspaceSearch.close();
   await events?.close();
   await rt.shutdown();
   await stub?.close();
@@ -200,7 +207,21 @@ async function bootstrapCortex(): Promise<void> {
     return (text ? JSON.parse(text) : {}) as T;
   };
   // 1. Built-in tool registry (as worker releases register them in production) and risk classes.
-  const queueOf: Record<string, "web-fetch" | "docs" | "space"> = { "web.fetch": "web-fetch", "doc.parse": "docs" };
+  const queueOf: Record<string, "web-fetch" | "docs" | "space" | "system" | "sandbox" | "llm"> = {
+    "web.fetch": "web-fetch",
+    "doc.parse": "docs",
+    "doc.create": "docs",
+    "doc.read": "docs",
+    "doc.edit": "docs",
+    "page.create": "system",
+    "page.load_data": "sandbox",
+    "page.write_files": "sandbox",
+    "page.build": "sandbox",
+    "page.behave": "sandbox",
+    "page.check": "sandbox",
+    "page.snapshot": "sandbox",
+    "page.review": "llm",
+  };
   await call("POST", "/internal/v1/tools", runtimeToken!, {
     release: "dev",
     tools: Object.entries(BUILTIN_DESCRIPTORS).map(([name, d]) => ({ name, version: 1, queue: queueOf[name] ?? "space", description: d.description })),
@@ -212,7 +233,16 @@ async function bootstrapCortex(): Promise<void> {
   });
   if (!login.ok) throw new Error(`cortex operator login: ${login.status}`);
   const { token: admin, user } = (await login.json()) as { token: string; user: { id: number } };
-  const risk: Record<string, string> = { "web.fetch": "read", "doc.parse": "read", "space.read": "read", "space.save_artifact": "write", "space.delete": "irreversible" };
+  const risk: Record<string, string> = {
+    "web.fetch": "read",
+    "doc.parse": "read",
+    "doc.create": "read",
+    "doc.read": "read",
+    "doc.edit": "read",
+    "space.read": "read",
+    "space.save_artifact": "write",
+    "space.delete": "irreversible",
+  };
   const registry = await call<{ data: { name: string; version: number; riskClass: string | null }[] }>("GET", "/api/v1/admin/tools?limit=200", admin);
   for (const t of registry.data)
     if (!t.riskClass && risk[t.name]) await call("PUT", `/api/v1/tools/${t.name}/${t.version}/risk-class`, admin, { riskClass: risk[t.name] });
@@ -236,10 +266,18 @@ async function bootstrapCortex(): Promise<void> {
   if (open.length && su) await call("PUT", "/api/v1/admin/databases/access", admin, { connectionIds: open.map((d) => d.id), roleIds: [su], mode: "full" });
 
   // 3. Harness: uploaded from CI and published by the operator (version owner).
+  const primary = process.env.MB_DEV_PRIMARY_MODEL
+    ? await selectStandModel(call, admin, process.env.MB_DEV_PRIMARY_MODEL)
+    : undefined;
   const h = await fetch(`${cortexUrl}/internal/v1/agents/harness`, { headers: { authorization: `Bearer ${runtimeToken}` } });
   const current = h.ok ? ((await h.json()) as { currentVersion: number | null }).currentVersion : null;
-  if (current && process.env.MB_DEV_REPUBLISH !== "1") console.log(`cortex: harness v${current} already published`);
-  else await publishHarness();
+  if (!h.ok && h.status !== 404) throw new Error(`cortex: cannot read harness (${h.status})`);
+  if (current && process.env.MB_DEV_REPUBLISH !== "1") {
+    const version = primary
+      ? await updateHarnessModel(call, { runtime: env("MB_CORTEX_RUNTIME_TOKEN"), ci: env("MB_CORTEX_CI_TOKEN"), admin }, current, primary)
+      : current;
+    console.log(`cortex: harness v${version}` + (primary ? ` on ${primary.provider}/${primary.id}` : " already published"));
+  } else await publishHarness();
 
   // 4. Cortex triggers provisioning on user creation and first SSO login; personal agents
   //    terminated by a previous stack are restarted here (provisioning is idempotent).
@@ -256,7 +294,7 @@ async function bootstrapCortex(): Promise<void> {
     id: "harness",
     version: 1,
     owner: { tenant: "acme", createdBy: `user:${user.id}` },
-    model: { provider: "armada", id: "qwen3.8-27b-nfp4" },
+    model: primary ?? { provider: "armada", id: "qwen3.8-27b-nfp4" },
     instructions: "blob://specs/harness/1/instructions.md",
     skills: [],
     tools: [...Object.keys(BUILTIN_DESCRIPTORS).map((n) => ({ ref: `registry:${n}@1` })), ...dbTools.filter((t) => t.allow.length)],

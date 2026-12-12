@@ -46,6 +46,7 @@ describe("page-generation: Единый инструмент делегиров�
       workflow: {
         start: vi.fn(async (_wfName: string, opts: unknown) => {
           startCalls.push(opts);
+          expect((await sessions.get(expectedChildId))?.maxIterations).toBe(8);
           // Simulate child page-builder recording a verified snapshot into Redis before completing.
           await sessions.update(expectedChildId, (cur) => ({
             ...cur,
@@ -164,7 +165,7 @@ describe("page-generation: Единый инструмент делегиров�
     const expectedChildId = deterministicPageRunId("acme", "harness/acme/user:42/tc-create-1");
     const getHandleSpy = vi.fn(() => ({
       signal: vi.fn(async () => {}),
-      result: async () => ({ status: "completed", text: "ok" }),
+      result: async () => ({ status: "completed", text: "Страница готова!" }),
     }));
     const client = {
       workflow: {
@@ -187,7 +188,9 @@ describe("page-generation: Единый инструмент делегиров�
     const out = (await tool.execute("page.create@1", { brief: "Отчёт" }, makeCtx())) as { childRunId: string; status: string };
     expect(out.childRunId).toBe(expectedChildId);
     expect(getHandleSpy).toHaveBeenCalledWith(expectedChildId);
-    expect(out.status).toBe("failed"); // no snapshot in store -> never fakes success
+    expect(out.status).toBe("failed");
+    expect(out).toMatchObject({ summary: expect.stringContaining("Страница не опубликована") });
+    expect(JSON.stringify(out)).not.toContain("Страница готова!");
   });
 
   it("Проброс отмены родительского запуска отправляет cancelSignal дочернему workflow и освобождает ресурсы", async () => {

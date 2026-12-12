@@ -17,6 +17,7 @@ export interface PageCheckOptions {
 export interface PageCheckEvalResult {
   readonly issues: CheckIssue[];
   readonly interactiveControls: number;
+  readonly visibleText: string;
 }
 
 export function pageChecks(opts: PageCheckOptions): PageCheckEvalResult {
@@ -112,6 +113,13 @@ export function pageChecks(opts: PageCheckOptions): PageCheckEvalResult {
     });
   }
 
+  const root = document.getElementById("root");
+  const visibleText = root?.innerText?.trim().slice(0, 4000) ?? "";
+  if (!root || (!visibleText && !root.querySelector("svg,canvas,img,video"))) {
+    push({ rule: "empty-page", severity: "error", selector: "#root", rect: { x: 0, y: 0, w: vw, h: 0 },
+      detail: "No rendered text or graphics in #root. Check startup, data loading and the default export of App." });
+  }
+
   // 2. React error boundary output.
   document.querySelectorAll("[data-sandbox-error]").forEach((el) => {
     push({
@@ -130,7 +138,7 @@ export function pageChecks(opts: PageCheckOptions): PageCheckEvalResult {
   // Count interactive controls (excluding pure document anchors) for behave gate requirement.
   let interactiveControls = 0;
   document
-    .querySelectorAll('button, input, select, textarea, [role="tab"], [role="slider"], [role="switch"], details > summary')
+    .querySelectorAll('button, input, select, textarea, [role="tab"], [role="slider"], [role="switch"], [role="button"], [role="checkbox"], [role="combobox"], details > summary')
     .forEach((el) => {
       if (el.closest("[data-sandbox-overlay]")) return;
       const cs = getComputedStyle(el);
@@ -591,7 +599,7 @@ export function pageChecks(opts: PageCheckOptions): PageCheckEvalResult {
     }
   }
 
-  return { issues, interactiveControls };
+  return { issues, interactiveControls, visibleText };
 }
 
 /** Deterministic checks evaluated under `Emulation.setEmulatedMedia({ media: "print" })` (`print-layout`). */

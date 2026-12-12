@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import type { StreamEventDraft } from "@megabrain/contracts";
 import { pageBuilderSpecBlobs } from "@megabrain/page-skills";
@@ -71,13 +72,14 @@ describe("page-generation: Полный офлайн 6-фазный цикл (lo
       await blobs.putText(ref, text);
     }
     await sessions.set({
+      brief: "Продажи по регионам с фильтрацией",
       runId,
       parentRunId: "harness/acme/user:42",
       parentStreamKey: "harness/acme/user:42",
       tenant: "acme",
       userId: "user:42",
       kind: "dashboard",
-      maxIterations: 5,
+      maxIterations: 8,
       iterations: 0,
       dataSources: ["inbox/sales.csv"],
       updatedAt: new Date().toISOString(),
@@ -106,6 +108,7 @@ describe("page-generation: Полный офлайн 6-фазный цикл (lo
                     JSON.stringify({
                       scores: { hierarchy: 5, alignment: 5, spacing: 4, typography: 5, color: 5, dataViz: 5, consistency: 5, density: 4 },
                       kindChecksPassed: true,
+                      evidence: ["Видны результаты фильтрации"], decision: "accept", briefSatisfied: true,
                       issues: [],
                       summary: "Отличная иерархия и читаемость на всех экранах.",
                     }),
@@ -161,6 +164,11 @@ export default function App() {
     const build1 = (await tools.get("page.build")!.execute("page.build@1", {}, ctx)) as { ok: boolean; iterations: number };
     expect(build1.ok).toBe(true);
     expect(build1.iterations).toBe(1);
+    // Visible to the client before page.check, even when layout needs repair. Never enters the LLM context.
+    expect(build1).not.toHaveProperty("thumbnail");
+    expect(published.at(-1)).toMatchObject({
+      phase: "generate", iteration: 1, thumbnail: expect.stringMatching(/^data:image\/jpeg;base64,\/9j/),
+    });
 
     const check1 = (await tools.get("page.check")!.execute("page.check@1", { kind: "dashboard" }, ctx)) as { pass: boolean; errors: number };
     expect(check1.pass).toBe(false);
@@ -277,12 +285,91 @@ export default function App() {
     const savedHtml = savedSpaceArtifacts.get("sales.html")!.content;
     expect(createHash("sha256").update(savedHtml).digest("hex")).toBe(snap.artifact.sha256);
     const savedReport = JSON.parse(savedSpaceArtifacts.get("sales.report.json")!.content) as Record<string, unknown>;
-    expect(Object.keys(savedReport)).toEqual(["manifest", "build", "checks", "behave", "visual"]);
+    expect(savedReport).toMatchObject({
+      kind: "dashboard",
+      manifest: { gates: { runtime: true } },
+      checks: { results: expect.arrayContaining([expect.objectContaining({ consoleErrors: 0 })]) },
+      behave: { pass: true },
+      visual: { decision: "accept", briefSatisfied: true, pass: true },
+    });
     expect((savedReport.manifest as { iterations: number; electron: string }).iterations).toBe(2);
     expect((savedReport.manifest as { electron: string }).electron).toBe("45.7.0");
 
     // Verify durable page.progress phases published in order.
     const phases = published.map((e) => (e as { phase?: string }).phase);
+    expect(published.at(-1)).toMatchObject({ iteration: 2, maxIterations: 8 });
+    expect(published).toContainEqual(expect.objectContaining({ phase: "behavior", behavior: expect.objectContaining({ passed: expect.any(Number) }) }));
     expect(phases).toEqual(expect.arrayContaining(["plan", "generate", "check", "behavior", "visual", "snapshot"]));
   }, 120_000);
+
+  it("отклоняет ошибку JS, неверную выручку и дефект повторного запуска после доработки дашборда", async () => {
+    const source = (file: string) => readFileSync(new URL("../../../../page-skills/evals/fixtures/sales/" + file, import.meta.url), "utf8");
+    const app = source("App.tsx");
+    const css = source("sales.css");
+    const scenarios = JSON.parse(source("scenarios.json")) as { name: string }[];
+    const trial = { ...ctx, runId: "run/acme/page-sales", workflowId: "run/acme/page-sales" };
+    const brief = "Отчёт по 72 заказам. Вычти возвраты, исключи отмены. Нужны три фильтра, поиск, сортировка, детали и сброс.";
+    await sessions.set({
+      runId: trial.runId, parentRunId: "parent", parentStreamKey: "parent", tenant: "acme", userId: trial.userId,
+      kind: "dashboard", maxIterations: 5, iterations: 0, brief, updatedAt: new Date().toISOString(),
+    });
+    const finding = "Выделить выручку среди показателей";
+    const reviewer = new FakeLanguageModel(["refine", "accept", "accept"].map((decision) => ({
+      text: [JSON.stringify({
+        scores: { hierarchy: 4, alignment: 4, spacing: 4, typography: 5, color: 4, dataViz: 4, consistency: 4, density: 4 },
+        decision, briefSatisfied: true, kindChecksPassed: true, evidence: ["Срез по Северу содержит 5 заказов на 73 000 ₽"],
+        issues: decision === "refine" ? [finding] : [],
+      })],
+    })));
+    const deps = { sandbox, sessions, blobs, space, stream };
+    const review = pageReviewTool({ ...deps, resolveModels: async () => [{ model: reviewer, ref: { provider: "test", id: "vision" } }] });
+    const handlers = new Map([...pageSandboxTools(deps), review].map((t) => [t.name, t]));
+    const run = (name: string, args: unknown) => handlers.get("page." + name)!.execute("page." + name + "@1", args, trial);
+    const kind = "dashboard";
+    const title = "Продажи за полугодие";
+    const publish = (force = false) => run("snapshot", { slug: "net-sales", title, kind, force });
+    await run("write_files", { plan: {
+      title, kind, tldr: "Выручка за вычетом возвратов", sections: [{ id: "net", title }],
+      acceptanceCriteria: ["65 заказов на 875 600 ₽", "После фильтрации 5 заказов на 73 000 ₽"],
+      scenarios: scenarios.map((s) => s.name),
+    } });
+    async function build(code: string, refined = false) {
+      const style = refined ? css : css.replace(/\.sales \.metrics div:first-child \{[^}]+}/, "");
+      await run("write_files", { files: { "src/App.tsx": code, "src/sales.css": style } });
+      expect(await run("build", {})).toMatchObject({ ok: true, typeErrors: [] });
+      return await run("check", { kind }) as { pass: boolean; hash: string; runtimeIssues?: unknown[] };
+    }
+    const broken = await build(app + '\nsetTimeout(() => { throw Error("chartData is not defined"); }, 150);');
+    expect(broken.pass).toBe(false);
+    expect(JSON.stringify(broken.runtimeIssues)).toContain("chartData");
+    await expect(publish(true)).rejects.toMatchObject({ code: "GATE_NOT_MET" });
+    const wrong = await build(app.replace("o.gross - o.refund", "o.gross"));
+    expect(wrong.pass).toBe(true);
+    expect(await run("behave", { kind, scenarios })).toMatchObject({ pass: false, firstFailure: expect.stringContaining("895 100") });
+    await expect(run("review", { kind, buildHash: wrong.hash })).rejects.toMatchObject({ code: "GATE_NOT_MET" });
+
+    async function assess(code: string, refined: boolean) {
+      const checked = await build(code, refined);
+      expect(checked.pass).toBe(true);
+      expect(await run("behave", { kind, scenarios })).toMatchObject({ pass: true });
+      return run("review", { kind, buildHash: checked.hash });
+    }
+    expect(await assess(app, false)).toMatchObject({ decision: "refine", pass: false });
+    await expect(publish(true)).rejects.toMatchObject({ code: "GATE_NOT_MET" });
+    const previewBug = app + '\nif (window.innerWidth === 832) setTimeout(() => { throw Error("preview-only"); }, 300);';
+    expect(await assess(previewBug, true)).toMatchObject({ decision: "accept" });
+    await expect(publish()).rejects.toMatchObject({ code: "RUNTIME_ERROR" });
+    expect(savedSpaceArtifacts.has("net-sales.html")).toBe(false);
+
+    expect(await assess(app, true)).toMatchObject({ pass: true, buildsRemaining: 0 });
+    const finalPrompt = JSON.stringify(reviewer.calls[2]?.prompt);
+    expect(finalPrompt).toContain(brief);
+    expect(finalPrompt).toContain(finding);
+    expect(finalPrompt).toContain("preview-only");
+    const result = await publish() as { artifact: { sha256: string }; iterations: number };
+    expect(result.iterations).toBe(5);
+    const saved = savedSpaceArtifacts.get("net-sales.html")!.content;
+    expect(createHash("sha256").update(saved).digest("hex")).toBe(result.artifact.sha256);
+    expect(saved).not.toContain("preview-only");
+  }, 240_000);
 });

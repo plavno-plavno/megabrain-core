@@ -1,4 +1,4 @@
-import type { SpaceFile } from "@megabrain/contracts";
+import type { FileEncoding, SpaceFile } from "@megabrain/contracts";
 
 /** File operation error with a protocol code (`not_found`, `forbidden`, …) — sent to the client in `error`. */
 export class FilesError extends Error {
@@ -30,8 +30,12 @@ export interface FilesPort {
   downloadUrl(tenant: string, userId: string, path: string, spaceId?: string): Promise<{ url: string; expiresAt: string }>;
   /** Delete file along with extracted text; previous versions remain in storage. */
   deleteFile(tenant: string, userId: string, path: string, spaceId?: string): Promise<void>;
-  /** Write a space text file (creates a new version). */
-  writeFile?(tenant: string, userId: string, req: { path: string; content: string; mediaType?: string; spaceId?: string }): Promise<SpaceFile>;
+  /** Write a space text or binary (base64) file (creates a new version). */
+  writeFile?(
+    tenant: string,
+    userId: string,
+    req: { path: string; content: string; encoding?: FileEncoding; mediaType?: string; spaceId?: string; expectedSha256?: string },
+  ): Promise<SpaceFile>;
   /** Pin or unpin an artifact in the space. */
   pinArtifact?(tenant: string, userId: string, req: { spaceId: string; artifactId: string; pinned: boolean; tags?: string[] }): Promise<PinArtifactResult>;
 }
@@ -89,12 +93,15 @@ export class SpaceFiles implements FilesPort {
     const text = await res.text();
     const json = text ? (JSON.parse(text) as unknown) : null;
     if (!res.ok) {
-      const err = json as { code?: string; message?: string } | null;
+      const err = json as { code?: string; message?: string; currentSha256?: string } | null;
       const msg = err?.message ?? `HTTP ${res.status}`;
       if (res.status === 404) throw new FilesError("not_found", msg);
       if (res.status === 403) throw new FilesError("forbidden", msg);
       if (res.status === 400) throw new FilesError("invalid_message", msg);
-      if (res.status === 409 || res.status === 413) throw new FilesError("conflict", `${err?.code ?? "conflict"}: ${msg}`);
+      if (res.status === 409 || res.status === 413) {
+        const suffix = err?.currentSha256 ? ` (currentSha256=${err.currentSha256})` : "";
+        throw new FilesError("conflict", `${err?.code ?? "conflict"}: ${msg}${suffix}`);
+      }
       throw new FilesError("unavailable", `space: ${msg}`);
     }
     return json as T;
@@ -105,7 +112,7 @@ export class SpaceFiles implements FilesPort {
     const r = await this.call<{ entries: SpaceFile[] }>(tenant, userId, "GET", `/v1/files?prefix=${encodeURIComponent(prefix ?? "")}`, undefined, spaceId);
     return r.entries
       .filter((e) => USER_SECTIONS.some((s) => e.path.startsWith(s)))
-      .map((e) => ({ path: e.path, size: e.size, mediaType: e.mediaType, createdAt: e.createdAt, author: e.author }));
+      .map(toSpaceFile);
   }
 
   async beginUpload(tenant: string, userId: string, req: { requestId: string; name: string; size: number; spaceId?: string }) {
@@ -142,7 +149,7 @@ export class SpaceFiles implements FilesPort {
       // Extracted text sits nearby in the internal section: `space.read` returns it instead of binary content.
       await this.call(tenant, userId, "POST", "/v1/files/write", { path: `.derived/${e.path}.txt`, content: req.text, mediaType: "text/plain", sources: [e.path] }, req.spaceId);
     }
-    return { path: e.path, size: e.size, mediaType: e.mediaType, createdAt: e.createdAt, author: e.author };
+    return toSpaceFile(e);
   }
 
   async downloadUrl(tenant: string, userId: string, path: string, spaceId?: string) {
@@ -162,7 +169,7 @@ export class SpaceFiles implements FilesPort {
   async writeFile(
     tenant: string,
     userId: string,
-    req: { path: string; content: string; mediaType?: string; spaceId?: string },
+    req: { path: string; content: string; encoding?: FileEncoding; mediaType?: string; spaceId?: string; expectedSha256?: string },
   ): Promise<SpaceFile> {
     if (!USER_SECTIONS.some((s) => req.path.startsWith(s))) {
       throw new FilesError("invalid_message", "path must start with inbox/, docs/ or artifacts/");
@@ -172,10 +179,17 @@ export class SpaceFiles implements FilesPort {
       userId,
       "POST",
       "/v1/files/write",
-      { path: req.path, content: req.content, ...(req.mediaType ? { mediaType: req.mediaType } : {}), sources: [] },
+      {
+        path: req.path,
+        content: req.content,
+        ...(req.encoding ? { encoding: req.encoding } : {}),
+        ...(req.mediaType ? { mediaType: req.mediaType } : {}),
+        ...(req.expectedSha256 ? { expectedSha256: req.expectedSha256 } : {}),
+        sources: [],
+      },
       req.spaceId,
     );
-    return { path: e.path, size: e.size, mediaType: e.mediaType, createdAt: e.createdAt, author: e.author };
+    return toSpaceFile(e);
   }
 
   async pinArtifact(tenant: string, userId: string, req: { spaceId: string; artifactId: string; pinned: boolean; tags?: string[] }): Promise<PinArtifactResult> {
@@ -189,4 +203,15 @@ export class SpaceFiles implements FilesPort {
     );
     return { artifactId: r.id, pinned: r.pinned, pinnedBy: r.pinnedBy, pinnedAt: r.pinnedAt, tags: r.tags };
   }
+}
+
+function toSpaceFile(e: SpaceFile): SpaceFile {
+  return {
+    path: e.path,
+    size: e.size,
+    mediaType: e.mediaType,
+    ...(e.sha256 ? { sha256: e.sha256 } : {}),
+    createdAt: e.createdAt,
+    author: e.author,
+  };
 }

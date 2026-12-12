@@ -1,4 +1,5 @@
 import { ApplicationFailure, Context } from "@temporalio/activity";
+import type { HarnessEngine, HarnessEngines } from "@megabrain/contracts/cortex";
 import type { AuthorAttribution } from "@megabrain/contracts";
 import { ModelError, type ModelPort, type ModelRequest, type ModelResponse } from "./port.js";
 
@@ -18,12 +19,16 @@ export interface DeltaSink {
 
 export interface CallModelInput {
   readonly request: ModelRequest;
+  /** Agent turns only. Evaluations and other one-shot requests use the model directly. */
+  readonly agentId?: string;
+  readonly engine?: HarnessEngine;
   /** Target to stream chunks to; omitted for non-streaming calls (farm agents, evaluations). */
   readonly stream?: { readonly key: string; readonly responseId: string; readonly meta?: StreamMeta };
 }
 
 export interface ModelActivityDeps {
   readonly port: ModelPort;
+  readonly engines?: (signal: AbortSignal) => Promise<HarnessEngines>;
   readonly sink?: DeltaSink;
   /** At most one heartbeat per this interval, in ms. */
   readonly heartbeatEveryMs?: number;
@@ -38,7 +43,7 @@ export const MODEL_ERROR_TYPE = "ModelError";
 export function createModelActivities(deps: ModelActivityDeps) {
   const every = deps.heartbeatEveryMs ?? 1_000;
   return {
-    async callModel(input: CallModelInput): Promise<ModelResponse> {
+    async callModel(input: CallModelInput): Promise<ModelResponse & { engine?: HarnessEngine }> {
       const ctx = Context.current();
       const { stream } = input;
       if (stream && deps.sink && ctx.info.attempt > 1) {
@@ -54,7 +59,13 @@ export function createModelActivities(deps: ModelActivityDeps) {
         }
       };
       try {
-        return await deps.port.call(input.request, {
+        let engine = input.engine;
+        if (!engine && input.agentId && deps.engines) {
+          const config = await deps.engines(ctx.cancellationSignal);
+          const id = input.agentId;
+          engine = (id === "harness" || id === "page-builder" ? config.overrides[id] : undefined) ?? config.defaultEngine;
+        }
+        const hooks = {
           signal: ctx.cancellationSignal,
           onProgress: beat,
           ...(stream && deps.sink
@@ -65,7 +76,13 @@ export function createModelActivities(deps: ModelActivityDeps) {
                     : deps.sink?.delta(stream.key, stream.responseId, text),
               }
             : {}),
-        });
+        };
+        if (engine === "deepseek") {
+          const { deepseekStep } = await import("./deepseek-harness.js");
+          return { ...await deepseekStep(deps.port, input.request, hooks), engine };
+        }
+        const response = await deps.port.call(input.request, hooks);
+        return engine ? { ...response, engine } : response;
       } catch (e) {
         if (e instanceof ModelError) {
           throw ApplicationFailure.create({

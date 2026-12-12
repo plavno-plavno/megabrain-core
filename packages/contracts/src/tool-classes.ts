@@ -36,6 +36,9 @@ export const PAGE_SYSTEM_TOOL_KEYS = [
 const REGISTRY_QUEUES: Readonly<Record<string, ToolQueue>> = {
   "web.fetch": "web-fetch",
   "doc.parse": "docs",
+  "doc.create": "docs",
+  "doc.read": "docs",
+  "doc.edit": "docs",
   "space.read": "space",
   "space.save_artifact": "space",
   "space.delete": "space",

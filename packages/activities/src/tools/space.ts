@@ -2,6 +2,8 @@ import type { PermissionCache } from "@megabrain/auth";
 import { z } from "zod";
 import { ToolError, type ToolHandler } from "./types.js";
 
+const DEFAULT_MAX_BINARY_DOWNLOAD_BYTES = 15 * 1024 * 1024;
+
 /**
  * Space service client for activities: calls use the authorization token of the run on whose behalf
  * the tool operates (spec `user-space`, "Access only via Space service"): Space itself checks permissions.
@@ -10,11 +12,12 @@ export class SpaceClient {
   constructor(
     private readonly baseUrl: string,
     private readonly permissions: Pick<PermissionCache, "get">,
+    private readonly fetchImpl: typeof fetch = fetch,
   ) {}
 
   async call<T>(runId: string, method: string, path: string, body?: unknown): Promise<T> {
     const { token } = await this.permissions.get(runId);
-    const res = await fetch(`${this.baseUrl}${path}`, {
+    const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
       method,
       headers: { authorization: `Bearer ${token}`, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -24,10 +27,46 @@ export class SpaceClient {
     const json = text ? (JSON.parse(text) as unknown) : null;
     if (res.status >= 500) throw new Error(`space ${method} ${path}: HTTP ${res.status}`);
     if (!res.ok) {
-      const err = json as { code?: string; message?: string } | null;
-      throw new ToolError(err?.code ?? "space_error", err?.message ?? `HTTP ${res.status}`);
+      const err = json as { code?: string; message?: string; currentSha256?: string } | null;
+      const baseMsg = err?.message ?? `HTTP ${res.status}`;
+      const suffix = err?.currentSha256 ? ` (currentSha256=${err.currentSha256})` : "";
+      throw new ToolError(err?.code ?? "space_error", `${baseMsg}${suffix}`);
     }
     return json as T;
+  }
+
+  /**
+   * Downloads raw binary bytes for a Space file via `POST /v1/files/download-url` (preserving Space grants and RBAC).
+   * Enforces http(s) URL scheme, 30s timeout (+ optional caller signal), and a hard byte cap (default 15 MiB).
+   */
+  async downloadBinary(
+    runId: string,
+    path: string,
+    opts: { versionId?: string; maxBytes?: number; signal?: AbortSignal } = {},
+  ): Promise<Uint8Array> {
+    const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BINARY_DOWNLOAD_BYTES;
+    const { url } = await this.call<{ url: string; expiresAt: string }>(runId, "POST", "/v1/files/download-url", {
+      path,
+      ...(opts.versionId ? { versionId: opts.versionId } : {}),
+    });
+    if (!/^https?:\/\//i.test(url)) {
+      throw new ToolError("download_failed", "unexpected Space download URL scheme");
+    }
+    const timeout = AbortSignal.timeout(30_000);
+    const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
+    const res = await this.fetchImpl(url, { signal });
+    if (!res.ok) {
+      throw new ToolError("download_failed", `failed to download file from Space (HTTP ${res.status})`);
+    }
+    const contentLength = Number(res.headers.get("content-length") ?? 0);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      throw new ToolError("too_large", `file exceeds maximum download size (${maxBytes} bytes)`);
+    }
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      throw new ToolError("too_large", `file exceeds maximum download size (${maxBytes} bytes)`);
+    }
+    return bytes;
   }
 }
 

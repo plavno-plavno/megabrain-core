@@ -1,0 +1,44 @@
+[
+  {
+    "name": "Суммы после возвратов, срез за II квартал и детализация заказа",
+    "steps": [
+      {"action":"assert","selector":"#count","expect":{"textContains":"65"}},
+      {"action":"assert","selector":"#net","expect":{"textContains":"875 600 ₽"},"timeoutMs":750},
+      {"action":"assert","selector":"#avg","expect":{"textContains":"13 471 ₽"}},
+      {"action":"assert","selector":"#refund","expect":{"textContains":"19 500 ₽"}},
+      {"action":"select","selector":"#period","value":"2"},
+      {"action":"select","selector":"#region","value":"Север"},
+      {"action":"select","selector":"#channel","value":"Онлайн"},
+      {"action":"assert","selector":"tbody tr","expect":{"count":5}},
+      {"action":"assert","selector":"#net","expect":{"textContains":"73 000 ₽"}},
+      {"action":"assert","selector":"#avg","expect":{"textContains":"14 600 ₽"}},
+      {"action":"assert","selector":"#refund","expect":{"textContains":"1 500 ₽"}},
+      {"action":"assert","selector":".bar","expect":{"count":3}},
+      {"action":"assert","selector":"#month-5","expect":{"textContains":"19 200 ₽"}},
+      {"action":"click","selector":"tbody tr:first-child button"},
+      {"action":"assert","selector":"#detail","expect":{"textContains":"20 700 ₽ − 1 500 ₽ = 19 200 ₽"}},
+      {"action":"click","selector":"#sort"},
+      {"action":"assert","selector":"tbody tr:first-child","expect":{"textContains":"№1043"}},
+      {"action":"click","selector":"#reset"},
+      {"action":"assert","selector":"#detail","expect":{"count":0}},
+      {"action":"assert","selector":"tbody tr","expect":{"count":65}}
+    ]
+  },
+  {
+    "name": "Смартфон, поиск без совпадений, восстановление и смена ширины",
+    "viewport":{"name":"mobile","width":375,"height":812,"mobile":true},
+    "steps":[
+      {"action":"type","selector":"#client","text":"несуществующий клиент"},
+      {"action":"assert","selector":"#empty","expect":{"textContains":"Нет заказов"}},
+      {"action":"assert","selector":"#avg","expect":{"textContains":"0 ₽"}},
+      {"action":"assert","selector":"tbody tr","expect":{"count":0}},
+      {"action":"type","selector":"#client","text":"аТлАс"},
+      {"action":"assert","selector":"tbody tr:first-child","expect":{"textContains":"Атлас"}},
+      {"action":"resize","width":832,"height":900,"mobile":false},
+      {"action":"assert","selector":"tbody tr:first-child","expect":{"textContains":"Атлас"}},
+      {"action":"click","selector":"#reset"},
+      {"action":"assert","selector":"#net","expect":{"textContains":"875 600 ₽"}},
+      {"action":"assert","selector":"tbody tr:first-child","expect":{"textContains":"№1072"}}
+    ]
+  }
+]

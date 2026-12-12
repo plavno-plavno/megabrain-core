@@ -7,6 +7,7 @@ import {
   DEFAULT_MAX_ITERATIONS,
   MAX_MAX_ITERATIONS,
   MIN_MAX_ITERATIONS,
+  type BehaveScenario,
   type PageDeliveryStatus,
   type PageKind,
   type ReviewGateVerdict,
@@ -32,6 +33,7 @@ export interface CheckGateRecord {
 export interface BehaveGateRecord {
   readonly hash: string;
   readonly pass: boolean;
+  readonly verifiedInteraction?: boolean;
   readonly scenarios: number;
   readonly failed: number;
 }
@@ -62,8 +64,26 @@ export function isReviewPassing(verdict: {
   readonly overall: number;
   readonly minScore: number;
   readonly kindChecksPassed: boolean;
+  readonly briefSatisfied: boolean;
+  readonly decision: ReviewGateVerdict["decision"];
 }): boolean {
-  return verdict.overall >= 4 && verdict.minScore >= 3 && verdict.kindChecksPassed;
+  return verdict.decision === "accept" && verdict.briefSatisfied && verdict.kindChecksPassed &&
+    verdict.overall >= 4 && verdict.minScore >= 3;
+}
+
+/** Initial-state assertions may supplement, but cannot replace, a verified interaction. */
+export function hasBehaviorEvidence(scenarios: readonly BehaveScenario[]): boolean {
+  return scenarios.some(({ steps }) => {
+    let acted = false;
+    return steps.some((step) => {
+      if (["click", "type", "select", "hover", "press", "scroll"].includes(step.action)) acted = true;
+      if (!acted || step.action !== "assert" || !step.selector?.trim() || !step.expect) return false;
+      const { visible, hidden, textContains, count, attr } = step.expect;
+      return visible === true || hidden === true || Boolean(textContains?.trim()) ||
+        (typeof count === "number" && Number.isInteger(count) && count >= 0) ||
+        Boolean(attr?.name?.trim() && typeof attr.value === "string");
+    });
+  });
 }
 
 export class SandboxGateMachine {
@@ -121,7 +141,7 @@ export class SandboxGateMachine {
       return {
         allowed: false,
         code: "MAX_ITERATIONS_EXCEEDED",
-        message: `build iteration budget exhausted (${this._iterations}/${this._maxIterations}); pass force:true to /snapshot for best_effort delivery or abort`,
+        message: `build iteration budget exhausted (${this._iterations}/${this._maxIterations}); only verified pages can be published`,
       };
     }
     return { allowed: true };
@@ -133,26 +153,30 @@ export class SandboxGateMachine {
     return this._iterations;
   }
 
-  /** Records a successful build and invalidates any previous build's gates. */
+  /** A source edit or failed build must never leave an older checked bundle publishable. */
+  invalidateBuild(): void {
+    this._build = undefined;
+    this._check = undefined;
+    this._behave = undefined;
+    this._review = undefined;
+  }
+
   recordBuildSuccess(record: BuildGateRecord): void {
+    this.invalidateBuild();
     this._build = record;
-    if (this._check?.hash !== record.hash) this._check = undefined;
-    if (this._behave?.hash !== record.hash) this._behave = undefined;
-    if (this._review?.buildHash !== record.hash) this._review = undefined;
   }
 
   recordBuildFailure(): void {
-    // Keep previous successful build intact for optional force:true best_effort?
-    // Wait: spec says "либо публикует лучший собранный вариант через force:true".
-    // Keeping _build intact if a prior good build exists lets force:true still publish it if needed,
-    // while gates remain bound to _build.hash! If no prior build exists, _build stays undefined.
+    this.invalidateBuild();
   }
 
   recordCheck(record: CheckGateRecord): void {
+    this._review = undefined;
     this._check = record;
   }
 
   recordBehave(record: BehaveGateRecord): void {
+    this._review = undefined;
     this._behave = record;
   }
 
@@ -181,34 +205,33 @@ export class SandboxGateMachine {
     const hash = this._build.hash;
     const effectiveKind = opts.kind ?? this._check?.kind;
     const checkMatches = this._check?.hash === hash;
-    const checkPassed = Boolean(checkMatches && this._check?.pass);
+    const checkPassed = Boolean(checkMatches && this._check?.pass && this._check.errors === 0 &&
+      (!opts.kind || !this._check.kind || this._check.kind === opts.kind));
 
     const interactiveControls = checkMatches ? (this._check?.interactiveControls ?? 0) : 0;
     const behaveRequired =
       interactiveControls > 0 || (effectiveKind !== undefined && BEHAVE_REQUIRED_KINDS.has(effectiveKind));
     const behaveMatches = this._behave?.hash === hash;
-    const behavePassed = !behaveRequired || Boolean(behaveMatches && this._behave?.pass);
+    const behavePassed = behaveMatches
+      ? Boolean(this._behave?.pass && this._behave.scenarios > 0 && this._behave.failed === 0 &&
+          (!behaveRequired || this._behave.verifiedInteraction === true))
+      : !behaveRequired;
 
     const reviewMatches = this._review?.buildHash === hash;
-    const reviewPassed = Boolean(
-      reviewMatches &&
-        this._review &&
-        this._review.pass &&
-        isReviewPassing({
-          overall: this._review.overall,
-          minScore: this._review.minScore,
-          kindChecksPassed: this._review.kindChecksPassed,
-        }),
-    );
+    const reviewPassed = Boolean(reviewMatches && this._review && isReviewPassing(this._review));
 
-    const missing: ("check" | "behave" | "review")[] = [];
+    const missing: SnapshotGateEvaluation["missing"][number][] = [];
     const reasons: string[] = [];
 
+    if (this._build.typeErrors.length > 0) {
+      missing.push("build");
+      reasons.push(`TypeScript failed: ${this._build.typeErrors[0]}`);
+    }
     if (!checkPassed) {
       missing.push("check");
       reasons.push(checkMatches ? `check failed (${this._check?.errors ?? 0} error(s))` : "check not run for current buildHash");
     }
-    if (behaveRequired && !behavePassed) {
+    if (!behavePassed) {
       missing.push("behave");
       reasons.push(
         behaveMatches
@@ -220,7 +243,7 @@ export class SandboxGateMachine {
       missing.push("review");
       reasons.push(
         reviewMatches && this._review
-          ? `visual review failed (overall=${this._review.overall}, minScore=${this._review.minScore}, kindChecksPassed=${this._review.kindChecksPassed})`
+          ? `review requires ${this._review.decision}: ${this._review.issues?.[0] ?? "inspect page.review"}`
           : "trusted visual review verdict missing for current buildHash",
       );
     }
@@ -240,7 +263,10 @@ export class SandboxGateMachine {
       };
     }
 
-    if (opts.force) {
+    // An exhausted budget can waive only a cosmetic refinement explicitly identified by the reviewer.
+    if (opts.force && this._iterations >= this.maxIterations && missing.length === 1 && missing[0] === "review" &&
+        reviewMatches && this._review?.decision === "refine" && this._review.briefSatisfied &&
+        this._review.kindChecksPassed && this._review.minScore >= 3) {
       return {
         allowed: true,
         status: "best_effort",

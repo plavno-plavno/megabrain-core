@@ -3,6 +3,28 @@ export { htmlToText } from "./html-text.js";
 export { BlockedAddressError, guardedLookup, isInternalAddress } from "./net-guard.js";
 export { blobDocumentSource, docParseTool, DocParseInput, type DocParseResult, type DocumentBytes, type DocumentSource } from "./doc-parse.js";
 export {
+  parseVlmQaResponse,
+  runDocVisualQa,
+  type DocVisualQaOptions,
+  type DocVisualQaResult,
+  type ExecFileRunner,
+} from "./doc-visual-qa.js";
+export {
+  docCreateTool,
+  docEditTool,
+  docReadTool,
+  docTools,
+  DocCreateInput,
+  DocEditInput,
+  DocReadInput,
+  validateDocStructure,
+  type DocArtifactOutput,
+  type DocCreateResult,
+  type DocEditResult,
+  type DocReadResult,
+  type DocToolsOptions,
+} from "./doc-tools.js";
+export {
   detectImageMediaType,
   imageAnalyzeTool,
   ImageAnalyzeInput,

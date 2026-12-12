@@ -7,7 +7,7 @@ export const DEVICE_REVOKED_CHANNEL = "mb:device-revoked";
 export const SPACE_REVOKED_CHANNEL = "mb:space-revoked";
 
 export interface SpaceRevocationMessage {
-  readonly kind: "member_removed" | "member_role_changed" | "roster_changed" | "archived";
+  readonly kind: "member_removed" | "member_role_changed" | "roster_changed" | "archived" | "user_disabled";
   readonly tenant: string;
   readonly spaceId: string;
   readonly userId?: string;

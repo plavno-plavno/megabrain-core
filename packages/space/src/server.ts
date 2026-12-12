@@ -8,6 +8,8 @@ import {
   CreateUploadRequest,
   DownloadUrlRequest,
   HARNESS_AGENT_ID,
+  isValidBase64,
+  MAX_BINARY_PAYLOAD_BYTES,
   PinArtifactRequest,
   PinArtifactResponse,
   ReadFileRequest,
@@ -15,11 +17,14 @@ import {
   SpacePath,
   SpaceSummaryResponse,
   WriteFileRequest,
+  type FileEncoding,
   type FileEntry,
   type SpaceRole,
 } from "@megabrain/contracts";
 import type { TokenVerifier } from "@megabrain/auth";
+import type { WorkspaceSearchStore } from "@megabrain/stream";
 import { toSpaceId, type ObjectStore, type SpaceDb } from "./store.js";
+import { extractSearchText, MAX_INDEX_TEXT_BYTES, truncateUtf8Bytes } from "./text-extract.js";
 
 /** Caller identity: space, user, role, and (for a run) run and agent IDs. */
 export interface Caller {
@@ -41,6 +46,7 @@ export interface SpaceServerOptions {
   readonly uploadTtlSec?: number;
   readonly downloadTtlSec?: number;
   readonly now?: () => Date;
+  readonly search?: WorkspaceSearchStore;
 }
 
 class HttpError extends Error {
@@ -48,9 +54,32 @@ class HttpError extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
+    readonly extra?: Record<string, unknown>,
   ) {
     super(message);
   }
+}
+
+function decodePayload(content: string, encoding: FileEncoding): Buffer {
+  if (encoding === "base64") {
+    if (!isValidBase64(content)) {
+      throw new HttpError(400, "invalid_request", "content must be valid base64");
+    }
+    const buf = Buffer.from(content, "base64");
+    if (buf.byteLength > MAX_BINARY_PAYLOAD_BYTES) {
+      throw new HttpError(400, "invalid_request", "decoded base64 payload exceeds 10 MiB limit");
+    }
+    return buf;
+  }
+  const buf = Buffer.from(content, "utf8");
+  if (buf.byteLength > MAX_BINARY_PAYLOAD_BYTES) {
+    throw new HttpError(400, "invalid_request", "utf8 payload exceeds 10 MiB limit");
+  }
+  return buf;
+}
+
+function isDocxFile(path: string, mediaType: string): boolean {
+  return path.toLowerCase().endsWith(".docx") || mediaType.toLowerCase().includes("wordprocessingml");
 }
 
 const notFound = () => new HttpError(404, "not_found", "not found");
@@ -90,6 +119,37 @@ function runFolder(c: Caller): string {
 const canMemberRead = (c: Caller): boolean => c.role === "owner" || c.role === "editor" || c.role === "viewer";
 const canMemberWrite = (c: Caller): boolean => c.role === "owner" || c.role === "editor";
 
+const DERIVED_PATH_RE = /^\.derived\/(.+)\.txt$/;
+
+function isIndexableFilePath(path: string): boolean {
+  return path.startsWith("inbox/") || path.startsWith("docs/") || path.startsWith("artifacts/");
+}
+
+function fileTitleFromPath(path: string): string {
+  const slash = path.lastIndexOf("/");
+  return slash >= 0 ? path.slice(slash + 1) : path;
+}
+
+function pairedReportCandidate(path: string): string | null {
+  return /\.html?$/i.test(path) ? path.replace(/\.html?$/i, ".report.json") : null;
+}
+
+function pairedHtmlCandidate(path: string): string | null {
+  return /\.report\.json$/i.test(path) ? path.replace(/\.report\.json$/i, ".html") : null;
+}
+
+function rawSharedSpaceId(scope: string): string | null {
+  return scope.startsWith("shared:") ? scope.slice("shared:".length) : null;
+}
+
+async function indexBestEffort(op: () => Promise<void>): Promise<void> {
+  try {
+    await op();
+  } catch (err) {
+    console.warn("[space] workspace search index update failed:", err instanceof Error ? err.message : String(err));
+  }
+}
+
 /**
  * Space service (`user-space` spec; API — `docs/api/space.md`). Every call checks both the capability token
  * and current grants in the database; foreign resources return 404 to avoid leaking their existence.
@@ -97,11 +157,11 @@ const canMemberWrite = (c: Caller): boolean => c.role === "owner" || c.role === 
 export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
   const { db, objects } = opts;
   const now = opts.now ?? (() => new Date());
-  // 16 MiB bodyLimit gives headroom for JSON-escaped 10 MiB single-file HTML artifacts.
-  const app = Fastify({ logger: false, bodyLimit: 16 * 1024 * 1024 });
+  // 20 MiB bodyLimit gives headroom for JSON-enveloped base64 payloads up to 14M chars (~10 MiB binary).
+  const app = Fastify({ logger: false, bodyLimit: 20 * 1024 * 1024 });
 
   app.setErrorHandler((e, _req, reply) => {
-    if (e instanceof HttpError) return reply.code(e.status).send({ code: e.code, message: e.message });
+    if (e instanceof HttpError) return reply.code(e.status).send({ code: e.code, message: e.message, ...(e.extra ?? {}) });
     if ((e as { validation?: unknown }).validation || (e as { name?: string }).name === "ZodError") {
       return reply.code(400).send({ code: "invalid_request", message: (e as Error).message });
     }
@@ -165,6 +225,9 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
 
   const currentFile = async (q: pg.PoolClient, path: string): Promise<FileRow | undefined> =>
     (await q.query<FileRow>("SELECT * FROM files WHERE path = $1 AND current AND deleted_at IS NULL", [path])).rows[0];
+
+  const artifactTitleForFile = async (q: pg.PoolClient, fileId: string): Promise<string | undefined> =>
+    (await q.query<{ title: string }>("SELECT title FROM artifacts WHERE file_id = $1 ORDER BY created_at DESC LIMIT 1", [fileId])).rows[0]?.title;
 
   const checkQuota = async (q: pg.PoolClient, addBytes: number): Promise<void> => {
     const s = (await q.query<{ quota_bytes: string; quota_files: number }>("SELECT quota_bytes, quota_files FROM spaces")).rows[0];
@@ -254,7 +317,8 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
     });
   });
 
-  const isTextual = (mediaType: string): boolean => /^text\/|json|xml|csv|markdown|yaml/i.test(mediaType);
+  const isTextual = (mediaType: string): boolean =>
+    !/openxmlformats/i.test(mediaType) && /^text\/|json|(?:\/|\+)xml\b|csv|markdown|yaml/i.test(mediaType);
 
   app.post("/v1/files/read", async (req) => {
     const c = await caller(req);
@@ -276,15 +340,170 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
     return { path: row.path, text: text.slice(b.offset, b.offset + length), offset: b.offset, total: text.length, truncated: b.offset + length < text.length, untrusted: true as const };
   });
 
+  /** Best-effort sync of `.derived/{path}.txt` after writing a `.docx` so `POST /v1/files/read` never serves stale text. */
+  const syncDocxDerivedText = async (c: Caller, path: string, plainText: string): Promise<void> => {
+    const derivedPath = `.derived/${path}.txt`;
+    await indexBestEffort(async () => {
+      const trimmed = plainText.trim();
+      if (trimmed.length > 0) {
+        const put = await objects.put(objects.key(c.tenant, c.spaceId, derivedPath), trimmed, "text/plain; charset=utf-8");
+        await db.as(c.tenant, c.spaceId, async (q) => {
+          await storeFile(q, c, derivedPath, {
+            ...put,
+            mediaType: "text/plain; charset=utf-8",
+            authorUser: c.user,
+            authorAgent: c.agentId,
+            authorRun: c.runId,
+            sources: [path],
+          });
+        });
+      } else {
+        const removed = await db.as(c.tenant, c.spaceId, async (q) => {
+          const r = await q.query("UPDATE files SET deleted_at = now() WHERE path = $1 AND current AND deleted_at IS NULL", [derivedPath]);
+          return (r.rowCount ?? 0) > 0;
+        });
+        if (removed) {
+          await objects.remove(objects.key(c.tenant, c.spaceId, derivedPath));
+        }
+      }
+    });
+  };
+
   app.post("/v1/files/write", async (req) => {
     const c = await caller(req);
     if (!canMemberWrite(c)) throw new HttpError(403, "forbidden", "write requires owner or editor role");
     const b = WriteFileRequest.parse(req.body);
-    return db.as(c.tenant, c.spaceId, async (q) => {
-      await checkQuota(q, Buffer.byteLength(b.content, "utf8"));
-      const put = await objects.put(objects.key(c.tenant, c.spaceId, b.path), b.content, b.mediaType);
-      return toEntry(await storeFile(q, c, b.path, { ...put, mediaType: b.mediaType, authorUser: c.user, authorAgent: c.agentId, authorRun: c.runId, sources: b.sources }));
+    const payload = decodePayload(b.content, b.encoding);
+    const derivedMatch = DERIVED_PATH_RE.exec(b.path);
+    const written = await db.as(c.tenant, c.spaceId, async (q) => {
+      if (b.expectedSha256) {
+        const existing = (
+          await q.query<FileRow>("SELECT * FROM files WHERE path = $1 AND current AND deleted_at IS NULL FOR UPDATE", [b.path])
+        ).rows[0];
+        if (!existing) {
+          throw new HttpError(409, "conflict", "target file does not exist");
+        }
+        if (existing.sha256 !== b.expectedSha256) {
+          throw new HttpError(409, "conflict", "file was modified concurrently", { currentSha256: existing.sha256 });
+        }
+      }
+      await checkQuota(q, payload.byteLength);
+      const put = await objects.put(objects.key(c.tenant, c.spaceId, b.path), payload, b.mediaType);
+      const row = await storeFile(q, c, b.path, { ...put, mediaType: b.mediaType, authorUser: c.user, authorAgent: c.agentId, authorRun: c.runId, sources: b.sources });
+      let origForDerived: { row: FileRow; artifactTitle?: string; reportPath?: string } | undefined;
+      let reportPath: string | undefined;
+      let pairedHtml: { row: FileRow; artifactTitle?: string } | undefined;
+
+      if (opts.search) {
+        if (derivedMatch) {
+          const origPath = derivedMatch[1]!;
+          if (isIndexableFilePath(origPath)) {
+            const orig = await currentFile(q, origPath);
+            if (orig) {
+              const artTitle = await artifactTitleForFile(q, orig.id);
+              const repCand = pairedReportCandidate(orig.path);
+              const repRow = repCand ? await currentFile(q, repCand) : undefined;
+              origForDerived = {
+                row: orig,
+                ...(artTitle ? { artifactTitle: artTitle } : {}),
+                ...(repRow ? { reportPath: repRow.path } : {}),
+              };
+            }
+          }
+        } else if (isIndexableFilePath(b.path)) {
+          const repCand = pairedReportCandidate(b.path);
+          if (repCand && (await currentFile(q, repCand))) {
+            reportPath = repCand;
+          }
+          const htmlCand = pairedHtmlCandidate(b.path);
+          if (htmlCand) {
+            const htmlRow = await currentFile(q, htmlCand);
+            if (htmlRow) {
+              const artTitle = await artifactTitleForFile(q, htmlRow.id);
+              pairedHtml = { row: htmlRow, ...(artTitle ? { artifactTitle: artTitle } : {}) };
+            }
+          }
+        }
+      }
+
+      return { entry: toEntry(row), row, origForDerived, reportPath, pairedHtml };
     });
+
+    let docxExtracted: Awaited<ReturnType<typeof extractSearchText>> | undefined;
+    if (!derivedMatch && isIndexableFilePath(b.path) && isDocxFile(b.path, b.mediaType)) {
+      docxExtracted = await extractSearchText({ path: b.path, mediaType: b.mediaType, bytes: payload });
+      await syncDocxDerivedText(c, b.path, docxExtracted.text);
+    }
+
+    if (opts.search) {
+      const search = opts.search;
+      await indexBestEffort(async () => {
+        if (derivedMatch) {
+          const target = written.origForDerived;
+          if (!target) return;
+          const body = truncateUtf8Bytes(payload.toString("utf8").trim(), MAX_INDEX_TEXT_BYTES).text;
+          await search.upsert({
+            tenant: c.tenant,
+            scope: c.spaceId,
+            entityType: "file",
+            entityId: target.row.path,
+            spaceId: rawSharedSpaceId(c.spaceId),
+            filePath: target.row.path,
+            mediaType: target.row.media_type,
+            reportPath: target.reportPath ?? null,
+            title: target.artifactTitle || fileTitleFromPath(target.row.path),
+            body,
+            authorKind: target.row.author_agent ? "agent" : "user",
+            authorId: target.row.author_agent ?? target.row.author_user,
+            updatedAt: target.row.created_at,
+          });
+          return;
+        }
+        if (isIndexableFilePath(b.path)) {
+          const extracted = docxExtracted ?? (await extractSearchText({ path: b.path, mediaType: b.mediaType, bytes: payload }));
+          await search.upsert({
+            tenant: c.tenant,
+            scope: c.spaceId,
+            entityType: "file",
+            entityId: b.path,
+            spaceId: rawSharedSpaceId(c.spaceId),
+            filePath: b.path,
+            mediaType: b.mediaType,
+            reportPath: written.reportPath ?? null,
+            title: extracted.title || fileTitleFromPath(b.path),
+            body: extracted.text,
+            authorKind: c.agentId ? "agent" : "user",
+            authorId: c.agentId ?? c.user,
+            updatedAt: written.row.created_at,
+          });
+          if (written.pairedHtml) {
+            const htmlRow = written.pairedHtml.row;
+            const htmlBytes = await objects.get(
+              objects.key(c.tenant, c.spaceId, htmlRow.path),
+              htmlRow.version_id === "null" ? undefined : htmlRow.version_id,
+            );
+            const htmlExtracted = await extractSearchText({ path: htmlRow.path, mediaType: htmlRow.media_type, bytes: htmlBytes });
+            await search.upsert({
+              tenant: c.tenant,
+              scope: c.spaceId,
+              entityType: "file",
+              entityId: htmlRow.path,
+              spaceId: rawSharedSpaceId(c.spaceId),
+              filePath: htmlRow.path,
+              mediaType: htmlRow.media_type,
+              reportPath: b.path,
+              title: written.pairedHtml.artifactTitle || htmlExtracted.title || fileTitleFromPath(htmlRow.path),
+              body: htmlExtracted.text,
+              authorKind: htmlRow.author_agent ? "agent" : "user",
+              authorId: htmlRow.author_agent ?? htmlRow.author_user,
+              updatedAt: htmlRow.created_at,
+            });
+          }
+        }
+      });
+    }
+
+    return written.entry;
   });
 
   app.delete<{ Querystring: { path: string } }>("/v1/files", async (req) => {
@@ -296,6 +515,9 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
       if (r.rowCount === 0) throw notFound();
     });
     await objects.remove(objects.key(c.tenant, c.spaceId, path)); // versions remain in the bucket
+    if (opts.search && !path.startsWith(".derived/")) {
+      await indexBestEffort(() => opts.search!.deleteDocument(c.tenant, c.spaceId, "file", path));
+    }
     return { path, deleted: true as const };
   });
 
@@ -335,12 +557,12 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
     const c = await caller(req);
     if (!canMemberWrite(c)) throw new HttpError(403, "forbidden", "upload confirmation requires owner or editor role");
     const b = ConfirmUploadRequest.parse(req.body);
-    return db.as(c.tenant, c.spaceId, async (q) => {
+    const confirmed = await db.as(c.tenant, c.spaceId, async (q) => {
       const up = (await q.query<{ id: string; target_path: string; object_key: string; max_bytes: string; file_id: string | null }>("SELECT * FROM uploads WHERE id = $1 FOR UPDATE", [req.params.uploadId])).rows[0];
       if (!up) throw notFound();
       if (up.file_id) {
         // Repeated confirmation (device response lost, call retried) yields the same catalog entry.
-        return toEntry((await q.query<FileRow>("SELECT * FROM files WHERE id = $1", [up.file_id])).rows[0] as FileRow);
+        return { entry: toEntry((await q.query<FileRow>("SELECT * FROM files WHERE id = $1", [up.file_id])).rows[0] as FileRow), index: undefined };
       }
       const head = await objects.head(up.object_key);
       if (!head) throw new HttpError(409, "upload_mismatch", "the object was not uploaded");
@@ -351,18 +573,66 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
       }
       const row = await storeFile(q, c, up.target_path, { versionId: head.versionId, size: b.size, sha256: sha, mediaType: head.mediaType, authorUser: c.user, authorRun: c.runId, sources: ["device"] });
       await q.query("UPDATE uploads SET file_id = $1 WHERE id = $2", [row.id, up.id]);
-      return toEntry(row);
+      let derivedRow: FileRow | undefined;
+      let reportPath: string | undefined;
+      if (opts.search && isIndexableFilePath(up.target_path)) {
+        derivedRow = await currentFile(q, `.derived/${up.target_path}.txt`);
+        const repCand = pairedReportCandidate(up.target_path);
+        if (repCand && (await currentFile(q, repCand))) reportPath = repCand;
+      }
+      return {
+        entry: toEntry(row),
+        index: { row, bytes, mediaType: head.mediaType, derivedRow, reportPath },
+      };
     });
+
+    if (opts.search && confirmed.index && isIndexableFilePath(confirmed.index.row.path)) {
+      const search = opts.search;
+      const idx = confirmed.index;
+      await indexBestEffort(async () => {
+        let title = fileTitleFromPath(idx.row.path);
+        let body: string;
+        if (idx.derivedRow) {
+          const derivedBytes = await objects.get(
+            objects.key(c.tenant, c.spaceId, idx.derivedRow.path),
+            idx.derivedRow.version_id === "null" ? undefined : idx.derivedRow.version_id,
+          );
+          body = truncateUtf8Bytes(new TextDecoder("utf-8", { fatal: false }).decode(derivedBytes).trim(), MAX_INDEX_TEXT_BYTES).text;
+        } else {
+          const extracted = await extractSearchText({ path: idx.row.path, mediaType: idx.mediaType, bytes: idx.bytes });
+          if (extracted.title) title = extracted.title;
+          body = extracted.text;
+        }
+        await search.upsert({
+          tenant: c.tenant,
+          scope: c.spaceId,
+          entityType: "file",
+          entityId: idx.row.path,
+          spaceId: rawSharedSpaceId(c.spaceId),
+          filePath: idx.row.path,
+          mediaType: idx.mediaType,
+          reportPath: idx.reportPath ?? null,
+          title,
+          body,
+          authorKind: "user",
+          authorId: c.user,
+          updatedAt: idx.row.created_at,
+        });
+      });
+    }
+
+    return confirmed.entry;
   });
 
   app.post("/v1/artifacts", async (req) => {
     const c = await caller(req);
     if (!c.runId || !c.agentId) throw new HttpError(403, "forbidden", "artifacts require an agent or harness run token");
     const b = SaveArtifactRequest.parse(req.body);
+    const payload = decodePayload(b.content, b.encoding);
     const path = runFolder(c) + b.name;
-    return db.as(c.tenant, c.spaceId, async (q) => {
-      await checkQuota(q, Buffer.byteLength(b.content, "utf8"));
-      const put = await objects.put(objects.key(c.tenant, c.spaceId, path), b.content, b.mediaType);
+    const saved = await db.as(c.tenant, c.spaceId, async (q) => {
+      await checkQuota(q, payload.byteLength);
+      const put = await objects.put(objects.key(c.tenant, c.spaceId, path), payload, b.mediaType);
       const file = await storeFile(q, c, path, { ...put, mediaType: b.mediaType, authorUser: c.user, authorAgent: c.agentId, authorRun: c.runId, sources: b.sources });
       const tags = b.tags ?? [];
       const a = (
@@ -371,21 +641,93 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
           [c.tenant, c.spaceId, c.user, file.id, b.mediaType, b.title, b.threadId ?? null, JSON.stringify(tags)],
         )
       ).rows[0] as { id: string; created_at: Date; pinned: boolean; pinned_by: string | null; pinned_at: Date | null; thread_id: string | null; tags: string[] };
+      let reportPath: string | undefined;
+      let pairedHtml: { row: FileRow; artifactTitle?: string } | undefined;
+      if (opts.search) {
+        const repCand = pairedReportCandidate(path);
+        if (repCand && (await currentFile(q, repCand))) reportPath = repCand;
+        const htmlCand = pairedHtmlCandidate(path);
+        if (htmlCand) {
+          const htmlRow = await currentFile(q, htmlCand);
+          if (htmlRow) {
+            const artTitle = await artifactTitleForFile(q, htmlRow.id);
+            pairedHtml = { row: htmlRow, ...(artTitle ? { artifactTitle: artTitle } : {}) };
+          }
+        }
+      }
       return {
-        id: a.id,
-        type: b.mediaType,
-        title: b.title,
-        path,
-        author: toEntry(file).author,
-        sources: b.sources,
-        createdAt: a.created_at.toISOString(),
-        pinned: a.pinned,
-        pinnedBy: a.pinned_by,
-        pinnedAt: a.pinned_at?.toISOString() ?? null,
-        threadId: a.thread_id,
-        tags: a.tags ?? [],
+        card: {
+          id: a.id,
+          type: b.mediaType,
+          title: b.title,
+          path,
+          author: toEntry(file).author,
+          sources: b.sources,
+          createdAt: a.created_at.toISOString(),
+          pinned: a.pinned,
+          pinnedBy: a.pinned_by,
+          pinnedAt: a.pinned_at?.toISOString() ?? null,
+          threadId: a.thread_id,
+          tags: a.tags ?? [],
+        },
+        createdAt: a.created_at,
+        reportPath,
+        pairedHtml,
       };
     });
+
+    let docxExtracted: Awaited<ReturnType<typeof extractSearchText>> | undefined;
+    if (isDocxFile(path, b.mediaType)) {
+      docxExtracted = await extractSearchText({ path, mediaType: b.mediaType, bytes: payload });
+      await syncDocxDerivedText(c, path, docxExtracted.text);
+    }
+
+    if (opts.search) {
+      const search = opts.search;
+      await indexBestEffort(async () => {
+        const extracted = docxExtracted ?? (await extractSearchText({ path, mediaType: b.mediaType, bytes: payload }));
+        await search.upsert({
+          tenant: c.tenant,
+          scope: c.spaceId,
+          entityType: "file",
+          entityId: path,
+          spaceId: rawSharedSpaceId(c.spaceId),
+          filePath: path,
+          mediaType: b.mediaType,
+          reportPath: saved.reportPath ?? null,
+          title: b.title || extracted.title || fileTitleFromPath(path),
+          body: extracted.text,
+          authorKind: "agent",
+          authorId: c.agentId ?? null,
+          updatedAt: saved.createdAt,
+        });
+        if (saved.pairedHtml) {
+          const htmlRow = saved.pairedHtml.row;
+          const htmlBytes = await objects.get(
+            objects.key(c.tenant, c.spaceId, htmlRow.path),
+            htmlRow.version_id === "null" ? undefined : htmlRow.version_id,
+          );
+          const htmlExtracted = await extractSearchText({ path: htmlRow.path, mediaType: htmlRow.media_type, bytes: htmlBytes });
+          await search.upsert({
+            tenant: c.tenant,
+            scope: c.spaceId,
+            entityType: "file",
+            entityId: htmlRow.path,
+            spaceId: rawSharedSpaceId(c.spaceId),
+            filePath: htmlRow.path,
+            mediaType: htmlRow.media_type,
+            reportPath: path,
+            title: saved.pairedHtml.artifactTitle || htmlExtracted.title || fileTitleFromPath(htmlRow.path),
+            body: htmlExtracted.text,
+            authorKind: htmlRow.author_agent ? "agent" : "user",
+            authorId: htmlRow.author_agent ?? htmlRow.author_user,
+            updatedAt: htmlRow.created_at,
+          });
+        }
+      });
+    }
+
+    return saved.card;
   });
 
   app.post<{ Params: { artifactId: string } }>("/v1/artifacts/:artifactId/pin", async (req) => {
@@ -513,7 +855,14 @@ function grantOut(g: { id: string; run_id: string; resource: string; permission:
 }
 
 /** Deletes files from `inbox/` older than the role retention period ("Space Quotas" spec). */
-export async function purgeExpiredInbox(db: SpaceDb, objects: ObjectStore, tenant: string, owner: string, now = new Date()): Promise<string[]> {
+export async function purgeExpiredInbox(
+  db: SpaceDb,
+  objects: ObjectStore,
+  tenant: string,
+  owner: string,
+  now = new Date(),
+  search?: WorkspaceSearchStore,
+): Promise<string[]> {
   const removed = await db.as(tenant, owner, async (q) => {
     const s = (await q.query<{ inbox_retention_days: number }>("SELECT inbox_retention_days FROM spaces")).rows[0];
     if (!s) return [];
@@ -524,6 +873,12 @@ export async function purgeExpiredInbox(db: SpaceDb, objects: ObjectStore, tenan
     );
     return r.rows.map((x) => x.path);
   });
-  for (const p of removed) await objects.remove(objects.key(tenant, owner, p));
+  const scope = toSpaceId(owner);
+  for (const p of removed) {
+    await objects.remove(objects.key(tenant, owner, p));
+    if (search && !p.startsWith(".derived/")) {
+      await indexBestEffort(() => search.deleteDocument(tenant, scope, "file", p));
+    }
+  }
   return removed;
 }

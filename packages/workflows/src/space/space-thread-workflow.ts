@@ -14,6 +14,7 @@ import {
   getExternalWorkflowHandle,
   isCancellation,
   makeContinueAsNewFunc,
+  patched,
   proxyActivities,
   setHandler,
   upsertSearchAttributes,
@@ -108,6 +109,7 @@ const SA_KIND_KEY = defineSearchAttributeKey("kind", SearchAttributeType.KEYWORD
 const SA_SPACE_KEY = defineSearchAttributeKey("space", SearchAttributeType.KEYWORD);
 const SA_STATUS_KEY = defineSearchAttributeKey("status", SearchAttributeType.KEYWORD);
 const INLINE_TRANSCRIPT_BYTES = 256 * 1024;
+const SEARCH_INDEX_PATCH = "search-index-v1";
 
 /** Typed Temporal search attributes for starting `spaceThreadWorkflow`. */
 export function spaceThreadSearchAttributes(tenant: string, spaceId: string, owner: string) {
@@ -407,6 +409,15 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
       archived = true;
       upsertSearchAttributes([{ key: SA_STATUS_KEY, value: "archived" }]);
       await CancellationScope.nonCancellable(async () => {
+        if (patched(SEARCH_INDEX_PATCH)) {
+          await activities
+            .publishStream({
+              streamKey: workflowId,
+              events: [],
+              archiveThread: { tenant: input.tenant, spaceId: input.spaceId, threadId: input.threadId },
+            })
+            .catch(() => undefined);
+        }
         for (const runId of activeRuns.keys()) {
           await getExternalWorkflowHandle(runId)
             .signal(cancelSignal, { reason: cancelled ?? "space archived" })

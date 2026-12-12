@@ -11,7 +11,10 @@ import {
   createStreamActivities,
   createToolActivities,
   deviceTools,
+  docCreateTool,
+  docEditTool,
   docParseTool,
+  docReadTool,
   blobDocumentSource,
   imageAnalyzeTool,
   listAgentsTool,
@@ -52,12 +55,14 @@ import {
 } from "@megabrain/activities";
 import type { WatchQuotas } from "@megabrain/contracts";
 import { CortexClient, PermissionCache, TokenVerifier, type TokenStore } from "@megabrain/auth";
+import { PostgresThreadStateStore, PostgresWorkspaceSearchStore } from "@megabrain/space";
 import {
   DeviceBridge,
   PresenceRegistry,
   RedisStreamPort,
   type SpaceActivityBus,
   type ThreadStatePort,
+  type WorkspaceSearchStore,
 } from "@megabrain/stream";
 import { toolTaskQueue, workflowsPath } from "@megabrain/workflows";
 import { kafkaSender, startAgentEventsRelay } from "./agent-events-relay.js";
@@ -80,6 +85,8 @@ export interface RuntimeConfig {
   readonly mcpConnections: readonly string[];
   /** Space service URL; without it, space tools and attachments are unavailable. */
   readonly spaceUrl?: string;
+  /** PostgreSQL connection URL for Space projections (`thread_index`, `search_documents`). */
+  readonly spaceDbUrl?: string;
   readonly technicalToken?: string;
   /** Workflow queues; tests use separate ones to avoid interfering with other staging workers. */
   readonly harnessTaskQueue?: string;
@@ -114,6 +121,7 @@ export interface RuntimeConfig {
   /** What the process executes; defaults to harness, farm, tools (design: harness, farm, tools, sandbox scale independently). */
   readonly roles?: readonly ("harness" | "farm" | "tools" | "sandbox")[];
   readonly threadState?: ThreadStatePort;
+  readonly workspaceSearch?: WorkspaceSearchStore;
   readonly spaceActivity?: SpaceActivityBus;
   /** Without worker versioning (single-deployment tests). */
   readonly unversioned?: boolean;
@@ -167,6 +175,8 @@ export interface Runtime {
   readonly cortex: CortexClient;
   /** Run authority tokens (shared Redis cache): the gateway reads the harness token for owner files. */
   readonly permissions: PermissionCache;
+  readonly threadState?: ThreadStatePort;
+  readonly workspaceSearch?: WorkspaceSearchStore;
   /** Phone verification code and test notification — driven by cortex events. */
   readonly notifications: {
     sendPhoneCode(tenant: string, userId: string, verificationId: string): Promise<void>;
@@ -282,6 +292,9 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     ...(space
       ? [
           ...spaceTools(space),
+          docCreateTool({ space, visualQa: { resolveVisionModels } }),
+          docReadTool({ space }),
+          docEditTool({ space, visualQa: { resolveVisionModels } }),
           imageAnalyzeTool({ source: spaceImageSource(space), resolveModels: resolveVisionModels }),
           ...pageSandboxTools({ sandbox: sandboxManager, sessions: pageSessions, blobs, space, stream }),
         ]
@@ -333,6 +346,11 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     mailbox: mailboxSender({ ...cfg.mailboxApi }),
   });
 
+  const ownedThreadState = !cfg.threadState && cfg.spaceDbUrl ? new PostgresThreadStateStore(cfg.spaceDbUrl) : undefined;
+  const ownedWorkspaceSearch = !cfg.workspaceSearch && cfg.spaceDbUrl ? new PostgresWorkspaceSearchStore(cfg.spaceDbUrl) : undefined;
+  const threadState = cfg.threadState ?? ownedThreadState;
+  const workspaceSearch = cfg.workspaceSearch ?? ownedWorkspaceSearch;
+
   const systemActivities = {
     ...createRunActivities({
       permissions,
@@ -347,7 +365,8 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
       stream,
       { redis, ...(cfg.agentEventsOutbox ? { key: cfg.agentEventsOutbox } : {}) },
       {
-        ...(cfg.threadState ? { threadState: cfg.threadState } : {}),
+        ...(threadState ? { threadState } : {}),
+        ...(workspaceSearch ? { workspaceSearch } : {}),
         ...(cfg.spaceActivity ? { spaceActivity: cfg.spaceActivity } : {}),
         presence,
         notifyOwner: notifyActivities.notifyOwner,
@@ -390,7 +409,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
   function toolWorkers() {
     return [
       act("system", systemActivities),
-      act("llm", { ...createModelActivities({ port: modelPort, sink: streamDeltaSink(stream) }), ...tools, evaluateWatchCondition: watchActivities.evaluateWatchCondition }),
+      act("llm", { ...createModelActivities({ port: modelPort, engines: (signal) => fetchHarnessEngines(cfg, signal), sink: streamDeltaSink(stream) }), ...tools, evaluateWatchCondition: watchActivities.evaluateWatchCondition }),
       act("mcp", tools),
       act("web-fetch", { ...tools, checkWatchTarget: watchActivities.checkWatchTarget }),
       act("notify", notifyActivities),
@@ -413,6 +432,8 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     redis,
     cortex,
     permissions,
+    ...(threadState ? { threadState } : {}),
+    ...(workspaceSearch ? { workspaceSearch } : {}),
     /** Cortex notification setup event handlers: phone verification code and test notification. */
     notifications: {
       sendPhoneCode: async (tenant: string, userId: string, verificationId: string) => void (await notifyActivities.sendPhoneCode(tenant, userId, verificationId)),
@@ -430,11 +451,27 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
       await relay?.close();
       await sender?.close();
       for (const m of mcp) await m.close();
+      await ownedThreadState?.close();
+      await ownedWorkspaceSearch?.close();
       redis.disconnect();
       await client.connection.close();
       await native.close();
     },
   };
+}
+
+export async function fetchHarnessEngines(cfg: Pick<RuntimeConfig, "cortexUrl" | "cortexToken">, signal: AbortSignal) {
+  const { HarnessEngines } = await import("@megabrain/contracts/cortex");
+  const res = await fetch(`${cfg.cortexUrl}/internal/v1/llm-connections/engines`, {
+    headers: { authorization: `Bearer ${cfg.cortexToken}` },
+    signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
+  });
+  // Older Cortex installations have no engine selection endpoint.
+  if (res.status === 404) return { defaultEngine: "megabrain" as const, overrides: {} };
+  if (!res.ok) throw new ModelError(`cortex harness engines: HTTP ${res.status}`, res.status === 429 || res.status >= 500);
+  const parsed = HarnessEngines.safeParse(await res.json());
+  if (!parsed.success) throw new ModelError("Invalid Cortex harness engine settings", false);
+  return parsed.data;
 }
 
 async function fetchLlmConnections(cfg: RuntimeConfig) {

@@ -1,0 +1,32 @@
+{
+  "name": "@megabrain/docx-kit",
+  "version": "0.1.0",
+  "private": false,
+  "description": "Чистое MIT-ядро работы со структурированными документами Word (.docx): DocBlueprint v1, compileDocx, parseDocx и applyDocPatch",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist/*.js",
+    "dist/*.d.ts",
+    "dist/*.map"
+  ],
+  "dependencies": {
+    "docx": "^9.16.2",
+    "fast-xml-parser": "^5.12.1",
+    "jszip": "^3.10.2",
+    "zod": "^4.6.7"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/plavno-plavno/megabrain-core.git",
+    "directory": "packages/docx-kit"
+  }
+}

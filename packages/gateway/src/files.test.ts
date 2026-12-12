@@ -284,4 +284,83 @@ describe("SpaceFiles", () => {
       },
     ]);
   });
+
+  it("docx-editor: files.write пробрасывает encoding/expectedSha256, возвращает sha256 и маппит 409 conflict без разрыва соединения", async () => {
+    const newSha = "c".repeat(64);
+    const oldSha = "b".repeat(64);
+    const b64 = Buffer.from("PK\x03\x04docx").toString("base64");
+    const calls: unknown[] = [];
+
+    let conflictMode = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      calls.push(init?.body ? JSON.parse(init.body as string) : undefined);
+      if (conflictMode) {
+        return ok({ code: "conflict", message: "file was modified concurrently", currentSha256: newSha }, 409);
+      }
+      return ok({ ...file, path: "docs/memo.docx", sha256: newSha });
+    });
+
+    const sf = new SpaceFiles("http://space", async () => "harness-tok");
+    let closed = false;
+    const sent: ServerMessage[] = [];
+    const deps = {
+      runtime: { sendUserMessage: vi.fn(async () => true) },
+      gatewayId: "gw",
+      files: sf,
+    } as unknown as ConnectionDeps;
+    const conn = new ClientConnection({ send: (m) => sent.push(m), close: () => { closed = true; } }, claims, deps);
+
+    await conn.onMessage(
+      JSON.stringify({
+        type: "files.write",
+        requestId: "req-docx-1",
+        path: "docs/memo.docx",
+        content: b64,
+        encoding: "base64",
+        mediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        expectedSha256: oldSha,
+      }),
+    );
+
+    expect(calls[0]).toEqual({
+      path: "docs/memo.docx",
+      content: b64,
+      encoding: "base64",
+      mediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      expectedSha256: oldSha,
+      sources: [],
+    });
+    expect(sent[0]).toMatchObject({
+      type: "files.written",
+      requestId: "req-docx-1",
+      file: { path: "docs/memo.docx", sha256: newSha },
+    });
+
+    // Now simulate HTTP 409 conflict from Space: connection must stay open and emit error { code: "conflict", ref: requestId }
+    conflictMode = true;
+    await conn.onMessage(
+      JSON.stringify({
+        type: "files.write",
+        requestId: "req-docx-conflict",
+        path: "docs/memo.docx",
+        content: b64,
+        encoding: "base64",
+        expectedSha256: oldSha,
+      }),
+    );
+    expect(closed).toBe(false);
+    expect(sent[1]).toMatchObject({
+      type: "error",
+      code: "conflict",
+      ref: "req-docx-conflict",
+      message: expect.stringContaining(newSha),
+    });
+
+    // Verify list and confirmUpload propagate sha256 too
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(ok({ entries: [{ ...file, sha256: newSha }] }));
+    const listed = await sf.list("acme", "user:2");
+    expect(listed[0]?.sha256).toBe(newSha);
+
+    await conn.dispose();
+  });
 });

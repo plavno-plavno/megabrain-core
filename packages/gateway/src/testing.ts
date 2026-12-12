@@ -5,7 +5,7 @@ import { CortexClient, TokenVerifier } from "@megabrain/auth";
 import type { ServerMessage, ThreadSummary } from "@megabrain/contracts";
 import type { CortexSpaceRole } from "@megabrain/contracts/cortex";
 import { startStub, type RunningStub, type StubConfig } from "@megabrain/cortex-stub";
-import { DeviceBridge, DeviceRevocations, PresenceRegistry, RedisStreamPort, SpacePresenceRegistry, StreamHub } from "@megabrain/stream";
+import { DeviceBridge, DeviceRevocations, PresenceRegistry, RedisStreamPort, SpacePresenceRegistry, StreamHub, type WorkspaceSearchStore } from "@megabrain/stream";
 import type { ApprovalDecisionAck, ApprovalDecisionInput, ConversationResult, RunSnapshot, SpaceThreadSnapshot, ThreadMessageInput } from "@megabrain/workflows";
 import { ApprovalRejectedError, ConversationError, type RuntimePort } from "./runtime-port.js";
 import { CortexSpaceAccess } from "./space-access.js";
@@ -177,7 +177,11 @@ export async function openClient(url: string, token: string): Promise<TestClient
 }
 
 /** Gateway on staging Redis (`MB_REDIS_URL`, default 127.0.0.1:16379) with cortex stub and `FakeRuntime`. */
-export async function startTestGateway(runtime = new FakeRuntime(), stubOverrides?: (c: StubConfig) => void): Promise<TestGateway> {
+export async function startTestGateway(
+  runtime = new FakeRuntime(),
+  stubOverrides?: (c: StubConfig) => void,
+  extraDeps?: { readonly workspaceSearch?: WorkspaceSearchStore },
+): Promise<TestGateway> {
   const url = process.env.MB_REDIS_URL ?? "redis://127.0.0.1:16379";
   const prefix = `test:${randomUUID().slice(0, 8)}:`;
   const redis = new Redis(url);
@@ -185,7 +189,13 @@ export async function startTestGateway(runtime = new FakeRuntime(), stubOverride
   const stream = new RedisStreamPort({ redis, keyPrefix: `${prefix}stream:` });
   const presence = new PresenceRegistry(redis, 60, `${prefix}presence:`);
   const spacePresence = new SpacePresenceRegistry(redis, 60, `${prefix}space-presence:`);
-  const spaceAccess = new CortexSpaceAccess(new CortexClient({ baseUrl: stub.baseUrl, technicalToken: stub.technicalToken }), redis, 60, `${prefix}space-member:`);
+  const spaceAccess = new CortexSpaceAccess(
+    new CortexClient({ baseUrl: stub.baseUrl, technicalToken: stub.technicalToken }),
+    redis,
+    60,
+    `${prefix}space-member:`,
+    `${prefix}user-spaces:`,
+  );
   const bridge = new DeviceBridge(redis, `${prefix}device:`);
   const revocations = new DeviceRevocations(redis, 7200, `${prefix}revoked:`);
   const subscriber = redis.duplicate();
@@ -204,6 +214,7 @@ export async function startTestGateway(runtime = new FakeRuntime(), stubOverride
       presence,
       spacePresence,
       spaceAccess,
+      ...(extraDeps?.workspaceSearch ? { workspaceSearch: extraDeps.workspaceSearch } : {}),
       bridge,
       revocations,
       verifier: new TokenVerifier({ cortexUrl: stub.baseUrl }),

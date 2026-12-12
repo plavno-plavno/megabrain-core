@@ -759,6 +759,12 @@ describe("page-generation: page.progress и tool.finished.artifact.page", () => 
     review: { overall: 4.5, pass: true },
   };
 
+  it("retains scenario results separately from technical diagnostics", () => {
+    const progress = { ...baseProgress, maxIterations: 8, phase: "behavior", plan: { title: "Показатели", sections: ["Продажи"] }, behavior: { passed: 3, total: 5 } };
+    expect(StreamEvent.parse(progress)).toMatchObject(progress);
+    expect(ServerMessage.parse(progress)).toMatchObject(progress);
+  });
+
   it("валидирует page.progress как StreamEvent и ServerMessage с Space-путём и raster data URI", () => {
     expect(StreamEvent.safeParse({ ...baseProgress, thumbnail: "artifacts/page-builder/run-1/thumb.png" }).success).toBe(true);
     expect(ServerMessage.safeParse({ ...baseProgress, thumbnail: "data:image/png;base64,iVBORw0KGgo=" }).success).toBe(true);
@@ -809,5 +815,252 @@ describe("page-generation: page.progress и tool.finished.artifact.page", () => 
       },
     };
     expect(StreamEvent.safeParse(withoutPage).success).toBe(true);
+  });
+});
+
+describe("workspace-search: протокол search.query и search.context", () => {
+  it("search.query: валидирует все поля и границы (query 1..200, limit 1..50, offset >= 0)", () => {
+    const valid = [
+      { type: "search.query", requestId: "s-1", query: "договор" },
+      {
+        type: "search.query",
+        requestId: "s-2",
+        query: "  INV-2026-042  ",
+        types: ["space", "conversation", "personal_message", "thread", "thread_message", "file"],
+        spaceId: "spc_01",
+        limit: 50,
+        offset: 0,
+      },
+      { type: "search.query", requestId: "s-3", query: "a".repeat(200), spaceId: "personal", limit: 1, offset: 40 },
+    ];
+    for (const m of valid) {
+      const res = parseClientMessage(JSON.stringify(m));
+      expect(res.ok, m.requestId).toBe(true);
+      if (res.ok && res.message.type === "search.query") {
+        expect(res.message.query).toBe(m.query.trim());
+      }
+    }
+
+    const invalid = [
+      { type: "search.query", requestId: "bad-1", query: "" },
+      { type: "search.query", requestId: "bad-2", query: "   " },
+      { type: "search.query", requestId: "bad-3", query: "x".repeat(201) },
+      { type: "search.query", requestId: "bad-4", query: "ok", limit: 0 },
+      { type: "search.query", requestId: "bad-5", query: "ok", limit: 51 },
+      { type: "search.query", requestId: "bad-6", query: "ok", offset: -1 },
+      { type: "search.query", requestId: "bad-7", query: "ok", types: [] },
+      { type: "search.query", requestId: "bad-8", query: "ok", types: ["unknown_kind"] },
+    ];
+    for (const m of invalid) {
+      const res = parseClientMessage(JSON.stringify(m));
+      expect(res.ok, m.requestId).toBe(false);
+      if (!res.ok) expect(res.error.code).toBe("invalid_message");
+    }
+  });
+
+  it("search.context: валидирует personal/space scope, radius 1..100 и обязательные идентификаторы", () => {
+    const valid = [
+      { type: "search.context", requestId: "c-1", scope: "personal", conversationId: "conv-1", messageId: "4", radius: 25 },
+      { type: "search.context", requestId: "c-2", scope: "space", spaceId: "spc_01", threadId: "thr_01", messageId: "m-10", seq: 10, radius: 100 },
+      { type: "search.context", requestId: "c-3", scope: "space", spaceId: "spc_01", threadId: "thr_01", messageId: "m-1", radius: 1 },
+    ];
+    for (const m of valid) {
+      expect(parseClientMessage(JSON.stringify(m)), m.requestId).toMatchObject({ ok: true });
+    }
+
+    const invalid = [
+      { type: "search.context", requestId: "c-bad-1", scope: "personal", messageId: "1" },
+      { type: "search.context", requestId: "c-bad-2", scope: "personal", conversationId: "c1", spaceId: "spc_1", messageId: "1" },
+      { type: "search.context", requestId: "c-bad-3", scope: "space", spaceId: "spc_1", messageId: "1" },
+      { type: "search.context", requestId: "c-bad-4", scope: "space", threadId: "thr_1", messageId: "1" },
+      { type: "search.context", requestId: "c-bad-5", scope: "space", spaceId: "spc_1", threadId: "thr_1", conversationId: "c1", messageId: "1" },
+      { type: "search.context", requestId: "c-bad-6", scope: "personal", conversationId: "c1", messageId: "1", radius: 0 },
+      { type: "search.context", requestId: "c-bad-7", scope: "personal", conversationId: "c1", messageId: "1", radius: 101 },
+      { type: "search.context", requestId: "c-bad-8", scope: "personal", conversationId: "c1", messageId: "1", seq: 0 },
+    ];
+    for (const m of invalid) {
+      const res = parseClientMessage(JSON.stringify(m));
+      expect(res.ok, m.requestId).toBe(false);
+      if (!res.ok) expect(res.error.code).toBe("invalid_message");
+    }
+  });
+
+  it("search.results и search.context.result проходят ServerMessage, а .derived/ в filePath отклоняется", () => {
+    const results = {
+      type: "search.results" as const,
+      requestId: "s-1",
+      query: "отчёт",
+      totalByCategory: { spaces: 1, chats: 1, threads: 0, files: 1 },
+      hasMore: false,
+      hits: [
+        {
+          id: "space:spc_01",
+          kind: "space" as const,
+          scope: "space" as const,
+          spaceId: "spc_01",
+          spaceTitle: "Финансы",
+          spaceRole: "owner" as const,
+          title: "Финансы",
+          snippet: "Бюджеты и квартальные отчёты",
+          titleHighlights: [],
+          snippetHighlights: [{ start: 22, end: 28 }],
+          updatedAt: "2026-12-11T10:00:00.000Z",
+          score: 3.5,
+        },
+        {
+          id: "file:shared:spc_01:artifacts/page-builder/run-1/q4.html",
+          kind: "file" as const,
+          scope: "space" as const,
+          spaceId: "spc_01",
+          spaceTitle: "Финансы",
+          spaceRole: "owner" as const,
+          filePath: "artifacts/page-builder/run-1/q4.html",
+          section: "artifacts/" as const,
+          mediaType: "text/html",
+          reportPath: "artifacts/page-builder/run-1/q4.report.json",
+          title: "Отчёт Q4",
+          snippet: "Сводка квартального отчёта за Q4",
+          titleHighlights: [{ start: 0, end: 5 }],
+          snippetHighlights: [{ start: 20, end: 26 }],
+          author: { kind: "agent" as const, id: "page-builder", name: "Конструктор страниц" },
+          updatedAt: "2026-12-11T10:05:00.000Z",
+          score: 2.9,
+        },
+      ],
+    };
+    expect(ServerMessage.safeParse(results).success).toBe(true);
+
+    const derivedBad = {
+      ...results,
+      hits: [{ ...results.hits[1], filePath: ".derived/docs/q4.pdf.txt" }],
+    };
+    expect(ServerMessage.safeParse(derivedBad).success).toBe(false);
+
+    const ctxResult = {
+      type: "search.context.result" as const,
+      requestId: "c-2",
+      scope: "space" as const,
+      spaceId: "spc_01",
+      threadId: "thr_01",
+      focusMessageId: "m-10",
+      messages: [
+        { role: "user" as const, id: "m-9", text: "До", seq: 9 },
+        { role: "user" as const, id: "m-10", text: "Цель", seq: 10 },
+      ],
+      hasOlder: true,
+      hasNewer: false,
+    };
+    expect(ServerMessage.safeParse(ctxResult).success).toBe(true);
+  });
+});
+
+describe("docx-editor: files.write (encoding/expectedSha256), SpaceFile.sha256 и tool.finished.artifact.doc", () => {
+  it("files.write поддерживает base64, expectedSha256 и отклоняет битый base64 или > 10 MiB / > 2M utf8", () => {
+    const b64 = Buffer.from("docx-bytes").toString("base64");
+    const sha = "f".repeat(64);
+    const ok = parseClientMessage(
+      JSON.stringify({
+        type: "files.write",
+        requestId: "fw-1",
+        path: "docs/proposal.docx",
+        content: b64,
+        encoding: "base64",
+        mediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        expectedSha256: sha,
+      }),
+    );
+    expect(ok.ok).toBe(true);
+
+    // Invalid base64
+    expect(
+      parseClientMessage(
+        JSON.stringify({ type: "files.write", requestId: "fw-2", path: "docs/a.docx", content: "not-base64!", encoding: "base64" }),
+      ),
+    ).toMatchObject({ ok: false, error: { code: "invalid_message" } });
+
+    // Decoded > 10 MiB
+    const over10MiB = Buffer.alloc(10_485_761, 0x33).toString("base64");
+    expect(
+      parseClientMessage(
+        JSON.stringify({ type: "files.write", requestId: "fw-3", path: "docs/big.docx", content: over10MiB, encoding: "base64" }),
+      ),
+    ).toMatchObject({ ok: false, error: { code: "invalid_message" } });
+
+    // Default utf8 > 2_000_000 chars rejected
+    expect(
+      parseClientMessage(
+        JSON.stringify({ type: "files.write", requestId: "fw-4", path: "docs/long.md", content: "a".repeat(2_000_001) }),
+      ),
+    ).toMatchObject({ ok: false, error: { code: "invalid_message" } });
+
+    // Invalid expectedSha256
+    expect(
+      parseClientMessage(
+        JSON.stringify({ type: "files.write", requestId: "fw-5", path: "docs/a.md", content: "ok", expectedSha256: "short" }),
+      ),
+    ).toMatchObject({ ok: false, error: { code: "invalid_message" } });
+  });
+
+  it("SpaceFile принимает опциональный sha256, а tool.finished принимает artifact.doc и остаётся обратно совместимым", () => {
+    const written = {
+      type: "files.written" as const,
+      requestId: "fw-1",
+      file: {
+        path: "docs/proposal.docx",
+        size: 1234,
+        mediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        sha256: "0".repeat(64),
+        createdAt: "2026-12-12T10:00:00.000Z",
+        author: { user: "user:42" },
+      },
+    };
+    expect(ServerMessage.safeParse(written).success).toBe(true);
+
+    const withDoc = {
+      type: "tool.finished" as const,
+      cursor: "1700000000005-0",
+      toolCallId: "tc-doc-1",
+      tool: "doc.create@1",
+      outcome: "ok" as const,
+      artifact: {
+        path: "artifacts/harness/run-1/q4-memo.docx",
+        title: "Аналитическая записка Q4",
+        mediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        doc: {
+          pageCount: 3,
+          wordCount: 840,
+          sectionsCount: 4,
+          fidelity: "lossless" as const,
+          visualStatus: "passed" as const,
+        },
+      },
+    };
+    expect(StreamEvent.safeParse(withDoc).success).toBe(true);
+    expect(ServerMessage.safeParse(withDoc).success).toBe(true);
+
+    const withWarnings = {
+      ...withDoc,
+      artifact: {
+        ...withDoc.artifact,
+        doc: {
+          wordCount: 420,
+          sectionsCount: 2,
+          fidelity: "imported" as const,
+          visualStatus: "warnings" as const,
+          visualIssues: ["На странице 2 таблица обрезана по правому краю"],
+        },
+      },
+    };
+    expect(StreamEvent.safeParse(withWarnings).success).toBe(true);
+
+    // Invalid fidelity rejected
+    const badFidelity = {
+      ...withDoc,
+      artifact: {
+        ...withDoc.artifact,
+        doc: { wordCount: 10, sectionsCount: 1, fidelity: "raw" },
+      },
+    };
+    expect(StreamEvent.safeParse(badFidelity).success).toBe(false);
   });
 });

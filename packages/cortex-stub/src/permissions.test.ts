@@ -1,6 +1,14 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { decodeJwt } from "jose";
-import { PAGE_BUILDER_AGENT_ID, PAGE_CREATE_TOOL_KEY, PAGE_SYSTEM_TOOL_KEYS } from "@megabrain/contracts/cortex";
+import {
+  DOC_CREATE_TOOL_KEY,
+  DOC_EDIT_TOOL_KEY,
+  DOC_READ_TOOL_KEY,
+  DOC_TOOL_KEYS,
+  PAGE_BUILDER_AGENT_ID,
+  PAGE_CREATE_TOOL_KEY,
+  PAGE_SYSTEM_TOOL_KEYS,
+} from "@megabrain/contracts/cortex";
 import { startStub, type RunningStub } from "./testing.js";
 
 describe("cortex-stub: systemOnly, автоподключение page.create и делегирование page-builder", () => {
@@ -155,6 +163,98 @@ describe("cortex-stub: systemOnly, автоподключение page.create и
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ type: "agent.resumed", agentId: PAGE_BUILDER_AGENT_ID }),
+      });
+    }
+  });
+
+  it("автоподключает DOC_TOOL_KEYS для личного harness, клиентского агента и Space-треда, но исключает page-builder, фоновые запуски и deniedTools", async () => {
+    // 1. Personal harness gets all DOC_TOOL_KEYS with risk=read, approval=never
+    const h = await postInternal("/runs", { runId: "run-doc-h", userId: "user:42", agentId: "harness", version: 1 });
+    expect(h.status).toBe(200);
+    const hTools = await fetchTools("run-doc-h");
+    for (const k of DOC_TOOL_KEYS) {
+      expect(hTools.find((t) => t.key === k)).toEqual({ key: k, approval: "never", risk: "read" });
+    }
+
+    // 2. Client-facing catalog agent gets DOC_TOOL_KEYS even without declaring them in AgentSpec.tools
+    const cat = await postInternal("/runs", {
+      runId: "run-doc-cat",
+      userId: "user:42",
+      agentId: "supplier-monitor",
+      version: 8,
+      clientFacing: true,
+    });
+    expect(cat.status).toBe(200);
+    const catTools = await fetchTools("run-doc-cat");
+    for (const k of DOC_TOOL_KEYS) {
+      expect(catTools.find((t) => t.key === k)).toEqual({ key: k, approval: "never", risk: "read" });
+    }
+
+    // 3. Space thread run gets DOC_TOOL_KEYS
+    const sp = await postInternal("/runs", {
+      runId: "run-doc-sp",
+      userId: "user:42",
+      agentId: "supplier-monitor",
+      version: 8,
+      spaceId: "spc_page",
+    });
+    expect(sp.status).toBe(200);
+    const spTools = await fetchTools("run-doc-sp");
+    for (const k of DOC_TOOL_KEYS) {
+      expect(spTools.find((t) => t.key === k)).toEqual({ key: k, approval: "never", risk: "read" });
+    }
+
+    // 4. Background / watch run (clientFacing: false) does NOT get DOC_TOOL_KEYS
+    const bg = await postInternal("/runs", {
+      runId: "run-doc-bg",
+      userId: "user:42",
+      agentId: "supplier-monitor",
+      version: 8,
+      clientFacing: false,
+    });
+    expect(bg.status).toBe(200);
+    const bgTools = await fetchTools("run-doc-bg");
+    for (const k of DOC_TOOL_KEYS) {
+      expect(bgTools.some((t) => t.key === k)).toBe(false);
+    }
+
+    // 5. System page-builder does NOT get DOC_TOOL_KEYS
+    const pb = await postInternal("/runs", {
+      runId: "run-doc-pb",
+      userId: "user:42",
+      agentId: PAGE_BUILDER_AGENT_ID,
+      version: 1,
+      parentRunId: "run-doc-h",
+    });
+    expect(pb.status).toBe(200);
+    const pbTools = await fetchTools("run-doc-pb");
+    for (const k of DOC_TOOL_KEYS) {
+      expect(pbTools.some((t) => t.key === k)).toBe(false);
+    }
+
+    // 6. User deniedTools removes only the denied doc tool
+    await fetch(`${stub.baseUrl}/stub/users/${encodeURIComponent("user:42")}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ deniedTools: [DOC_EDIT_TOOL_KEY] }),
+    });
+    try {
+      const deniedRun = await postInternal("/runs", {
+        runId: "run-doc-denied",
+        userId: "user:42",
+        agentId: "harness",
+        version: 1,
+      });
+      expect(deniedRun.status).toBe(200);
+      const deniedTools = await fetchTools("run-doc-denied");
+      expect(deniedTools.some((t) => t.key === DOC_CREATE_TOOL_KEY)).toBe(true);
+      expect(deniedTools.some((t) => t.key === DOC_READ_TOOL_KEY)).toBe(true);
+      expect(deniedTools.some((t) => t.key === DOC_EDIT_TOOL_KEY)).toBe(false);
+    } finally {
+      await fetch(`${stub.baseUrl}/stub/users/${encodeURIComponent("user:42")}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ deniedTools: [] }),
       });
     }
   });

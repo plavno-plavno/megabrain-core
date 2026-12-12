@@ -4,7 +4,8 @@
  * Routes (serialized one request at a time over UDS or internal TCP with Bearer auth):
  *   GET  /health
  *   POST /files       { files?, delete?, reset?, maxIterations? }
- *   POST /build       { kind? }
+ *   POST /build       {}
+ *   POST /restore     { hash }
  *   POST /check       { kind?, viewports? }
  *   POST /behave      { kind?, scenarios }
  *   POST /gate/review (trusted worker route: Bearer SANDBOX_REVIEW_TOKEN / SANDBOX_TOKEN)
@@ -20,9 +21,10 @@ import { app, BaseWindow } from "electron";
 import { AgentPreview, registerPreviewScheme, type BuildFiles, type PreviewEvent } from "./agent-preview.js";
 import { runBehaveScenarios } from "./behave.js";
 import { drawOverlay, pageChecks, printChecks, removeOverlay, type PageCheckEvalResult } from "./checks.js";
-import { clampMaxIterations, SandboxGateMachine } from "./gates.js";
+import { clampMaxIterations, hasBehaviorEvidence, SandboxGateMachine } from "./gates.js";
 import { runStaticChecks } from "./static-checks.js";
 import {
+  BEHAVE_REQUIRED_KINDS,
   DEFAULT_MAX_ITERATIONS,
   FOOTER_REQUIRED_KINDS,
   MAX_BUNDLE_BYTES,
@@ -95,8 +97,23 @@ registerPreviewScheme();
 
 let win: BaseWindow;
 let buildSeq = 0;
-let lastBuildFiles: { files: BuildFiles; html: string; bytes: number; hash: string; sha256: string } | undefined;
+let lastBuildFiles: { thumbnail?: string; files: BuildFiles; html: string; bytes: number; hash: string; sha256: string } | undefined;
 const gates = new SandboxGateMachine(CFG.maxIterations);
+const savedSrc = path.join(CFG.outDir, "checked-src");
+let checkpoint: { bundle: NonNullable<typeof lastBuildFiles>; build: NonNullable<typeof gates.lastBuild> } | undefined;
+
+async function restoreCheckedBuild(hash: unknown): Promise<object> {
+  if (!checkpoint || checkpoint.build.hash !== hash) throw httpError(409, "No matching checked build");
+  const src = path.join(CFG.appDir, "src");
+  gates.invalidateBuild();
+  lastBuildFiles = undefined;
+  await fs.rm(src, { recursive: true, force: true });
+  await fs.cp(savedSrc, src, { recursive: true });
+  lastBuildFiles = checkpoint.bundle;
+  // The artifact and its sources are recovered together. All publication gates must run again.
+  gates.recordBuildSuccess(checkpoint.build);
+  return { ok: true, hash, thumbnail: lastBuildFiles.thumbnail, iterations: gates.iterations, maxIterations: gates.maxIterations };
+}
 
 let queue: Promise<unknown> = Promise.resolve();
 const serial = <T>(fn: () => Promise<T>): Promise<T> => {
@@ -125,6 +142,7 @@ async function resetApp(maxIterations?: number): Promise<void> {
   });
   await fs.symlink(CFG.nodeModules, path.join(CFG.appDir, "node_modules"), "dir");
   lastBuildFiles = undefined;
+  checkpoint = undefined;
   gates.resetSession(maxIterations);
 }
 
@@ -166,6 +184,12 @@ async function writeFiles(body: Record<string, unknown>): Promise<object> {
     await resetApp(body.maxIterations !== undefined ? Number(body.maxIterations) : undefined);
   }
   const files = (body.files ?? {}) as Record<string, string | { base64?: string }>;
+  if (Object.keys(files).length || (Array.isArray(body.delete) && body.delete.length)) {
+    const can = gates.canStartBuild();
+    if (!can.allowed) throw httpError(409, can.message, { code: can.code });
+    lastBuildFiles = undefined;
+    gates.invalidateBuild();
+  }
   const written: string[] = [];
   for (const [rel, val] of Object.entries(files)) {
     validateAllowedPath(rel);
@@ -222,7 +246,32 @@ function hashFiles(files: BuildFiles): string {
   return h.digest("hex");
 }
 
-async function build(): Promise<BuildResponse> {
+/** A preview is not evidence of a passing check. Never include it in the model's tool result. */
+async function firstFrame(files: BuildFiles, kind: unknown): Promise<string | undefined> {
+  const preview = new AgentPreview({
+    buildId: `draft-${++buildSeq}`,
+    files,
+    onEvent: () => {},
+    hangTimeoutMs: 3000,
+    offscreen: process.env.SANDBOX_OFFSCREEN !== "0",
+  });
+  win.contentView.addChildView(preview.view);
+  try {
+    const vp = kind === "presentation" ? PRESENTATION_VIEWPORTS[0]! : STANDARD_VIEWPORTS[3]!;
+    preview.view.setBounds({ x: 0, y: 0, width: vp.width, height: vp.height });
+    await preview.init();
+    await preview.setViewport(vp);
+    await preview.load("/index.html", 5000);
+    await new Promise(resolve => setTimeout(resolve, CFG.settleMs));
+    const bytes = await preview.progressImage();
+    if (bytes && bytes.length <= 512 * 1024) return "data:image/jpeg;base64," + bytes.toString("base64");
+  } finally {
+    win.contentView.removeChildView(preview.view);
+    await preview.dispose();
+  }
+}
+
+async function build(kind?: unknown): Promise<BuildResponse> {
   const can = gates.canStartBuild();
   if (!can.allowed) {
     throw httpError(409, can.message, {
@@ -232,6 +281,8 @@ async function build(): Promise<BuildResponse> {
     });
   }
   const iteration = gates.consumeIteration();
+  lastBuildFiles = undefined;
+  gates.invalidateBuild();
   await restoreProtected();
 
   const t0 = Date.now();
@@ -250,6 +301,8 @@ async function build(): Promise<BuildResponse> {
   ]);
   const durationMs = Date.now() - t0;
   const typeErrors = types.code === 0 ? [] : types.out.split("\n").filter((l) => /error TS\d+/.test(l)).slice(0, 30);
+
+  if (types.code !== 0 && !typeErrors.length) typeErrors.push(types.out.trim().slice(-1000) || "TypeScript check failed");
 
   if (res.code !== 0) {
     gates.recordBuildFailure();
@@ -300,7 +353,8 @@ async function build(): Promise<BuildResponse> {
   const sha256 = createHash("sha256").update(indexBuf).digest("hex");
   const warnings = res.out.trim().slice(-3000) || undefined;
 
-  lastBuildFiles = { files, html, bytes, hash, sha256 };
+  const thumbnail = typeErrors.length ? undefined : await firstFrame(files, kind).catch(() => undefined);
+  lastBuildFiles = { files, html, bytes, hash, sha256, ...(thumbnail ? { thumbnail } : {}) };
   gates.recordBuildSuccess({ hash, bytes, durationMs, typeErrors, ...(warnings ? { warnings } : {}) });
 
   return {
@@ -310,6 +364,7 @@ async function build(): Promise<BuildResponse> {
     maxIterations: gates.maxIterations,
     hash,
     files: [...files.keys()],
+    ...(thumbnail ? { thumbnail } : {}),
     bytes,
     maxBytes: MAX_BUNDLE_BYTES,
     typeErrors,
@@ -392,11 +447,14 @@ async function check(body: Record<string, unknown>): Promise<CheckResponse> {
     throw httpError(409, "nothing built yet (or the last build failed): call /build first");
   }
   const kind = typeof body.kind === "string" ? (body.kind as PageKind) : undefined;
-  const viewports: readonly ViewportSpec[] = Array.isArray(body.viewports)
-    ? (body.viewports as ViewportSpec[])
-    : kind === "presentation"
-      ? PRESENTATION_VIEWPORTS
-      : STANDARD_VIEWPORTS;
+  // Extra diagnostic sizes may extend the matrix but cannot replace the required viewports.
+  const viewports = [...(kind === "presentation" ? PRESENTATION_VIEWPORTS : STANDARD_VIEWPORTS)];
+  for (const extra of (body.viewports ?? []) as ViewportSpec[]) {
+    if (!/^[a-zA-Z0-9_-]{1,40}$/.test(extra.name)) throw httpError(400, "invalid viewport name");
+    if (viewports.some((vp) => vp.name === extra.name)) continue;
+    if (viewports.length >= 8) throw httpError(400, "at most 8 viewports including standard sizes");
+    viewports.push(extra);
+  }
 
   const shotDir = path.join(CFG.outDir, "checks", `${Date.now()}-${lastBuildFiles.hash.slice(0, 12)}`);
   await fs.mkdir(shotDir, { recursive: true });
@@ -488,7 +546,22 @@ async function check(body: Record<string, unknown>): Promise<CheckResponse> {
 
       // Clean and annotated screenshots.
       const plain = path.join(shotDir, `${vp.name}.png`);
-      await fs.writeFile(plain, await preview.screenshot({ fullPage: true }));
+      const full = await preview.screenshot({ fullPage: true });
+      await fs.writeFile(plain, full);
+      let thumbnail: string | undefined;
+      // Keep the full PNG for inspection. Only the compact raster travels in page.progress.
+      if (vp.name === primaryDesktopName && full.byteLength > 512 * 1024) {
+        try {
+          const jpeg = await preview.progressImage();
+          if (jpeg && jpeg.byteLength <= 512 * 1024) {
+            const file = path.join(shotDir, "preview.jpg");
+            await fs.writeFile(file, jpeg);
+            thumbnail = file;
+          }
+        } catch {
+          // The optional preview must not change check results.
+        }
+      }
       let annotated: string | undefined;
       if (issues.length > 0) {
         await preview.evaluate(`(${drawOverlay.toString()})(${JSON.stringify(issues)}); 0`, 5000);
@@ -525,7 +598,7 @@ async function check(body: Record<string, unknown>): Promise<CheckResponse> {
           e.kind === "exception" ||
           e.kind === "crash" ||
           e.kind === "hang" ||
-          e.kind === "network-blocked",
+          e.kind === "network-blocked" || e.kind === "dialog" || e.kind === "navigation-blocked",
       ).length;
 
       const errors =
@@ -543,11 +616,13 @@ async function check(body: Record<string, unknown>): Promise<CheckResponse> {
         errors,
         warnings,
         interactiveControls: evalRes.interactiveControls,
+        visibleText: evalRes.visibleText,
         issues,
         consoleErrors,
         runtime,
         axe,
         screenshot: plain,
+        ...(thumbnail ? { thumbnail } : {}),
         ...(annotated ? { annotated } : {}),
       });
     } catch (err) {
@@ -579,6 +654,12 @@ async function check(body: Record<string, unknown>): Promise<CheckResponse> {
   const totalWarnings = staticWarnings + results.reduce((sum, r) => sum + r.warnings, 0);
   const pass = totalErrors === 0 && results.every((r) => r.pass) && printResult.pass;
 
+  if (pass && gates.lastBuild && !gates.lastBuild.typeErrors.length) {
+    checkpoint = undefined;
+    await fs.rm(savedSrc, { recursive: true, force: true });
+    await fs.cp(path.join(CFG.appDir, "src"), savedSrc, { recursive: true });
+    checkpoint = { bundle: lastBuildFiles, build: gates.lastBuild };
+  }
   gates.recordCheck({
     hash: lastBuildFiles.hash,
     pass,
@@ -623,9 +704,21 @@ async function behave(body: Record<string, unknown>): Promise<object> {
     },
     scenarios,
   );
+  // Static pages may also use assertion-only scenarios to verify their content.
+  const testedKind = gates.lastCheck?.kind ?? kind;
+  const staticPage = gates.lastCheck?.interactiveControls === 0 &&
+    (!testedKind || !BEHAVE_REQUIRED_KINDS.has(testedKind));
+  const verifiedInteraction = hasBehaviorEvidence(scenarios);
+  if (res.pass && !verifiedInteraction && !staticPage) {
+    gates.recordBehave({ hash: lastBuildFiles.hash, pass: false, scenarios: scenarios.length, failed: 1 });
+    throw httpError(400, "Verify an interaction: perform a user action then assert its expected effect in the same scenario", {
+      code: "INVALID_SCENARIO",
+    });
+  }
   gates.recordBehave({
     hash: lastBuildFiles.hash,
     pass: res.pass,
+    verifiedInteraction,
     scenarios: res.scenarios.length,
     failed: res.scenarios.filter((s) => !s.pass).length,
   });
@@ -641,7 +734,12 @@ async function recordReviewGate(body: Record<string, unknown>, req: http.Incomin
   const buildHash = typeof body.buildHash === "string" ? body.buildHash : "";
   const overall = Number(body.overall);
   const minScore = Number(body.minScore);
-  const kindChecksPassed = body.kindChecksPassed !== false;
+  const kindChecksPassed = body.kindChecksPassed === true;
+  const decision = body.decision;
+  if ((decision !== "accept" && decision !== "refine" && decision !== "repair") || typeof body.briefSatisfied !== "boolean") {
+    throw httpError(400, "review must include a decision and briefSatisfied");
+  }
+  if (buildHash !== gates.lastBuild?.hash) throw httpError(409, "review is for a stale build", { code: "GATE_NOT_MET" });
   const scores = (body.scores && typeof body.scores === "object" ? body.scores : {}) as Record<string, number>;
   if (!buildHash || !Number.isFinite(overall) || !Number.isFinite(minScore)) {
     throw httpError(400, "invalid review verdict payload: expected { buildHash, overall, minScore, scores, kindChecksPassed }");
@@ -652,6 +750,8 @@ async function recordReviewGate(body: Record<string, unknown>, req: http.Incomin
     minScore,
     scores,
     kindChecksPassed,
+    decision,
+    briefSatisfied: body.briefSatisfied,
     ...(typeof body.model === "string" ? { model: body.model } : {}),
     ...(Array.isArray(body.issues) ? { issues: body.issues.map(String) } : {}),
   });
@@ -670,6 +770,47 @@ async function snapshot(body: Record<string, unknown>): Promise<SnapshotResponse
       missing: evalGate.missing,
       reasons: evalGate.reasons,
     });
+  }
+
+  // A fresh normal-motion load catches startup errors hidden by reduced motion, helper files,
+  // viewport emulation, or an error boundary that catches a late React exception.
+  const events: PreviewEvent[] = [];
+  const preview = new AgentPreview({
+    buildId: `delivery-${++buildSeq}-${lastBuildFiles.hash.slice(0, 12)}`,
+    files: new Map([["/index.html", lastBuildFiles.html]]),
+    normalMotion: true,
+    offscreen: process.env.SANDBOX_OFFSCREEN !== "0",
+    onEvent: (event) => events.push(event),
+  });
+  win.contentView.addChildView(preview.view);
+  try {
+    const viewport = { width: 832, height: 900 };
+    preview.view.setBounds({ x: 0, y: 0, ...viewport });
+    await preview.init();
+    // WebContentsView bounds alone do not reliably set innerWidth in headless Electron.
+    await preview.setViewport(viewport);
+    await preview.load();
+    if (!await preview.evaluate<boolean>("innerWidth === 832 && innerHeight === 900")) {
+      throw new Error("Final preview viewport was not applied");
+    }
+    await new Promise((resolve) => setTimeout(resolve, Math.max(1000, CFG.settleMs)));
+    const rendered = await preview.evaluate<boolean>(`(() => {
+      const root = document.getElementById('root');
+      return !!root && !document.querySelector('[data-sandbox-error]') &&
+        !!(root.innerText.trim() || root.querySelector('svg,canvas,img,video'));
+    })()`);
+    const error = events.find((event) => event.kind !== "console" || event.level === "error");
+    if (error) throw new Error(JSON.stringify(error).slice(0, 800));
+    if (!rendered) throw new Error("blank page or React error boundary");
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (checkpoint?.build.hash === lastBuildFiles.hash) checkpoint = undefined;
+    gates.invalidateBuild();
+    lastBuildFiles = undefined;
+    throw httpError(409, `Final HTML failed on startup at 832x900. Fix and rebuild: ${message}`, { code: "RUNTIME_ERROR" });
+  } finally {
+    win.contentView.removeChildView(preview.view);
+    await preview.dispose();
   }
 
   const dir = path.join(CFG.outDir, "snapshots", lastBuildFiles.sha256);
@@ -691,6 +832,7 @@ async function snapshot(body: Record<string, unknown>): Promise<SnapshotResponse
     chromium: process.versions.chrome,
     createdAt,
     gates: {
+      runtime: true,
       check: evalGate.checkPassed,
       behaveRequired: evalGate.behaveRequired,
       behave: evalGate.behavePassed,
@@ -724,7 +866,8 @@ async function readBody(req: http.IncomingMessage): Promise<Record<string, unkno
 
 const routes: Record<string, (body: Record<string, unknown>, req: http.IncomingMessage) => Promise<object>> = {
   "POST /files": (body) => writeFiles(body),
-  "POST /build": () => build(),
+  "POST /build": (body) => build(body.kind),
+  "POST /restore": (body) => restoreCheckedBuild(body.hash),
   "POST /check": (body) => check(body),
   "POST /behave": (body) => behave(body),
   "POST /gate/review": (body, req) => recordReviewGate(body, req),

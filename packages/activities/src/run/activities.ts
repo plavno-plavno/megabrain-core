@@ -1,5 +1,5 @@
 import type { SYSTEM_TOOLS} from "@megabrain/contracts";
-import { combineApproval, PAGE_CREATE_TOOL_KEY, specTools, type AgentSpec, type LocalToolName } from "@megabrain/contracts";
+import { combineApproval, DOC_TOOL_KEYS, PAGE_CREATE_TOOL_KEY, specTools, type AgentSpec, type LocalToolName } from "@megabrain/contracts";
 import { durationToMs } from "@megabrain/contracts";
 import { RunRevokedError, type CortexClient, type PermissionCache } from "@megabrain/auth";
 import { ApplicationFailure } from "@temporalio/activity";
@@ -116,11 +116,38 @@ export function createRunActivities(deps: RunActivityDeps) {
           });
         }
       }
+      // Platform auto-attached Word (.docx) tools (`doc.create@1`, `doc.read@1`, `doc.edit@1`) from capability token.
+      let hasDocTools = false;
+      for (const docKey of DOC_TOOL_KEYS) {
+        const granted = grant.tool(docKey);
+        if (!granted) continue;
+        hasDocTools = true;
+        if (tools.some((t) => t.key === docKey)) continue;
+        const desc = BUILTIN_DESCRIPTORS[docKey.split("@")[0] as string];
+        if (desc) {
+          tools.push({
+            key: docKey,
+            ...desc,
+            approval: granted.approval,
+            risk: granted.risk,
+            source: "registry",
+          });
+        }
+      }
       tools.push(...(await systemTools(input.kind, spec)));
+      let system = ctx.system;
+      if (autoPageCreate) {
+        system +=
+          "\nДля создания или доработки HTML-страницы используй page.create@1. Передай в brief исходные требования пользователя, включая данные, внешний вид и поведение. Сообщай о готовности только после получения пути artifact.path. При best_effort укажи оставшиеся замечания. При ошибке сообщи, что страница не опубликована, и объясни причину. Если есть resumeRunId, продолжи текущую страницу через page.create@1 с этим resumeRunId и исходным брифом, не начинай заново. После повторного отказа сохрани черновик до следующей просьбы пользователя. Не показывай служебные ID.";
+      }
+      if (hasDocTools) {
+        system +=
+          "\nДля создания и редактирования документов Word (.docx) используй doc.create@1 (структура DocBlueprint v1; сохранение в artifacts/ по умолчанию или в docs/{slug}.docx), doc.read@1 (чтение структуры блоков с устойчивыми id и актуального sha256; содержимое помечено untrusted: true) и doc.edit@1 (точечные правки через ops с передачей expectedSha256 из doc.read@1). При конфликте версий (conflict) перечитай документ через doc.read@1 и повтори правку.";
+      }
       return {
         agent: { id: spec.id, version: spec.version },
         model: spec.model,
-        system: ctx.system,
+        system,
         tools,
         limits: { maxSteps: grant.claims.limits.maxSteps, maxTokens: grant.claims.limits.maxTokens, timeoutMs: durationToMs(grant.claims.limits.timeout) },
       };

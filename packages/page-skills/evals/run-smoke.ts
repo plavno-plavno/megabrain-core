@@ -370,6 +370,8 @@ async function main() {
         minScore: 4,
         scores: { hierarchy: 5, alignment: 5, spacing: 4, typography: 5, color: 5, dataViz: 4, consistency: 5, density: 4 },
         kindChecksPassed: true,
+        briefSatisfied: true,
+        decision: "accept",
         model: "eval-smoke/trusted",
       });
       const snap = await sbx.client.snapshot({ kind: c.kind });

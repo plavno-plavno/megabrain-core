@@ -6,7 +6,14 @@
  * used by the client to resume the stream after a disconnect (`stream.resume`).
  */
 import { z } from "zod";
-import { SpacePath } from "./space.js";
+import {
+  decodedBase64ByteLength,
+  FileEncoding,
+  isValidBase64,
+  MAX_BASE64_PAYLOAD_CHARS,
+  MAX_BINARY_PAYLOAD_BYTES,
+  SpacePath,
+} from "./space.js";
 
 export const PROTOCOL_VERSION = 1;
 
@@ -129,15 +136,42 @@ export const ConversationsRead = z.object({ type: z.literal("conversations.read"
 /** Make a conversation current; without `conversationId`, start a new one. */
 export const ConversationsSwitch = z.object({ type: z.literal("conversations.switch"), requestId, conversationId: conversationId.optional() });
 
-/** Write a text space file from the client editor; creates a new version. */
-export const FilesWrite = z.object({
-  type: z.literal("files.write"),
-  requestId,
-  path: z.string().min(1).max(1024),
-  content: z.string().max(2_000_000),
-  mediaType: z.string().max(200).optional(),
-  spaceId: id.optional(),
-});
+/** Write a text or binary (base64) space file from the client editor; creates a new version. */
+export const FilesWrite = z
+  .object({
+    type: z.literal("files.write"),
+    requestId,
+    path: z.string().min(1).max(1024),
+    content: z.string().max(MAX_BASE64_PAYLOAD_CHARS),
+    encoding: FileEncoding.optional(),
+    mediaType: z.string().max(200).optional(),
+    spaceId: id.optional(),
+    expectedSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  })
+  .superRefine((v, ctx) => {
+    const enc = v.encoding ?? "utf8";
+    if (enc === "base64") {
+      if (!isValidBase64(v.content)) {
+        ctx.addIssue({ code: "custom", path: ["content"], message: "content must be valid base64" });
+        return;
+      }
+      if (decodedBase64ByteLength(v.content) > MAX_BINARY_PAYLOAD_BYTES) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["content"],
+          message: "decoded base64 payload must not exceed 10 MiB",
+        });
+      }
+      return;
+    }
+    if (v.content.length > 2_000_000) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["content"],
+        message: "utf8 content must not exceed 2_000_000 characters",
+      });
+    }
+  });
 
 /** Delete an owner file; previous versions remain in storage. */
 export const FilesDelete = z.object({
@@ -216,6 +250,83 @@ export const ThreadNotifyModeSet = z.object({
   mode: ThreadNotifyMode,
 });
 
+// Workspace global search (`workspace-search` spec, concept 11.10).
+export const SearchEntityKind = z.enum(["space", "conversation", "personal_message", "thread", "thread_message", "file"]);
+export type SearchEntityKind = z.infer<typeof SearchEntityKind>;
+
+export const SearchScope = z.enum(["personal", "space"]);
+export type SearchScope = z.infer<typeof SearchScope>;
+
+export const SearchFileSection = z.enum(["inbox/", "docs/", "artifacts/"]);
+export type SearchFileSection = z.infer<typeof SearchFileSection>;
+
+export const SearchHighlightSpan = z.object({
+  start: z.number().int().nonnegative(),
+  end: z.number().int().nonnegative(),
+});
+export type SearchHighlightSpan = z.infer<typeof SearchHighlightSpan>;
+
+export const SearchAuthor = z.object({
+  kind: z.enum(["user", "agent"]),
+  id,
+  name: z.string().max(200).optional(),
+});
+export type SearchAuthor = z.infer<typeof SearchAuthor>;
+
+export const SearchTotalByCategory = z.object({
+  spaces: z.number().int().nonnegative(),
+  chats: z.number().int().nonnegative(),
+  threads: z.number().int().nonnegative(),
+  files: z.number().int().nonnegative(),
+});
+export type SearchTotalByCategory = z.infer<typeof SearchTotalByCategory>;
+
+export const SearchQuery = z.object({
+  type: z.literal("search.query"),
+  requestId,
+  query: z.string().trim().min(1).max(200),
+  types: z.array(SearchEntityKind).min(1).max(6).optional(),
+  spaceId: id.optional(),
+  limit: z.number().int().min(1).max(50).optional(),
+  offset: z.number().int().nonnegative().optional(),
+});
+
+export const SearchContext = z
+  .object({
+    type: z.literal("search.context"),
+    requestId,
+    scope: SearchScope,
+    spaceId: id.optional(),
+    conversationId: conversationId.optional(),
+    threadId: id.optional(),
+    messageId: id,
+    seq: z.number().int().positive().optional(),
+    radius: z.number().int().min(1).max(100).optional(),
+  })
+  .superRefine((v, ctx) => {
+    if (v.scope === "personal") {
+      if (!v.conversationId) {
+        ctx.addIssue({ code: "custom", path: ["conversationId"], message: "conversationId is required for personal scope" });
+      }
+      if (v.spaceId !== undefined) {
+        ctx.addIssue({ code: "custom", path: ["spaceId"], message: "spaceId is not allowed for personal scope" });
+      }
+      if (v.threadId !== undefined) {
+        ctx.addIssue({ code: "custom", path: ["threadId"], message: "threadId is not allowed for personal scope" });
+      }
+    } else {
+      if (!v.spaceId) {
+        ctx.addIssue({ code: "custom", path: ["spaceId"], message: "spaceId is required for space scope" });
+      }
+      if (!v.threadId) {
+        ctx.addIssue({ code: "custom", path: ["threadId"], message: "threadId is required for space scope" });
+      }
+      if (v.conversationId !== undefined) {
+        ctx.addIssue({ code: "custom", path: ["conversationId"], message: "conversationId is not allowed for space scope" });
+      }
+    }
+  });
+
 export const ApprovalDecision = z.object({
   type: z.literal("approval.decision"),
   requestId: id,
@@ -280,6 +391,8 @@ export const ClientMessage = z.union([
   ThreadMarkRead,
   ThreadReadersRequest,
   ThreadNotifyModeSet,
+  SearchQuery,
+  SearchContext,
 ]);
 export type ClientMessage = z.infer<typeof ClientMessage>;
 
@@ -311,6 +424,8 @@ export const CLIENT_MESSAGE_TYPES = [
   "thread.mark_read",
   "thread.readers",
   "thread.notify_mode",
+  "search.query",
+  "search.context",
 ] as const;
 export type ClientMessageType = (typeof CLIENT_MESSAGE_TYPES)[number];
 
@@ -386,6 +501,17 @@ export const ArtifactPageMeta = z.object({
 });
 export type ArtifactPageMeta = z.infer<typeof ArtifactPageMeta>;
 
+/** Optional structured document metadata attached when a `.docx` artifact is produced by `doc.create@1` or `doc.edit@1`. */
+export const ArtifactDocMeta = z.object({
+  pageCount: z.number().int().positive().optional(),
+  wordCount: z.number().int().nonnegative(),
+  sectionsCount: z.number().int().nonnegative(),
+  fidelity: z.enum(["lossless", "imported"]),
+  visualStatus: z.enum(["passed", "skipped", "warnings"]).optional(),
+  visualIssues: z.array(z.string().max(500)).max(20).optional(),
+});
+export type ArtifactDocMeta = z.infer<typeof ArtifactDocMeta>;
+
 export const ToolFinished = z.object({
   type: z.literal("tool.finished"),
   ...streamed,
@@ -393,13 +519,14 @@ export const ToolFinished = z.object({
   toolCallId: id,
   tool: z.string().min(1).max(200),
   outcome: z.enum(["ok", "failed", "denied", "rejected", "cancelled"]),
-  /** Saved artifact (`space.save_artifact` or `page.create`): the owner sees a card and can open the file. */
+  /** Saved artifact (`space.save_artifact`, `page.create`, `doc.create`, `doc.edit`): the owner sees a card and can open the file. */
   artifact: z
     .object({
       path: z.string().max(1024),
       title: z.string().max(500),
       mediaType: z.string().max(200),
       page: ArtifactPageMeta.optional(),
+      doc: ArtifactDocMeta.optional(),
     })
     .optional(),
 });
@@ -437,6 +564,8 @@ export const PageProgress = z.object({
   maxIterations: z.number().int().min(1).max(8),
   message: z.string().max(500).optional(),
   checks: z.object({ errors: z.number().int().nonnegative(), warnings: z.number().int().nonnegative() }).optional(),
+  plan: z.object({ title: z.string().max(300), sections: z.array(z.string().max(300)).max(50) }).optional(),
+  behavior: z.object({ passed: z.number().int().nonnegative(), total: z.number().int().positive() }).optional(),
   review: z.object({ overall: z.number().min(0).max(5), pass: z.boolean() }).optional(),
   thumbnail: PageThumbnail.optional(),
 });
@@ -537,6 +666,7 @@ export const SpaceFile = z.object({
   path: z.string().max(1024),
   size: z.number().int().nonnegative(),
   mediaType: z.string().max(200),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   createdAt: z.string().max(40),
   author: z.object({ user: z.string(), agent: z.string().optional(), runId: z.string().optional() }),
 });
@@ -676,6 +806,56 @@ export const ThreadNotifyModeUpdated = z.object({
   mode: ThreadNotifyMode,
 });
 
+const SearchHitSpacePath = SpacePath.refine((p) => !p.startsWith(".derived/"), "search hits cannot reference .derived/");
+
+export const SearchHit = z.object({
+  id: z.string().min(1).max(300),
+  kind: SearchEntityKind,
+  scope: SearchScope,
+  spaceId: id.optional(),
+  spaceTitle: z.string().max(200).optional(),
+  spaceRole: z.enum(["owner", "editor", "viewer"]).optional(),
+  conversationId: conversationId.optional(),
+  conversationTitle: z.string().max(200).optional(),
+  threadId: id.optional(),
+  threadTitle: z.string().max(200).optional(),
+  messageId: id.optional(),
+  seq: z.number().int().positive().optional(),
+  filePath: SearchHitSpacePath.optional(),
+  section: SearchFileSection.optional(),
+  mediaType: z.string().max(200).optional(),
+  reportPath: SearchHitSpacePath.optional(),
+  title: z.string().max(500),
+  snippet: z.string().max(1000),
+  titleHighlights: z.array(SearchHighlightSpan).max(100),
+  snippetHighlights: z.array(SearchHighlightSpan).max(100),
+  author: SearchAuthor.optional(),
+  updatedAt: z.string().max(40),
+  score: z.number().finite(),
+});
+
+export const SearchResults = z.object({
+  type: z.literal("search.results"),
+  requestId,
+  query: z.string().max(200),
+  totalByCategory: SearchTotalByCategory,
+  hits: z.array(SearchHit).max(50),
+  hasMore: z.boolean(),
+});
+
+export const SearchContextResult = z.object({
+  type: z.literal("search.context.result"),
+  requestId,
+  scope: SearchScope,
+  spaceId: id.optional(),
+  conversationId: conversationId.optional(),
+  threadId: id.optional(),
+  focusMessageId: id,
+  messages: z.array(ShownMessage).max(250),
+  hasOlder: z.boolean(),
+  hasNewer: z.boolean(),
+});
+
 export const ErrorMessage = z.object({
   type: z.literal("error"),
   code: ErrorCode,
@@ -718,6 +898,8 @@ export const ServerMessage = z.discriminatedUnion("type", [
   ThreadReadWatermarkEvent,
   ThreadReadersResult,
   ThreadNotifyModeUpdated,
+  SearchResults,
+  SearchContextResult,
   ErrorMessage,
 ]);
 export type ServerMessage = z.infer<typeof ServerMessage>;
@@ -783,6 +965,11 @@ export type ThreadReadWatermarkEvent = z.infer<typeof ThreadReadWatermarkEvent>;
 export type ThreadReader = z.infer<typeof ThreadReader>;
 export type ThreadReadersResult = z.infer<typeof ThreadReadersResult>;
 export type ThreadNotifyModeUpdated = z.infer<typeof ThreadNotifyModeUpdated>;
+export type SearchQuery = z.infer<typeof SearchQuery>;
+export type SearchContext = z.infer<typeof SearchContext>;
+export type SearchHit = z.infer<typeof SearchHit>;
+export type SearchResults = z.infer<typeof SearchResults>;
+export type SearchContextResult = z.infer<typeof SearchContextResult>;
 export type ShownMessage = z.infer<typeof ShownMessage>;
 
 /** Attachments block in the message text for the model; the gateway strips it when displaying the dialog snapshot. */
@@ -852,6 +1039,8 @@ const CLIENT_SCHEMAS: Record<ClientMessageType, z.ZodType<ClientMessage>> = {
   "thread.mark_read": ThreadMarkRead,
   "thread.readers": ThreadReadersRequest,
   "thread.notify_mode": ThreadNotifyModeSet,
+  "search.query": SearchQuery,
+  "search.context": SearchContext,
 };
 
 export type ParseClientMessageResult =

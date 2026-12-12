@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { AgentSpec, ApprovalPolicy } from "@megabrain/contracts";
-import { ConnectionInfo, CortexSpaceRole, LlmConnectionInfo, PAGE_SYSTEM_TOOL_KEYS, RiskClass } from "@megabrain/contracts/cortex";
+import { ConnectionInfo, CortexSpaceRole, HarnessEngines, LlmConnectionInfo, PAGE_SYSTEM_TOOL_KEYS, RiskClass } from "@megabrain/contracts/cortex";
 import { z } from "zod";
 
 /** Cortex stub data (design, decision 14): everything the real cortex would store in its database. */
@@ -57,6 +57,7 @@ export const StubConfig = z.object({
   /** Registry of MCP connections. */
   connections: z.record(z.string(), ConnectionInfo.omit({ id: true, status: true })).default({}),
   /** LLM connections from system settings; when empty, the runtime uses the fallback model from env. */
+  harnessEngines: HarnessEngines.default({ defaultEngine: "megabrain", overrides: {} }),
   llmConnections: z.array(LlmConnectionInfo).default([]),
   /** Disabled MCP connections: their tools are excluded from permissions. */
   closedConnections: z.array(z.string()).default([]),
@@ -66,6 +67,8 @@ export const StubConfig = z.object({
       z.string(),
       z.object({
         title: z.string(),
+        slug: z.string().min(1).optional(),
+        description: z.string().optional(),
         status: z.enum(["active", "archived"]).default("active"),
         quotaBytes: z.number().int().positive().default(5 * 1024 * 1024 * 1024),
         members: z.record(z.string(), CortexSpaceRole).default({}),

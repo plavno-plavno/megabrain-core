@@ -216,6 +216,8 @@ describe("page-sandbox / page-generation: обработчики очереди 
     } as unknown as SpaceClient;
 
     let gateOpen = false;
+    let startupPassed = false;
+    let finalBytes = htmlContent + "changed";
     const conn: SandboxConnection = {
       endpoint: { mode: "uds", socketPath: "/tmp/s.sock", reviewToken: "rev" },
       request: vi.fn(async (_m, p) => {
@@ -272,7 +274,7 @@ describe("page-sandbox / page-generation: обработчики очереди 
             electron: "45.7.0",
             chromium: "136.0.0.0",
             createdAt: new Date().toISOString(),
-            gates: { check: true, behaveRequired: true, behave: true, review: true, forced: false, missing: [] },
+            gates: { runtime: startupPassed, check: true, behaveRequired: true, behave: true, review: true, forced: false, missing: [] },
           } as never;
         }
         return {} as never;
@@ -307,7 +309,7 @@ describe("page-sandbox / page-generation: обработчики очереди 
         blobs,
         space,
         stream,
-        readLocalFile: async (p) => (p.endsWith(".png") ? TINY_PNG : Buffer.from(htmlContent, "utf8")),
+        readLocalFile: async (p) => (p.endsWith(".png") ? TINY_PNG : Buffer.from(finalBytes, "utf8")),
       }).map((h) => [h.name, h]),
     );
 
@@ -317,7 +319,7 @@ describe("page-sandbox / page-generation: обработчики очереди 
 
     const behaveOut = (await tools.get("page.behave")!.execute(
       "page.behave@1",
-      { scenarios: [{ name: "filter", steps: [{ action: "click", selector: "button" }] }] },
+      { scenarios: [{ name: "filter", steps: [{ action: "click", selector: "button" }, { action: "assert", selector: "#total", expect: { textContains: "42" } }] }] },
       makeCtx(),
     )) as { pass: boolean };
     expect(behaveOut.pass).toBe(true);
@@ -330,7 +332,7 @@ describe("page-sandbox / page-generation: обработчики очереди 
     expect(checkOut.screenshots[0]?.blobRef).toMatch(/^blob:\/\/page-sessions\//);
     expect(Buffer.from(await blobs.getBytes(checkOut.screenshots[0]!.blobRef)).equals(TINY_PNG)).toBe(true);
     // Verify thumbnail published in page.progress is compact PNG data URI.
-    const checkProgress = published.find((e) => e.type === "page.progress" && e.phase === "check");
+    const checkProgress = published.find((e) => e.type === "page.progress" && e.phase === "check" && e.checks);
     expect(checkProgress).toBeDefined();
     expect((checkProgress as { thumbnail?: string }).thumbnail).toMatch(/^data:image\/png;base64,/);
 
@@ -349,12 +351,19 @@ describe("page-sandbox / page-generation: обработчики очереди 
         minScore: 4,
         scores: { hierarchy: 5, alignment: 4, spacing: 4, typography: 5, color: 4, dataViz: 5, consistency: 4, density: 5 },
         kindChecksPassed: true,
+        evidence: ["Видны результаты фильтрации"], decision: "accept", briefSatisfied: true,
         pass: true,
         model: "armada/qwen",
         issues: [],
       },
     }));
 
+    const publish = () => tools.get("page.snapshot")!.execute("page.snapshot@1", { slug: "sales-q2", title: "Продажи Q2" }, makeCtx());
+    await expect(publish()).rejects.toMatchObject({ code: "GATE_NOT_MET" });
+    startupPassed = true;
+    await expect(publish()).rejects.toMatchObject({ code: "GATE_NOT_MET" });
+    expect(savedArtifacts).toHaveLength(0);
+    finalBytes = htmlContent;
     const snapOut = (await tools.get("page.snapshot")!.execute(
       "page.snapshot@1",
       { slug: "sales-q2", title: "Продажи Q2", skillsUsed: ["page-analytics"], sources: ["inbox/metrics.csv"] },
@@ -369,7 +378,13 @@ describe("page-sandbox / page-generation: обработчики очереди 
     expect(savedArtifacts[1]?.mediaType).toBe("application/json");
 
     const parsedReport = JSON.parse(savedArtifacts[1]!.content) as Record<string, unknown>;
-    expect(Object.keys(parsedReport)).toEqual(["manifest", "build", "checks", "behave", "visual"]);
+    expect(parsedReport).toMatchObject({
+      kind: "dashboard",
+      manifest: { gates: { runtime: true } },
+      checks: { results: expect.arrayContaining([expect.objectContaining({ consoleErrors: 0 })]) },
+      behave: { pass: true },
+      visual: { decision: "accept", briefSatisfied: true, pass: true },
+    });
     expect((parsedReport.manifest as { electron: string; sha256: string; planPath: string })).toMatchObject({
       electron: "45.7.0",
       sha256,

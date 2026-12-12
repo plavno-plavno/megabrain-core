@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { LOCAL_TOOLS, SYSTEM_TOOLS } from "@megabrain/contracts";
 import { FsListArgs, FsReadArgs, FsSearchArgs, FsStatArgs, FsUploadArgs } from "@megabrain/contracts";
+import { DocBlueprint, DocPatchOp } from "@megabrain/docx-kit";
 
 /** Tool description for the model: what it does and which arguments it accepts. */
 export interface ToolDescriptor {
@@ -24,6 +25,44 @@ export const BUILTIN_DESCRIPTORS: Readonly<Record<string, ToolDescriptor>> = {
     description: "Извлечь текст из документа (PDF, DOCX, текст) по ссылке хранилища или пути в пространстве пользователя.",
     inputSchema: schema(z.union([z.object({ ref: z.string() }), z.object({ path: z.string() })])),
   },
+  "doc.create": {
+    description:
+      "Создать качественно свёрстанный документ Word (.docx) из структурированного DocBlueprint v1 (заголовки 1–4, абзацы, списки, таблицы с widthPct/headerRow, callout, цитаты, код, оглавление, изображения, колонтитулы, темы corporate/minimal/legal). " +
+      "По умолчанию сохраняет в artifacts/{agent}/{run}/{slug}.docx; при передаче path (строго docs/... .docx) записывает в docs/.",
+    inputSchema: schema(
+      z.object({
+        blueprint: DocBlueprint.describe("Каноническая структура документа DocBlueprint v1"),
+        slug: z.string().regex(/^[a-z0-9][a-z0-9-]{0,80}$/).describe("Латинский слаг имени файла без .docx"),
+        path: z.string().regex(/^docs\/.+\.docx$/).max(1024).optional().describe("Опциональный целевой путь в docs/{slug}.docx"),
+        sources: z.array(z.string()).max(100).optional().describe("Ссылки на источники данных"),
+        verifyVisual: z.boolean().optional().describe("Запускать ли визуальный контроль качества страниц (по умолчанию true)"),
+      }),
+    ),
+  },
+  "doc.read": {
+    description:
+      "Прочитать структуру документа Word (.docx) из пространства (inbox/, docs/, artifacts/) с соблюдением грантов. " +
+      "Возвращает meta, page, headerFooter, theme, blocks с устойчивыми id, sha256, fidelity (lossless/imported), warnings и пометку untrusted: true.",
+    inputSchema: schema(
+      z.object({
+        path: z.string().min(1).max(1024).describe("Путь к .docx файлу в пространстве"),
+        versionId: z.string().min(1).max(200).optional().describe("Опциональный идентификатор конкретной версии"),
+      }),
+    ),
+  },
+  "doc.edit": {
+    description:
+      "Внести атомарные точечные правки в существующий .docx (ops: replace_section, replace_block, insert_after, insert_before, append, delete_block, update_table, set_meta, set_page, set_header_footer, set_theme) и сохранить новую версию в Space. " +
+      "Передай expectedSha256 из doc.read@1 для защиты от перезаписи параллельных правок пользователя.",
+    inputSchema: schema(
+      z.object({
+        path: z.string().min(1).max(1024).describe("Путь к редактируемому .docx файлу"),
+        ops: z.array(DocPatchOp).min(1).max(200).describe("Последовательность атомарных операций редактирования"),
+        expectedSha256: z.string().regex(/^[0-9a-f]{64}$/).optional().describe("Ожидаемый SHA-256 текущей версии из doc.read@1"),
+        verifyVisual: z.boolean().optional().describe("Запускать ли визуальный контроль качества страниц (по умолчанию true)"),
+      }),
+    ),
+  },
   "space.read": {
     description: "Прочитать текст файла из пространства пользователя по пути (inbox/, docs/, artifacts/). Не подходит для изображений — для PNG/JPEG/WebP используйте image.analyze.",
     inputSchema: schema(z.object({ path: z.string(), offset: z.number().int().optional(), length: z.number().int().optional() })),
@@ -42,7 +81,7 @@ export const BUILTIN_DESCRIPTORS: Readonly<Record<string, ToolDescriptor>> = {
     description:
       "Делегировать системному агенту page-builder создание самодостаточной интерактивной HTML-страницы " +
       "(отчёт, презентация 16:9, дашборд, SVG-диаграмма, дорожная карта, матрица сравнения или спецификация). " +
-      "Агент выполняет 6 фаз проверки в изолированной песочнице Electron 45.7.0 и возвращает сохранённый HTML-артефакт и отчёт качества.",
+      "Передай исходные требования в brief. Агент проверяет поведение и оформление в Electron, исправляет дефекты и возвращает сохранённый HTML и отчёт либо причину отказа.",
     inputSchema: schema(
       z.object({
         brief: z.string().min(1).max(20_000).describe("Подробное задание: цель, аудитория, ключевые тезисы и акценты страницы"),
@@ -67,7 +106,8 @@ export const BUILTIN_DESCRIPTORS: Readonly<Record<string, ToolDescriptor>> = {
             instructions: z.string().min(1).max(10_000).describe("Что именно нужно изменить или улучшить"),
           })
           .optional(),
-        maxIterations: z.number().int().min(1).max(8).optional(),
+        resumeRunId: z.string().max(300).optional().describe("ID сохранённой попытки из page_not_published. Передай для продолжения с прежними файлами и планом."),
+        maxIterations: z.number().int().min(1).max(8).optional().describe("По умолчанию до 8 сборок. Указывай только по просьбе пользователя ограничить число попыток."),
       }),
     ),
   },
@@ -92,12 +132,14 @@ export const BUILTIN_DESCRIPTORS: Readonly<Record<string, ToolDescriptor>> = {
   },
   "page.write_files": {
     description:
-      "Сохранить структурированный план страницы (фаза plan -> plan.json) и/или записать исходные файлы React/TypeScript/CSS/JSON под src/ в песочнице (фаза generate).",
+      "Сохранить структурированный план страницы (фаза plan -> plan.json) и/или создать файлы под src/. Для исправлений используй edits с точным уникальным фрагментом before. Найди его через read с find или line. Все правки применяются к одной исходной версии.",
     inputSchema: schema(
       z.object({
         files: z.record(z.string(), z.union([z.string(), z.object({ base64: z.string() })])).optional(),
         delete: z.array(z.string()).optional(),
         reset: z.boolean().optional(),
+        edits: z.array(z.object({ path: z.string(), before: z.string().min(1).max(32768), after: z.string().max(32768) })).min(1).max(32).optional(),
+        read: z.object({ path: z.string(), find: z.string().optional(), line: z.number().int().positive().optional(), offset: z.number().int().nonnegative().optional() }).optional().describe("Прочитать фрагмент исходника черновика с символьного смещения, без записи файлов"),
         plan: z
           .object({
             kind: z.enum(["report", "presentation", "dashboard", "diagram", "timeline", "comparison", "spec"]),
@@ -106,6 +148,7 @@ export const BUILTIN_DESCRIPTORS: Readonly<Record<string, ToolDescriptor>> = {
             locale: z.enum(["ru", "en"]).optional(),
             skillsUsed: z.array(z.string().min(1)).max(10).optional(),
             sections: z.array(z.object({ id: z.string(), title: z.string(), components: z.array(z.string()).optional(), notes: z.string().optional() })).min(1),
+            acceptanceCriteria: z.array(z.string().trim().min(1).max(400)).min(1).max(16).optional(),
             dataBindings: z.array(z.string()).optional(),
             scenarios: z.array(z.string()).optional(),
             viewports: z.array(z.string()).optional(),
@@ -115,11 +158,11 @@ export const BUILTIN_DESCRIPTORS: Readonly<Record<string, ToolDescriptor>> = {
     ),
   },
   "page.build": {
-    description: "Собрать проект в песочнице в единый самодостаточный HTML-файл (<= 10 МБ) с проверкой TypeScript и контролем maxIterations.",
-    inputSchema: schema(z.object({})),
+    description: "Собрать проект в песочнице в единый самодостаточный HTML-файл (<= 10 МБ) с проверкой TypeScript и контролем maxIterations. restore:true возвращает последнюю прошедшую page.check версию без расходования сборки.",
+    inputSchema: schema(z.object({ restore: z.boolean().optional() })),
   },
   "page.behave": {
-    description: "Прогнать интерактивные сценарии взаимодействия (click, hover, type, select, press, scroll, resize, wait, assert) в свежей сессии Electron 45.7.0 с повторными проверками.",
+    description: "Прогнать интерактивные сценарии взаимодействия (click, hover, type, select, press, scroll, resize, wait, assert) в чистой сессии Electron. Для click и hover по графику укажи position:{x,y} в CSS-пикселях от верхнего левого угла элемента. Для подсказок проверь hover и assert с visible:true и textContains. Кадр будет записан автоматически. Проверь эффект действия, например steps: [{action:'click',selector:'#north'},{action:'assert',selector:'#total',expect:{textContains:'125'}}].",
     inputSchema: schema(
       z.object({
         kind: z.enum(["report", "presentation", "dashboard", "diagram", "timeline", "comparison", "spec"]).optional(),
@@ -150,19 +193,16 @@ export const BUILTIN_DESCRIPTORS: Readonly<Record<string, ToolDescriptor>> = {
     ),
   },
   "page.review": {
-    description: "Выполнить визуальное VLM-ревью скриншотов текущей сборки по 8 критериям (1–5) и критериям вида страницы, записав доверенный вердикт в шлюз песочницы.",
+    description: "Сопоставить исходное задание со снимками и результатами тестов текущей сборки. Возвращает decision (accept/refine/repair), evidence, issues и buildsRemaining.",
     inputSchema: schema(
       z.object({
         buildHash: z.string().min(1),
         kind: z.enum(["report", "presentation", "dashboard", "diagram", "timeline", "comparison", "spec"]),
-        screenshots: z.array(z.object({ viewport: z.string(), blobRef: z.string().startsWith("blob://") })).min(1).max(8),
-        brief: z.string().max(4000).optional(),
-        title: z.string().max(300).optional(),
       }),
     ),
   },
   "page.snapshot": {
-    description: "Опубликовать проверенный самодостаточный HTML-артефакт {slug}.html и отчёт {slug}.report.json в Space после прохождения всех шлюзов (или с force: true для best_effort).",
+    description: "Опубликовать проверенный самодостаточный HTML-артефакт {slug}.html и отчёт {slug}.report.json в Space после повторного открытия HTML. force допускается только для косметического refine после последней сборки.",
     inputSchema: schema(
       z.object({
         slug: z.string().regex(/^[a-z0-9][a-z0-9-]{0,80}$/).describe("Латинский слаг имени файла без расширения"),

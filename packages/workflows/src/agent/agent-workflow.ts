@@ -50,6 +50,8 @@ import type {
   ChatMessageData,
   ModelResponseData,
   PendingApproval,
+  PersonalPublishMeta,
+  PersonalSearchMessageMeta,
   QueuedMessage,
   RunSetup,
   RunStatus,
@@ -75,6 +77,8 @@ export interface RunActivities {
 
 export interface ModelActivities {
   callModel(input: {
+    agentId?: string;
+    engine?: TurnState["engine"];
     request: { model: RunSetup["model"]; system?: string; messages: readonly ChatMessageData[]; tools: readonly { key: string; description: string; inputSchema: Record<string, unknown> }[]; responseSchema?: Record<string, unknown> };
     stream?: {
       key: string;
@@ -117,13 +121,28 @@ const VERSION_SWITCH_PATCH = "harness-agent-version-switch";
 const SA_STATUS_PATCH = "observability-sa-status";
 const FARM_TURN_FLUSH_PATCH = "observability-farm-turn-flush";
 const PAGE_DELEGATED_PATCH = "page-delegated-child";
+const SEARCH_INDEX_PATCH = "search-index-v1";
 const SA_STATUS_KEY = defineSearchAttributeKey("status", SearchAttributeType.KEYWORD);
+
+/** 1-based display sequence matching `toShownMessages(messages)` at `targetIndex`. */
+function shownSeqAt(msgs: readonly ChatMessageData[], targetIndex: number): number {
+  let seq = 0;
+  const end = Math.min(targetIndex, msgs.length - 1);
+  for (let i = 0; i <= end; i += 1) {
+    const m = msgs[i]!;
+    if (m.role === "user" || (m.role === "assistant" && m.content)) {
+      seq += 1;
+    }
+  }
+  return Math.max(1, seq);
+}
 
 export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResult> {
   const info = workflowInfo();
   const workflowId = info.workflowId;
   const isHarness = input.kind === "harness";
   const isSilentDelegated = Boolean(input.delegated?.silent) && patched(PAGE_DELEGATED_PATCH);
+  const verifyPage = isSilentDelegated && input.agentId === "page-builder" && patched("page-builder-verified-delivery-v1");
   // Farm events (approval requests, status) are routed to the owner's harness stream (design decision 7).
   const streamKey = input.streamKey ?? (isHarness ? workflowId : harnessWorkflowId(input.tenant, input.userId));
   const c: CarriedState | undefined = input.carried;
@@ -320,8 +339,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       ...e,
     } as AgentEvent);
   };
-  const publish = async (events: StreamEventDraft[]): Promise<void> => {
-    if (!streamKey || (events.length === 0 && agentEvents.length === 0)) return;
+  const publish = async (events: StreamEventDraft[], personalMeta?: PersonalPublishMeta): Promise<void> => {
+    if (!streamKey || (events.length === 0 && agentEvents.length === 0 && !personalMeta)) return;
     const decorated: StreamEventDraft[] = input.spaceId
       ? events.map((ev) =>
           ev.type === "notification" || ev.type === "conversation.switched" || ev.type === "thread.message"
@@ -337,8 +356,21 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       : events;
     const batch = agentEvents;
     agentEvents = [];
-    await run.publishStream({ streamKey, events: decorated, ...(batch.length > 0 ? { agentEvents: batch } : {}) });
+    await run.publishStream({
+      streamKey,
+      events: decorated,
+      ...(batch.length > 0 ? { agentEvents: batch } : {}),
+      ...(personalMeta ? { personalMeta } : {}),
+    });
   };
+  const personalMetaFor = (items?: readonly PersonalSearchMessageMeta[]): PersonalPublishMeta => ({
+    tenant: input.tenant,
+    userId: input.userId,
+    conversationId,
+    title: conversationTitle(messages),
+    updatedAt: new Date(conversationUpdatedMs).toISOString(),
+    ...(items?.length ? { messages: items } : {}),
+  });
   const emitTurnCompleted = (t: TurnState): void => {
     const start = t.usageStart ?? ZERO;
     emit({
@@ -381,9 +413,25 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         break;
       }
       const next = queue.shift() as QueuedMessage;
-      messages.push({ role: "user", content: withAttachments(next.text, next.attachments) });
+      const userIdx = messages.push({ role: "user", content: withAttachments(next.text, next.attachments) }) - 1;
       turn = { steps: 0, tokens: 0, activeMs: 0, responseSeq: messages.length, localRead: false, calls: [], usageStart: usage };
       currentDevice = next.deviceId;
+      if (isHarness && patched(SEARCH_INDEX_PATCH)) {
+        const ts = new Date(conversationUpdatedMs).toISOString();
+        await publish(
+          [],
+          personalMetaFor([
+            {
+              role: "user",
+              messageId: String(userIdx),
+              seq: shownSeqAt(messages, userIdx),
+              text: next.text,
+              ...(next.attachments?.length ? { attachments: [...next.attachments] } : {}),
+              ts,
+            },
+          ]),
+        );
+      }
     }
     setStatus("running");
     if (onceSessionExpired(input.kind, lastUserActivityMs, Date.now())) onceApproved = new Set();
@@ -436,7 +484,16 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       break;
     }
     if (outcome.kind === "limit") {
-      if (isHarness) await publish([{ type: "assistant.message", responseId: `${workflowId}#${messages.length}`, text: outcome.message }]);
+      const limitIdx = messages.length;
+      const limitSeq = shownSeqAt([...messages, { role: "assistant", content: outcome.message }], limitIdx);
+      const limitTs = new Date(Date.now()).toISOString();
+      if (isHarness) {
+        conversationUpdatedMs = Date.now();
+        await publish(
+          [{ type: "assistant.message", responseId: `${workflowId}#${messages.length}`, text: outcome.message }],
+          personalMetaFor([{ role: "assistant", messageId: String(limitIdx), seq: limitSeq, text: outcome.message, ts: limitTs }]),
+        );
+      }
       messages.push({ role: "assistant", content: outcome.message });
       if (!isHarness) {
         finalStatus = outcome.status;
@@ -507,6 +564,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
           ...(input.spaceId ? { spaceId: input.spaceId } : {}),
         })
       : [];
+    let prematureFinish = false;
     const tools = new Map<string, RunTool>([...setup.tools, ...turnTools].map((x) => [x.key, x]));
 
     for (;;) {
@@ -526,6 +584,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       let resp: ModelResponseData;
       try {
         resp = await model.callModel({
+          ...(patched("harness-engine-v1") ? { agentId: isHarness ? "harness" : input.agentId, engine: t.engine } : {}),
           request: {
             model: setup.model,
             system: setup.system + UNTRUSTED_NOTE,
@@ -555,17 +614,37 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         if (isCancellation(e)) throw e;
         return { kind: "failed" };
       }
+      if (resp.engine) t.engine = resp.engine;
       t.activeMs += Date.now() - started;
       t.steps += 1;
       t.tokens += resp.usage.totalTokens;
       usage = addUsage(usage, resp.usage);
 
       if (resp.toolCalls.length === 0) {
-        messages.push({ role: "assistant", content: resp.text });
+        // A silent builder completes on a saved artifact. Give it one opportunity to recover from an early stop.
+        if (verifyPage) {
+          if (prematureFinish) return { kind: "failed" };
+          prematureFinish = true;
+          messages.push({ role: "assistant", content: resp.text });
+          messages.push({
+            role: "user",
+            content: patched("page-verification-retry-v1")
+                ? "Страница ещё не сохранена. Если не хватает подтверждения поведения, повтори page.behave на текущей сборке и затем page.review с тем же buildHash. Лимит сборок не ограничивает проверки. Для подсказки используй hover и assert с visible:true и textContains. Если исправление невозможно, укажи причину."
+                : "Страница ещё не сохранена. Сверь результаты с брифом. Если проверка или исправление возможны, вызови нужный инструмент. Если публикация невозможна, кратко укажи препятствие и остановись.",
+          });
+          continue;
+        }
+        const assistantIdx = messages.push({ role: "assistant", content: resp.text }) - 1;
         // Farm agent response is not written to the conversation; the user receives the outcome via task.update and harness.
         emitTurnCompleted(t);
-        if (isHarness) await publish([{ type: "assistant.message", responseId, text: resp.text }]);
-        else if (patched(FARM_TURN_FLUSH_PATCH)) await publish([]);
+        if (isHarness) {
+          conversationUpdatedMs = Date.now();
+          const ts = new Date(conversationUpdatedMs).toISOString();
+          const items: PersonalSearchMessageMeta[] = resp.text
+            ? [{ role: "assistant", messageId: String(assistantIdx), seq: shownSeqAt(messages, assistantIdx), text: resp.text, ts }]
+            : [];
+          await publish([{ type: "assistant.message", responseId, text: resp.text }], personalMetaFor(items));
+        } else if (patched(FARM_TURN_FLUSH_PATCH)) await publish([]);
         return { kind: "done" };
       }
       messages.push({ role: "assistant", content: resp.text, toolCalls: resp.toolCalls });
@@ -575,6 +654,25 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
 
   /** Single-step tool calls: validation, approval, execution. Calls not requiring approval do not wait for others. */
   async function processCalls(t: TurnState, tools: Map<string, RunTool>): Promise<TurnOutcome | undefined> {
+    if (verifyPage) {
+      // Calls share one mutable sandbox. Never race a build, test, review or publication against another call.
+      for (const cs of t.calls) {
+        if (await processCall(t, cs, tools) === "continue_as_new") return { kind: "continue_as_new" };
+        const result = cs.result;
+        if (result?.role !== "tool") continue;
+        messages.push(result);
+        if (result.tool === "page.snapshot@1" && !result.isError) {
+          const output = result.output as { content?: { artifact?: { path?: string } } };
+          if (output?.content?.artifact?.path) {
+            t.calls = [];
+            emitTurnCompleted(t);
+            return { kind: "done" };
+          }
+        }
+      }
+      t.calls = [];
+      return undefined;
+    }
     const results = await Promise.all(t.calls.map((cs) => processCall(t, cs, tools)));
     if (results.some((r) => r === "continue_as_new")) return { kind: "continue_as_new" };
     for (const cs of t.calls) if (cs.result) messages.push(cs.result);
@@ -592,6 +690,15 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       cs.result = toolError(call, "denied", `tool ${call.tool} is not allowed for this agent`);
       emit({ type: "tool.called", toolCallId: call.id, tool: call.tool, outcome: "denied", durationMs: 0 });
       return "ok";
+    }
+    if (call.tool === "space.save_artifact@1" && tools.has("page.create@1") && patched("page-builder-route-html-v1")) {
+      const file = call.input as { name?: unknown; mediaType?: unknown } | null;
+      if (/\.html?$/i.test(String(file?.name ?? "").trim()) || /^text\/html(?:\s*;|$)/i.test(String(file?.mediaType ?? "").trim())) {
+        cs.status = "done";
+        cs.result = toolError(call, "page_verification_required", "Создай HTML через page.create@1 с исходным заданием пользователя для проверки страницы перед публикацией.");
+        emit({ type: "tool.called", toolCallId: call.id, tool: call.tool, outcome: "denied", durationMs: 0 });
+        return "ok";
+      }
     }
     if (cs.status === "new") {
       const plan = planApproval(tool, { onceApproved, localReadInTurn: t.localRead, othersJoinedTurn: false });
@@ -659,6 +766,19 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       cs.result = toolError(call, "tool_unavailable", `tool ${call.tool} is not available`);
       return "ok";
     }
+    let toolInput = call.input;
+    const draft = t.pageDraft;
+    if (call.tool === "page.create@1" && draft && toolInput && typeof toolInput === "object") {
+      const next = toolInput as { brief?: string; resumeRunId?: string };
+      if (next.resumeRunId === draft.runId || (!next.resumeRunId && next.brief === draft.brief)) {
+        if (draft.retried) {
+          cs.status = "done";
+          cs.result = toolError(call, "page_not_published", `Черновик сохранён. Для продолжения дождись следующего запроса пользователя. resumeRunId=${draft.runId}`);
+          return "ok";
+        }
+        toolInput = { ...next, resumeRunId: draft.runId };
+      }
+    }
     const summary = summarizeToolCall(call.tool, call.input);
     if (!isSilentDelegated) await publish([{ type: "tool.started", toolCallId: call.id, tool: call.tool, ...(summary ? { summary } : {}) }]);
     const started = Date.now();
@@ -669,7 +789,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         workflowId,
         toolCallId: call.id,
         tool: call.tool,
-        input: call.input,
+        input: toolInput,
         tenant: input.tenant,
         userId: input.userId,
         agentId: input.agentId,
@@ -696,10 +816,26 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       }
     }
     if (tool.source === "local" && (call.tool === "fs.read" || call.tool === "fs.search")) t.localRead = true;
-    const toolOutcome = out.ok ? "ok" : out.error.code === "denied" ? "denied" : "failed";
     const routedName = routeTool(call.tool)?.name;
+    if (routedName === "page.create" && out.ok && "output" in out && patched("page-builder-failed-result-v1")) {
+      const page = out.output as { status?: string; summary?: string; resumeRunId?: string } | null;
+      if (page?.status === "failed") {
+        let message = page.summary || "Страница не опубликована";
+        if (page.resumeRunId && patched("page-resume-v1")) {
+          const source = toolInput as { brief: string; resumeRunId?: string };
+          t.pageDraft = { runId: page.resumeRunId, brief: source.brief, retried: !!source.resumeRunId };
+          message += ` resumeRunId=${page.resumeRunId}. ${source.resumeRunId ? "Дождись запроса пользователя." : "Продолжай только с этим черновиком."}`;
+        }
+        out = { ok: false, error: { code: "page_not_published", message } };
+      } else if (page?.status) {
+        t.pageDraft = undefined;
+      }
+    }
+    const toolOutcome = out.ok ? "ok" : out.error.code === "denied" ? "denied" : "failed";
     const saved =
-      out.ok && "output" in out && (routedName === "space.save_artifact" || routedName === "page.create")
+      out.ok &&
+      "output" in out &&
+      (routedName === "space.save_artifact" || routedName === "page.create" || routedName === "doc.create" || routedName === "doc.edit")
         ? artifactOf(routedName, out.output)
         : undefined;
     const errorCode = !out.ok && out.error.code ? out.error.code.slice(0, 100) : undefined;
@@ -785,13 +921,17 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   async function deliverTaskResults(): Promise<void> {
     const results = taskResults.splice(0);
     const events: StreamEventDraft[] = [];
+    const personalItems: PersonalSearchMessageMeta[] = [];
+    conversationUpdatedMs = Date.now();
+    const ts = new Date(conversationUpdatedMs).toISOString();
     for (const r of results) {
       const verdict = r.status === "completed" ? "завершена" : r.status === "cancelled" ? "отменена" : "завершилась с ошибкой";
       const text = `Задача «${r.title}» (${r.agentId}) ${verdict}.${r.text ? `\n\n${r.text}` : ""}`;
-      messages.push({ role: "assistant", content: text });
+      const idx = messages.push({ role: "assistant", content: text }) - 1;
+      personalItems.push({ role: "assistant", messageId: String(idx), seq: shownSeqAt(messages, idx), text, ts });
       events.push({ type: "assistant.message", responseId: `${workflowId}#task:${r.taskId}`, text });
     }
-    await publish(events);
+    await publish(events, isHarness ? personalMetaFor(personalItems) : undefined);
     // Completion notification: sent to the client or, if closed, via an external channel. Failure does not affect the task outcome.
     for (const r of results) {
       try {
@@ -892,7 +1032,7 @@ function isRunRevoked(e: unknown): boolean {
   return e instanceof ActivityFailure && e.cause instanceof ApplicationFailure && e.cause.type === "RunRevoked";
 }
 
-/** Saved artifact card for the client: path, title, type, and optional page verification metadata. */
+/** Saved artifact card for the client: path, title, type, and optional page/doc verification metadata. */
 function artifactOf(
   toolName: string,
   output: unknown,
@@ -908,8 +1048,87 @@ function artifactOf(
         reportPath?: string;
         kind?: string;
       };
+      doc?: {
+        pageCount?: number;
+        wordCount: number;
+        sectionsCount: number;
+        fidelity: "lossless" | "imported";
+        visualStatus?: "passed" | "skipped" | "warnings";
+        visualIssues?: string[];
+      };
     }
   | undefined {
+  if (toolName === "doc.create" || toolName === "doc.edit") {
+    const res = output as {
+      path?: unknown;
+      title?: unknown;
+      wordCount?: unknown;
+      sectionsCount?: unknown;
+      pageCount?: unknown;
+      fidelity?: unknown;
+      visualStatus?: unknown;
+      visualIssues?: unknown;
+      artifact?: {
+        path?: unknown;
+        title?: unknown;
+        mediaType?: unknown;
+        doc?: {
+          pageCount?: unknown;
+          wordCount?: unknown;
+          sectionsCount?: unknown;
+          fidelity?: unknown;
+          visualStatus?: unknown;
+          visualIssues?: unknown;
+        };
+      };
+    } | null;
+    if (!res) return undefined;
+    const art = res.artifact;
+    const path = typeof art?.path === "string" ? art.path : typeof res.path === "string" ? res.path : undefined;
+    const title = typeof art?.title === "string" ? art.title : typeof res.title === "string" ? res.title : undefined;
+    if (!path || !title) return undefined;
+    const mediaType =
+      typeof art?.mediaType === "string"
+        ? art.mediaType
+        : "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    const src = art?.doc ?? res;
+    const wordCount =
+      typeof src.wordCount === "number" && Number.isInteger(src.wordCount) && src.wordCount >= 0 ? src.wordCount : undefined;
+    const sectionsCount =
+      typeof src.sectionsCount === "number" && Number.isInteger(src.sectionsCount) && src.sectionsCount >= 0
+        ? src.sectionsCount
+        : undefined;
+    const fidelity = src.fidelity === "lossless" || src.fidelity === "imported" ? src.fidelity : "lossless";
+    const pageCount =
+      typeof src.pageCount === "number" && Number.isInteger(src.pageCount) && src.pageCount > 0 ? src.pageCount : undefined;
+    const visualStatus =
+      src.visualStatus === "passed" || src.visualStatus === "skipped" || src.visualStatus === "warnings"
+        ? src.visualStatus
+        : undefined;
+    const visualIssues = Array.isArray(src.visualIssues)
+      ? src.visualIssues
+          .filter((s): s is string => typeof s === "string" && s.length > 0)
+          .map((s) => s.slice(0, 500))
+          .slice(0, 20)
+      : undefined;
+    return {
+      path,
+      title: title.slice(0, 500),
+      mediaType,
+      ...(wordCount !== undefined && sectionsCount !== undefined
+        ? {
+            doc: {
+              ...(pageCount !== undefined ? { pageCount } : {}),
+              wordCount,
+              sectionsCount,
+              fidelity,
+              ...(visualStatus ? { visualStatus } : {}),
+              ...(visualIssues?.length ? { visualIssues } : {}),
+            },
+          }
+        : {}),
+    };
+  }
   if (toolName === "page.create") {
     const res = output as {
       status?: unknown;
@@ -1001,6 +1220,16 @@ export function summarizeToolCall(tool: string, input: unknown): string | undefi
       return name ? `Загружает файл ${name}` : "Загружает файл";
     case "doc.parse":
       return name ? `Разбирает документ ${name}` : "Разбирает документ";
+    case "doc.create": {
+      const bp = rec?.blueprint && typeof rec.blueprint === "object" ? (rec.blueprint as { meta?: { title?: unknown } }) : null;
+      const bpTitle = typeof bp?.meta?.title === "string" && bp.meta.title.trim() ? bp.meta.title.trim() : undefined;
+      const target = bpTitle ?? strField(rec, ["slug", "path"]);
+      return target ? `Создаёт документ «${shortText(target, 36)}»` : "Создаёт документ Word";
+    }
+    case "doc.read":
+      return name ? `Читает структуру документа ${name}` : "Читает документ Word";
+    case "doc.edit":
+      return name ? `Редактирует документ ${name}` : "Редактирует документ Word";
     case "image.analyze":
       return name ? `Анализирует изображение ${name}` : "Анализирует изображение";
     case "web.fetch":

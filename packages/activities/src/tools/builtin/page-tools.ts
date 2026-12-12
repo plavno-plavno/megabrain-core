@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { ArtifactCard } from "@megabrain/contracts";
@@ -6,6 +7,7 @@ import ExcelJS from "exceljs";
 import { z } from "zod";
 import type { BlobStore } from "../../blob/store.js";
 import type { SpaceClient } from "../space.js";
+import { applyPageEdits, PageEdit, readSource } from "./page-edits.js";
 import { ToolError, type ToolCallContext, type ToolHandler } from "../types.js";
 import {
   SandboxTransportError,
@@ -14,6 +16,7 @@ import {
 } from "./page-sandbox-manager.js";
 import {
   publishPageProgress,
+  type PageDraft,
   type PageScreenshotRef,
   type PageSessionState,
   type PageSessionStore,
@@ -44,6 +47,7 @@ export const PagePlanSchema = z.object({
     .max(50),
   dataBindings: z.array(z.string().max(400)).max(50).optional(),
   scenarios: z.array(z.string().max(400)).max(20).optional(),
+  acceptanceCriteria: z.array(z.string().trim().min(1).max(400)).min(1).max(16).optional(),
   viewports: z.array(z.string().max(60)).max(10).optional(),
 });
 
@@ -71,11 +75,19 @@ const WriteFilesInput = z
     files: z.record(z.string(), z.union([z.string(), z.object({ base64: z.string() })])).optional(),
     delete: z.array(z.string()).optional(),
     reset: z.boolean().optional(),
+    edits: z.array(PageEdit).min(1).max(32).optional(),
+    read: z.object({
+      path: z.string().min(1),
+      find: z.string().min(1).max(512).optional(),
+      line: z.number().int().positive().optional(),
+      offset: z.number().int().nonnegative().default(0),
+    }).refine(v => !v.line || (!v.find && !v.offset), "Use line or find with offset").optional(),
     plan: PagePlanSchema.optional(),
   })
-  .refine((v) => Boolean(v.files || v.delete?.length || v.reset || v.plan), {
-    message: "expected files, delete, reset, or plan",
-  });
+  .refine(v => {
+    const write = Boolean(v.files || v.delete?.length || v.reset || v.plan);
+    return Number(write) + Number(!!v.read) + Number(!!v.edits) === 1;
+  }, { message: "Use read or edits alone, or supply files, delete, reset, or plan" });
 
 const BehaveInput = z.object({
   kind: PageKindSchema.optional(),
@@ -231,16 +243,93 @@ function isPngBytes(buf: Uint8Array): boolean {
   );
 }
 
+async function nextDraft(store: PageSessionStore, id: string, patch: {
+  files?: PageDraft["files"]; delete?: string[]; reset?: boolean;
+}): Promise<PageDraft> {
+  const previous = patch.reset ? undefined : await store.getDraft(id);
+  const files = { ...previous?.files, ...patch.files };
+  const deleted = new Set(previous?.deleted);
+  for (const key of Object.keys(patch.files ?? {})) deleted.delete(key);
+  for (const key of patch.delete ?? []) {
+    delete files[key];
+    deleted.add(key);
+  }
+  const draft = { files, deleted: [...deleted] };
+  if (Buffer.byteLength(JSON.stringify(draft)) > 16 * 1024 * 1024) {
+    throw new ToolError("too_large", "Editable project exceeds the draft limit of 16 MiB");
+  }
+  return draft;
+}
+
 async function acquireAndBind(deps: PageSandboxToolsDeps, ctx: ToolCallContext): Promise<{ conn: SandboxConnection; session: PageSessionState | undefined }> {
   const session = await deps.sessions.get(ctx.runId);
   const conn = await deps.sandbox.acquire(ctx.runId, {
     ...(session?.maxIterations ? { maxIterations: session.maxIterations } : {}),
   });
   if (session && JSON.stringify(session.endpoint) !== JSON.stringify(conn.endpoint)) {
-    const updated = await deps.sessions.update(ctx.runId, (cur) => ({ ...cur, endpoint: conn.endpoint }));
+    const draft = await deps.sessions.getDraft(ctx.runId);
+    if (session.resumedFrom && !draft) throw new ToolError("draft_unavailable", "Срок хранения черновика истёк");
+    if (draft) {
+      await conn.request("POST", "/files", { files: draft.files, delete: draft.deleted });
+    }
+    const updated = await deps.sessions.update(ctx.runId, (cur) => ({
+      ...(cur.endpoint ? { ...invalidateBuild(cur), checkpoint: undefined } : cur), endpoint: conn.endpoint,
+    }));
     return { conn, session: updated };
   }
   return { conn, session };
+}
+
+function currentKind(session: PageSessionState | undefined, kind?: PageKind): PageKind | undefined {
+  const expected = session?.requestedKind ?? session?.kind;
+  if (kind && expected && expected !== kind) throw new ToolError("invalid_input", `This page is a ${expected}, not a ${kind}`);
+  return expected ?? kind;
+}
+
+function assertWritable(session?: PageSessionState): void {
+  if (session && session.iterations >= session.maxIterations) {
+    throw new ToolError("MAX_ITERATIONS_EXCEEDED", "Лимит сборок исчерпан. Текущая версия сохранена. Для проверки используй page.behave и page.review без изменения файлов.");
+  }
+}
+
+function previousFindings(cur: PageSessionState) {
+  return cur.lastReview?.issues.length ? cur.lastReview : cur.previousReview;
+}
+
+function invalidateBuild(cur: PageSessionState): PageSessionState {
+  return {
+    ...cur,
+    previousReview: previousFindings(cur),
+    lastBuild: undefined,
+    lastReview: undefined,
+    lastCheck: undefined,
+    lastBehave: undefined,
+    lastSnapshot: undefined,
+  };
+}
+
+function progressImage(value?: string) {
+  if (!value || value.length > 700_000 || !/^data:image\/jpeg;base64,\/9j\/[A-Za-z0-9+/]+=*$/.test(value)) return {};
+  return Buffer.byteLength(value.slice(23), "base64") <= MAX_THUMBNAIL_BYTES ? { thumbnail: value } : {};
+}
+
+async function restoreChecked(deps: PageSandboxToolsDeps, conn: SandboxConnection, session: PageSessionState) {
+  const build = session.checkpoint;
+  const draft = await deps.sessions.getDraft(session.runId, "checked");
+  if (!build || !draft) throw new ToolError("GATE_NOT_MET", "No technically checked version available");
+  const restored = await conn.request<{ hash: string; thumbnail?: string }>("POST", "/restore", { hash: build.hash }).catch(mapSandboxError);
+  if (restored.hash !== build.hash) throw new ToolError("GATE_NOT_MET", "Checkpoint mismatch");
+  await deps.sessions.saveDraft(session.runId, draft);
+  await deps.sessions.update(session.runId, cur => ({
+    ...invalidateBuild(cur), lastBuild: build, lastFailure: undefined,
+  }));
+  await publishPageProgress(deps.stream, session, {
+    phase: "generate", ...progressImage(restored.thumbnail), message: "Восстановлена последняя версия без технических ошибок. Проверки нужно повторить.",
+  });
+  return {
+    ok: true, restored: true, hash: build.hash, iterations: session.iterations, maxIterations: session.maxIterations,
+    buildsRemaining: session.maxIterations - session.iterations, nextAction: "Повтори page.check, сценарии и page.review на восстановленной версии.",
+  };
 }
 
 function mapSandboxError(e: unknown): never {
@@ -304,6 +393,8 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
         const parsed = LoadDataInput.safeParse(raw);
         if (!parsed.success) throw new ToolError("invalid_input", parsed.error.issues[0]?.message ?? "invalid load_data input");
 
+        const current = await deps.sessions.get(ctx.runId);
+        assertWritable(current);
         const filesToWrite: Record<string, string> = {};
         const loaded: Record<string, unknown>[] = [];
         let totalBytes = 0;
@@ -426,7 +517,10 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
 
         const { conn } = await acquireAndBind(deps, ctx);
         try {
+          const draft = await nextDraft(deps.sessions, ctx.runId, { files: filesToWrite });
           await conn.request("POST", "/files", { files: filesToWrite });
+          await deps.sessions.saveDraft(ctx.runId, draft);
+          if (Object.keys(filesToWrite).length) await deps.sessions.update(ctx.runId, invalidateBuild);
         } catch (e) {
           mapSandboxError(e);
         }
@@ -445,8 +539,17 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
         let planPath: string | undefined;
         let session = await deps.sessions.get(ctx.runId);
 
+        if (parsed.data.read) {
+          const { path } = parsed.data.read;
+          const draft = await deps.sessions.getDraft(ctx.runId);
+          const text = draft?.files[path];
+          if (!session || typeof text !== "string") throw new ToolError("invalid_input", "No editable text file at that path");
+          return { path, ...readSource(text, parsed.data.read) };
+        }
+        assertWritable(session);
         if (parsed.data.plan) {
           const plan = parsed.data.plan;
+          currentKind(session, plan.kind);
           const saved = await deps.space.call<ArtifactCard>(ctx.runId, "POST", "/v1/artifacts", {
             name: "plan.json",
             title: `План страницы: ${plan.title}`,
@@ -462,25 +565,44 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
               kind: plan.kind,
               title: plan.title,
               planPath: saved.path,
+              plan: { acceptanceCriteria: plan.acceptanceCriteria ?? plan.sections.map((s) => s.title), scenarios: plan.scenarios ?? [] },
+              lastReview: undefined,
               ...(plan.skillsUsed ? { skillsUsed: plan.skillsUsed } : {}),
             }))) ?? session;
           await publishPageProgress(deps.stream, session, {
             phase: "plan",
+            plan: { title: plan.title, sections: plan.sections.map(section => section.title) },
             message: `План страницы «${plan.title}» сохранён (${plan.sections.length} секц.)`,
           });
         }
 
         let written: string[] = [];
         let deleted: string[] = [];
-        if (parsed.data.files || parsed.data.delete?.length || parsed.data.reset) {
+        const previous = !parsed.data.reset && (parsed.data.edits || parsed.data.files)
+          ? await deps.sessions.getDraft(ctx.runId) : undefined;
+        const patch = parsed.data.edits ? applyPageEdits(previous, parsed.data.edits) : undefined;
+        const supplied = patch?.files ?? parsed.data.files;
+        // A model may resend unchanged modules. Do not discard checks or charge a rebuild for them.
+        const files = supplied && Object.fromEntries(Object.entries(supplied).filter(([path, content]) => {
+          const old = previous?.files[path];
+          return typeof content === "string" ? old !== content
+            : typeof old !== "object" || old.base64 !== content.base64;
+        }));
+        if ((files && Object.keys(files).length) || parsed.data.delete?.length || parsed.data.reset) {
+          if (parsed.data.reset && (session?.iterations || session?.resumedFrom)) {
+            throw new ToolError("invalid_input", "Use files and delete to revise the page within its existing build budget");
+          }
           const acquired = await acquireAndBind(deps, ctx);
           session = acquired.session ?? session;
           try {
+            const draft = await nextDraft(deps.sessions, ctx.runId, { ...parsed.data, files });
             const res = await acquired.conn.request<{ ok: true; written: string[]; deleted: string[] }>("POST", "/files", {
-              ...(parsed.data.files ? { files: parsed.data.files } : {}),
+              ...(files ? { files } : {}),
               ...(parsed.data.delete ? { delete: parsed.data.delete } : {}),
               ...(parsed.data.reset ? { reset: parsed.data.reset } : {}),
             });
+            await deps.sessions.update(ctx.runId, invalidateBuild);
+            await deps.sessions.saveDraft(ctx.runId, draft);
             written = res.written;
             deleted = res.deleted;
           } catch (e) {
@@ -488,20 +610,31 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
           }
           await publishPageProgress(deps.stream, session, {
             phase: "generate",
-            message: `Записано файлов: ${written.length}`,
+            message: patch ? patch.changes.map(({ path, firstLine, lastLine, replacementLines }) =>
+              `Правка ${path} · строки ${firstLine}–${lastLine} → ${replacementLines}`).join("\n") :
+              `Обновлено файлов: ${written.length}. ${written.slice(0, 8).join(", ")}`.slice(0, 500),
           });
         }
 
-        return { ok: true, written, deleted, ...(planPath ? { planPath } : {}) };
+        return { ok: true, written, deleted, ...(patch ? { changes: patch.changes } : {}), ...(planPath ? { planPath } : {}) };
       },
     },
 
     // 3. page.build@1
     {
       name: "page.build",
-      async execute(_key, _raw, ctx) {
+      async execute(_key, raw, ctx) {
+        const options = z.object({ restore: z.boolean().optional() }).safeParse(raw ?? {});
+        if (!options.success) throw new ToolError("invalid_input", "Expected {restore?:boolean}");
         ctx.heartbeat({ phase: "build" });
         const { conn, session } = await acquireAndBind(deps, ctx);
+        if (!session?.planPath) throw new ToolError("GATE_NOT_MET", "Save a plan with acceptance criteria before building");
+        if (options.data.restore) return restoreChecked(deps, conn, session);
+        assertWritable(session);
+        if (session.lastBuild && !session.lastBuild.typeErrors.length) {
+          return { ...session.lastBuild, ok: true, reused: true, iterations: session.iterations, maxIterations: session.maxIterations,
+            buildsRemaining: session.maxIterations - session.iterations };
+        }
         let res: {
           ok: boolean;
           code?: string;
@@ -510,6 +643,7 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
           maxIterations: number;
           hash?: string;
           files?: string[];
+          thumbnail?: string;
           bytes?: number;
           maxBytes?: number;
           typeErrors: string[];
@@ -517,18 +651,18 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
           warnings?: string;
         };
         try {
-          res = await conn.request("POST", "/build", {});
+          await publishPageProgress(deps.stream, session, {
+            phase: "generate", iteration: session.iterations + 1, message: `Сборка №${session.iterations + 1}. Проверка TypeScript и упаковка HTML`,
+          });
+          res = await conn.request("POST", "/build", { kind: session.kind });
         } catch (e) {
           mapSandboxError(e);
         }
 
-        if (res.code === "BUNDLE_TOO_LARGE") {
-          throw new ToolError("BUNDLE_TOO_LARGE", res.log ?? `bundle size ${res.bytes} exceeds 10 MiB limit`);
-        }
-
         const updated = await deps.sessions.update(ctx.runId, (cur) => ({
-          ...cur,
-          iterations: res.iterations,
+          ...invalidateBuild(cur),
+          iterations: Math.max(cur.iterations + 1, res.iterations),
+          lastFailure: res.typeErrors[0] ?? (!res.ok ? res.log?.slice(-400) ?? "Build failed" : undefined),
           ...(res.ok && res.hash
             ? {
                 lastBuild: {
@@ -538,27 +672,37 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
                   typeErrors: res.typeErrors,
                   ...(res.warnings ? { warnings: res.warnings } : {}),
                 },
-                ...(cur.lastCheck?.hash !== res.hash ? { lastCheck: undefined } : {}),
-                ...(cur.lastBehave?.hash !== res.hash ? { lastBehave: undefined } : {}),
-                ...(cur.lastReview?.buildHash !== res.hash ? { lastReview: undefined } : {}),
               }
             : {}),
         }));
 
+        const iteration = updated?.iterations ?? session.iterations + 1;
+        const buildsRemaining = Math.max(0, session.maxIterations - iteration);
         await publishPageProgress(deps.stream, updated ?? session, {
           phase: "generate",
-          iteration: res.iterations,
-          message: res.ok
-            ? `Сборка #${res.iterations} завершена (${Math.round((res.bytes ?? 0) / 1024)} КБ)`
-            : `Ошибка сборки #${res.iterations}`,
+          iteration,
+          ...(res.ok && !res.typeErrors.length ? progressImage(res.thumbnail) : {}),
+          message: res.ok && !res.typeErrors.length
+            ? `Сборка #${iteration} завершена (${Math.round((res.bytes ?? 0) / 1024)} КБ)`
+            : `Ошибка сборки #${iteration}`,
         });
 
+        if (!res.ok || res.typeErrors.length) {
+          if (!buildsRemaining && updated?.checkpoint) {
+            return { ...await restoreChecked(deps, conn, updated), failedAttempt: res.typeErrors[0] ?? res.code ?? "BUILD_FAILED" };
+          }
+          if (res.code === "BUNDLE_TOO_LARGE") {
+            throw new ToolError("BUNDLE_TOO_LARGE", res.log ?? `bundle size ${res.bytes} exceeds 10 MiB limit`);
+          }
+        }
         return {
-          ok: res.ok,
+          ok: res.ok && !res.typeErrors.length,
+          buildsRemaining,
+          canRestore: !!updated?.checkpoint,
           ...(res.code ? { code: res.code } : {}),
           durationMs: res.durationMs,
-          iterations: res.iterations,
-          maxIterations: res.maxIterations,
+          iterations: iteration,
+          maxIterations: session.maxIterations,
           ...(res.hash ? { hash: res.hash } : {}),
           ...(res.bytes !== undefined ? { bytes: res.bytes } : {}),
           typeErrors: res.typeErrors,
@@ -577,7 +721,7 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
         ctx.heartbeat({ phase: "behave" });
 
         const { conn, session } = await acquireAndBind(deps, ctx);
-        const effectiveKind = parsed.data.kind ?? session?.kind;
+        const effectiveKind = currentKind(session, parsed.data.kind);
         await publishPageProgress(deps.stream, session, {
           phase: "behavior",
           message: `Проверка сценариев взаимодействия (${parsed.data.scenarios.length})`,
@@ -599,6 +743,7 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
             consoleErrors: unknown[];
             runtime: unknown[];
             screenshot?: string;
+            hoverProof?: { path: string; hoverStep: number; assertStep: number };
           }[];
         };
         try {
@@ -611,8 +756,21 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
         }
 
         const scenariosOut = [];
+        let hoverThumbnail: string | undefined;
+        const hoverProofs: { scenario: number; hoverStep: number; assertStep: number; blobRef: string }[] = [];
         for (let i = 0; i < res.scenarios.length; i += 1) {
           const sc = res.scenarios[i]!;
+          if (res.pass && sc.pass && sc.hoverProof && hoverProofs.length < 4) {
+            const { path, hoverStep, assertStep } = sc.hoverProof;
+            const bytes = await readLocal(path);
+            const digest = createHash("sha256").update(bytes).digest("hex");
+            const blobRef = `blob://page-sessions/${encodeURIComponent(ctx.runId)}/${res.hash.slice(0, 16)}/hover-${digest}.png`;
+            await deps.blobs.putBytes(blobRef, bytes, "image/png");
+            if (!hoverThumbnail && bytes.byteLength <= MAX_THUMBNAIL_BYTES && isPngBytes(bytes)) {
+              hoverThumbnail = `data:image/png;base64,${Buffer.from(bytes).toString("base64")}`;
+            }
+            hoverProofs.push({ scenario: i + 1, hoverStep: hoverStep + 1, assertStep: assertStep + 1, blobRef });
+          }
           let screenshotRef: string | undefined;
           if (sc.screenshot) {
             try {
@@ -626,6 +784,10 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
           scenariosOut.push({
             name: sc.name,
             pass: sc.pass,
+            // Record the actual actions and verified expectations, not just the scenario name.
+            steps: parsed.data.scenarios[i]?.steps.map(({ action, selector, position, offsetX, offsetY, key, text, value, expect }) => ({
+              action, selector, position, offsetX, offsetY, key, text, value, expect,
+            })),
             stepsCompleted: sc.stepsCompleted,
             totalSteps: sc.totalSteps,
             durationMs: sc.durationMs,
@@ -638,19 +800,53 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
           });
         }
 
+        const failure = scenariosOut.find((s) => !s.pass)?.error;
         const failed = scenariosOut.filter((s) => !s.pass).length;
-        const summary = { hash: res.hash, pass: res.pass, totalDurationMs: res.totalDurationMs, scenarios: scenariosOut };
+        const summary = {
+          hash: res.hash,
+          pass: res.pass,
+          ...(failure ? { firstFailure: failure.slice(0, 800) } : {}),
+          ...(!res.pass ? {
+            nextAction: scenariosOut.some(s => s.runtime.length || s.consoleErrors.length)
+              ? "Проверь ошибки страницы и сделай точечные edits при подтверждённом дефекте."
+              : "Сверь селектор, координаты и ожидаемое значение с исходником через read. Если ошибка в тесте, повтори полный набор page.behave с тем же hash. Не меняй страницу под тест.",
+            buildsRemaining: session ? session.maxIterations - session.iterations : undefined,
+          } : {}),
+          totalDurationMs: res.totalDurationMs,
+          hoverScreenshots: hoverProofs.length,
+          scenarios: scenariosOut,
+        };
+        // Preserve every scenario for the reviewer, even when layout diagnostics overflow the tool output budget.
+        const evidence = scenariosOut.map(({ name, pass, steps }) => ({
+          name,
+          pass,
+          steps: steps?.map((step) => JSON.stringify(step).slice(0, 320)),
+        }));
         await deps.sessions.update(ctx.runId, (cur) => ({
           ...cur,
+          previousReview: previousFindings(cur),
+          lastReview: undefined,
+          lastFailure: failure,
           lastBehave: {
             hash: res.hash,
             pass: res.pass,
             scenarios: scenariosOut.length,
             failed,
+            hoverProofs,
+            evidence,
             summary,
           },
         }));
 
+        await publishPageProgress(deps.stream, session, {
+          phase: "behavior",
+          behavior: { passed: scenariosOut.length - failed, total: scenariosOut.length },
+          ...(hoverThumbnail ? { thumbnail: hoverThumbnail } : {}),
+          message: [
+            `Пройдено сценариев: ${scenariosOut.length - failed}/${scenariosOut.length}. Снимков при наведении: ${hoverProofs.length}.`,
+            ...scenariosOut.map((s) => `${s.pass ? "✓" : "✗"} ${s.name} · ${s.stepsCompleted}/${s.totalSteps}`),
+          ].join("\n").slice(0, 500),
+        });
         return summary;
       },
     },
@@ -664,7 +860,7 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
         ctx.heartbeat({ phase: "check" });
 
         const { conn, session } = await acquireAndBind(deps, ctx);
-        const effectiveKind = parsed.data.kind ?? session?.kind;
+        const effectiveKind = currentKind(session, parsed.data.kind);
 
         let res: {
           hash: string;
@@ -676,6 +872,7 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
           print: { pass: boolean; issues: unknown[] };
           results: {
             viewport: string;
+            visibleText?: string;
             width: number;
             height: number;
             pass: boolean;
@@ -687,12 +884,16 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
             runtime: unknown[];
             axe: unknown[];
             screenshot?: string;
+            thumbnail?: string;
             annotated?: string;
             fatal?: string;
             skipped?: string;
           }[];
         };
         try {
+          await publishPageProgress(deps.stream, session, {
+            phase: "check", message: "Проверяю запуск, вёрстку на разных экранах и доступность",
+          });
           res = await conn.request("POST", "/check", {
             ...(effectiveKind ? { kind: effectiveKind } : {}),
             ...(parsed.data.viewports ? { viewports: parsed.data.viewports } : {}),
@@ -711,12 +912,17 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
           if (r.screenshot) {
             try {
               const bytes = await readLocal(r.screenshot);
-              blobRef = `blob://page-sessions/${encodeURIComponent(ctx.runId)}/${res.hash.slice(0, 16)}/${r.viewport}.png`;
-              await deps.blobs.putBytes(blobRef, bytes, "image/png");
-              // Use a compact raster thumbnail (<= 512 KB PNG data URI) for durable page.progress.
+              const ref = `blob://page-sessions/${encodeURIComponent(ctx.runId)}/${res.hash.slice(0, 16)}/${r.viewport}.png`;
+              await deps.blobs.putBytes(ref, bytes, "image/png");
+              blobRef = ref;
+              if (r.thumbnail && (r.viewport === "desktop" || r.viewport === "deck")) {
+                const jpeg = await readLocal(r.thumbnail);
+                if (jpeg.byteLength <= MAX_THUMBNAIL_BYTES && jpeg[0] === 255 && jpeg[1] === 216 && jpeg[2] === 255) {
+                  thumbnailDataUri = `data:image/jpeg;base64,${Buffer.from(jpeg).toString("base64")}`;
+                }
+              }
               if (
-                !thumbnailDataUri &&
-                (r.viewport === "desktop" || r.viewport === "deck" || r.viewport === "mobile") &&
+                (!thumbnailDataUri || r.viewport === "desktop" || r.viewport === "deck") &&
                 bytes.byteLength <= MAX_THUMBNAIL_BYTES &&
                 isPngBytes(bytes)
               ) {
@@ -756,9 +962,21 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
           });
         }
 
+        if (res.pass && (!res.results.length || screenshots.length !== res.results.length)) {
+          await deps.sessions.update(ctx.runId, (cur) => ({
+            ...cur, lastCheck: undefined, lastReview: undefined, lastFailure: "Нет снимков всех экранов для оценки страницы",
+          }));
+          throw new ToolError("missing_screenshots", "Retry page.check to capture all viewports for review");
+        }
+        const runtimeIssues = res.results.flatMap((r) => [
+          ...r.runtime.filter((e) => (e as { kind?: string }).kind === "exception"),
+          ...r.consoleErrors,
+          ...(r.fatal ? [r.fatal] : []),
+        ].slice(0, 3).map((error) => ({ viewport: r.viewport, error: JSON.stringify(error).slice(0, 500) })));
         const summary = {
           hash: res.hash,
           pass: res.pass,
+          ...(runtimeIssues.length ? { runtimeIssues } : {}),
           errors: res.errors,
           warnings: res.warnings,
           interactiveControls: res.interactiveControls,
@@ -768,24 +986,46 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
           results: viewportsOut,
         };
 
+        // The client report schema expects counts. Keep detailed diagnostics in the tool response.
+        const reportSummary = {
+          ...summary,
+          results: viewportsOut.map((r) => ({
+            ...r,
+            consoleErrors: r.consoleErrors.length,
+            pageErrors: r.runtime.length,
+            axeViolations: r.axe.length,
+          })),
+        };
+        const checked = res.pass && session?.lastBuild?.hash === res.hash && !session.lastBuild.typeErrors.length
+          ? await deps.sessions.getDraft(ctx.runId) : undefined;
+        if (checked) await deps.sessions.saveDraft(ctx.runId, checked, "checked");
         const updated = await deps.sessions.update(ctx.runId, (cur) => ({
           ...cur,
+          ...(checked ? { checkpoint: session?.lastBuild } : {}),
           ...(effectiveKind ? { kind: effectiveKind } : {}),
+          previousReview: previousFindings(cur),
+          lastReview: undefined,
+          lastFailure: res.pass ? undefined : runtimeIssues[0]?.error ?? `Проверка выявила ошибок: ${res.errors}`,
           lastCheck: {
             hash: res.hash,
+            visibleText: [...new Set(res.results.map((r) => r.visibleText).filter((s): s is string => Boolean(s)))].slice(0, 3),
             pass: res.pass,
             errors: res.errors,
             warnings: res.warnings,
             interactiveControls: res.interactiveControls,
             screenshots,
-            summary,
+            summary: reportSummary,
           },
         }));
 
         await publishPageProgress(deps.stream, updated ?? session, {
           phase: "check",
           checks: { errors: res.errors, warnings: res.warnings },
-          message: res.pass ? "Детерминированные проверки пройдены" : `Найдено ошибок вёрстки/проверок: ${res.errors}`,
+          message: [(res.pass ? "Проверки страницы пройдены" : runtimeIssues.length
+            ? `Ошибка выполнения на экране ${runtimeIssues[0]!.viewport}. Требуется исправление.`
+            : `Найдено ошибок вёрстки/проверок: ${res.errors}`),
+            ...res.results.map((r) => `${r.pass ? "✓" : "✗"} ${r.width}×${r.height} · ошибок ${r.errors}, предупреждений ${r.warnings}`),
+          ].join("\n").slice(0, 500),
           ...(thumbnailDataUri ? { thumbnail: thumbnailDataUri } : {}),
         });
 
@@ -802,8 +1042,21 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
         ctx.heartbeat({ phase: "snapshot" });
 
         const { conn, session } = await acquireAndBind(deps, ctx);
-        const effectiveKind: PageKind | undefined = parsed.data.kind ?? session?.kind;
+        const effectiveKind: PageKind | undefined = currentKind(session, parsed.data.kind);
 
+        const review = session?.lastReview;
+        const hash = session?.lastBuild?.hash;
+        const check = session?.lastCheck;
+        const behave = session?.lastBehave;
+        const needsBehavior = Boolean(check?.interactiveControls || ["presentation", "dashboard", "comparison"].includes(effectiveKind ?? ""));
+        const cosmeticOnly = parsed.data.force && session && session.iterations >= session.maxIterations &&
+          review?.decision === "refine" && review.minScore >= 3;
+        if (!session || !hash || session.lastBuild?.typeErrors.length || !check?.pass || check.hash !== hash || check.errors ||
+            ((needsBehavior || behave) && (!behave?.pass || behave.hash !== hash || !behave.scenarios || behave.failed)) ||
+            review?.buildHash !== hash || !review.briefSatisfied || !review.kindChecksPassed ||
+            (!(review.pass && review.decision === "accept") && !cosmeticOnly)) {
+          throw new ToolError("GATE_NOT_MET", `Cannot publish. ${session?.lastFailure ?? "Verify this build with page.check, required page.behave, and page.review"}`);
+        }
         let snap: {
           ok: true;
           status: "passed" | "passed_with_warnings" | "best_effort";
@@ -823,10 +1076,19 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
             ...(effectiveKind ? { kind: effectiveKind } : {}),
           });
         } catch (e) {
+          if (e instanceof SandboxTransportError && e.code === "RUNTIME_ERROR") {
+            await deps.sessions.update(ctx.runId, (cur) => ({ ...invalidateBuild(cur), checkpoint: undefined, lastFailure: e.message, startupFailure: e.message }));
+          }
           mapSandboxError(e);
         }
 
+        if (!snap.ok || snap.hash !== hash || snap.gates?.runtime !== true || (snap.status === "best_effort" && !cosmeticOnly)) {
+          throw new ToolError("GATE_NOT_MET", "Current HTML has no matching final runtime check");
+        }
         const htmlBuf = await readLocal(snap.htmlPath);
+        if (createHash("sha256").update(htmlBuf).digest("hex") !== snap.sha256) {
+          throw new ToolError("GATE_NOT_MET", "HTML bytes changed after verification");
+        }
         const html = htmlBuf.toString("utf8");
         const sources = parsed.data.sources ?? session?.dataSources ?? [];
         const skillsUsed = parsed.data.skillsUsed ?? session?.skillsUsed ?? [];
@@ -841,12 +1103,18 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
         });
 
         const qualityReport = {
+          status: snap.status,
+          title: parsed.data.title,
+          kind: effectiveKind,
+          iterations: session.iterations,
+          maxIterations: session.maxIterations,
+          electron: snap.electron,
           manifest: {
             buildHash: snap.hash,
             sha256: snap.sha256,
             electron: snap.electron,
             chromium: snap.chromium,
-            iterations: snap.iterations,
+            iterations: session.iterations,
             status: snap.status,
             kind: effectiveKind ?? "report",
             skillsUsed,
@@ -860,8 +1128,8 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
             typeErrors: [],
           },
           checks: session?.lastCheck?.summary ?? null,
-          behave: session?.lastBehave?.summary ?? null,
-          visual: session?.lastReview ?? null,
+          ...(behave ? { behave: behave.summary } : {}),
+          visual: { ...review, findings: review.issues },
         };
 
         const reportArtifact = await deps.space.call<ArtifactCard>(ctx.runId, "POST", "/v1/artifacts", {
@@ -887,7 +1155,7 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
             electron: snap.electron,
             chromium: snap.chromium,
             bytes: snap.bytes,
-            iterations: snap.iterations,
+            iterations: session.iterations,
             ...(effectiveKind ? { kind: effectiveKind } : {}),
             ...(cur.planPath ? { planPath: cur.planPath } : {}),
             skillsUsed,
@@ -896,7 +1164,7 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
 
         await publishPageProgress(deps.stream, updated ?? session, {
           phase: "snapshot",
-          iteration: snap.iterations,
+          iteration: session.iterations,
           message: `Страница «${parsed.data.title}» сохранена (${snap.status})`,
         });
 
@@ -913,7 +1181,7 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
           report: {
             path: reportArtifact.path,
           },
-          iterations: snap.iterations,
+          iterations: session.iterations,
           electron: snap.electron,
           chromium: snap.chromium,
         };

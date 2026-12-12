@@ -68,7 +68,7 @@ describe("page-skills-pack: Семь адаптированных платфор
         { ref: "registry:page.review@1", approval: "never" },
         { ref: "registry:page.snapshot@1", approval: "never" },
       ],
-      limits: { maxSteps: 80, maxTokens: 4_000_000, timeout: "15m" },
+      limits: { maxSteps: 80, maxTokens: 8_000_000, timeout: "15m" },
     });
     expect(spec.skills).toHaveLength(7);
 
@@ -78,7 +78,7 @@ describe("page-skills-pack: Семь адаптированных платфор
     expect(blobs["blob://specs/page-builder/1/instructions.md"]).toContain("page.snapshot@1");
   });
 
-  it("инструкции page-builder описывают все 6 фаз и инструменты", () => {
+  it("инструкции page-builder описывают критерии приёмки, решения по результату и инструменты", () => {
     const instr = loadPageBuilderInstructions();
     for (const token of [
       "analyze",
@@ -87,6 +87,15 @@ describe("page-skills-pack: Семь адаптированных платфор
       "behavior",
       "check",
       "visual",
+      "acceptanceCriteria",
+      "edits",
+      "restore:true",
+      "position",
+      "до 8 сборок",
+      "repair",
+      "refine",
+      "accept",
+      "RUNTIME_ERROR",
       "snapshot",
       "page.load_data@1",
       "page.write_files@1",

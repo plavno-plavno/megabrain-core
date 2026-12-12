@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { callTools, createAgentTestEnv, reply, runInput, tool, type AgentTestEnv } from "../testing/agent-env.js";
 import { QUEUE_ACTIVITY_OPTIONS, TOOL_ACTIVITY_OVERRIDES } from "./dispatch.js";
 
-describe("page-generation: 6-фазный цикл page-builder (delegated.silent) и извлечение tool.finished.artifact.page", () => {
+describe("page-generation: проверка результата page-builder (delegated.silent) и извлечение tool.finished.artifact.page", () => {
   it("dispatch: очередь sandbox и 15-минутное переопределение таймаута для page.create", () => {
     expect(QUEUE_ACTIVITY_OPTIONS.sandbox).toMatchObject({
       startToCloseTimeout: "3 minutes",
@@ -54,11 +54,13 @@ describe("page-generation: 6-фазный цикл page-builder (delegated.silen
               return callTools([{ id: "c5", tool: "page.build@1", input: {} }]);
             case 5:
               return callTools([
-                { id: "c6", tool: "page.behave@1", input: { kind: "dashboard", scenarios: [{ name: "s1", steps: [{ action: "wait", ms: 10 }] }] } },
+                { id: "c6", tool: "page.behave@1", input: { kind: "dashboard", scenarios: [{ name: "s1", steps: [{ action: "click", selector: "#region" }, { action: "assert", selector: "#total", expect: { textContains: "25" } }] }] } },
               ]);
             case 6:
               return callTools([{ id: "c7", tool: "page.check@1", input: { kind: "dashboard" } }]);
             case 7:
+              return reply("Всё готово!");
+            case 8:
               return callTools([
                 {
                   id: "c8",
@@ -66,7 +68,7 @@ describe("page-generation: 6-фазный цикл page-builder (delegated.silen
                   input: { buildHash: "h1", kind: "dashboard", screenshots: [{ viewport: "desktop", blobRef: "blob://s/d.png" }] },
                 },
               ]);
-            case 8:
+            case 9:
               return callTools([
                 { id: "c9", tool: "page.snapshot@1", input: { slug: "sales", title: "Продажи", kind: "dashboard" } },
               ]);
@@ -90,7 +92,7 @@ describe("page-generation: 6-фазный цикл page-builder (delegated.silen
 
     afterAll(async () => t?.teardown());
 
-    it("выполняет 6 фаз через очереди system/sandbox/llm, фиксирует parentRunId в mb.agent.events и не дублирует сырые события в родительский поток", async () => {
+    it("возвращается к проверке после преждевременного ответа через очереди system/sandbox/llm, фиксирует parentRunId в mb.agent.events и не дублирует сырые события в родительский поток", async () => {
       const result = await t.run(() =>
         t.env.client.workflow.execute("agentWorkflow", {
           taskQueue: t.taskQueue,
@@ -109,6 +111,8 @@ describe("page-generation: 6-фазный цикл page-builder (delegated.silen
       );
 
       expect(result.status).toBe("completed");
+      expect(t.modelCalls).toHaveLength(10);
+      expect(JSON.stringify(t.modelCalls[8])).toContain("Страница ещё не сохранена");
       expect(calledSequence).toEqual([
         "skill.load",
         "page.load_data@1",
@@ -132,17 +136,45 @@ describe("page-generation: 6-фазный цикл page-builder (delegated.silen
     }, 120_000);
   });
 
+  it("продолжает незавершённый черновик по тому же брифу и прекращает повторные запуски", async () => {
+    const t = await createAgentTestEnv({
+      tools: [tool("page.create@1")],
+      model: (_req, n) => n < 3
+        ? callTools([{ id: `pc-${n}`, tool: "page.create@1", input: { brief: "Отчёт" } }])
+        : reply("Черновик сохранён"),
+      executeTool: ({ toolCallId }) => ({
+        ok: true,
+        output: { status: "failed", summary: "Проверь подсказки", resumeRunId: `draft-${toolCallId}` },
+      }),
+    });
+    try {
+      await t.run(() => t.env.client.workflow.execute("agentWorkflow", {
+        taskQueue: t.taskQueue,
+        workflowId: `wf-resume-page-${Date.now()}`,
+        args: [runInput({ kind: "farm", task: "Подготовь отчёт" })],
+      }));
+      expect(t.toolCalls.map((c) => c.input)).toEqual([
+        { brief: "Отчёт" },
+        { brief: "Отчёт", resumeRunId: "draft-pc-0" },
+      ]);
+      expect(JSON.stringify(t.modelCalls.at(-1)?.request.messages)).toContain("draft-pc-1");
+    } finally {
+      await t.teardown();
+    }
+  }, 120_000);
+
   describe("page-generation: карточка artifact.page в tool.finished и проброс spaceId/threadId/streamKey в page.create@1", () => {
     let t: AgentTestEnv;
     const sha256 = createHash("sha256").update("<html>ok</html>").digest("hex");
 
     beforeAll(async () => {
       t = await createAgentTestEnv({
-        tools: [tool("page.create@1")],
-        model: (_req, n) =>
-          n === 0
-            ? callTools([{ id: "pc-1", tool: "page.create@1", input: { brief: "Отчёт", kind: "report", title: "Итоги Q2" } }])
-            : reply("Отчёт готов."),
+        tools: [tool("page.create@1"), tool("space.save_artifact@1")],
+        model: (_req, n) => {
+          if (n === 0) return callTools([{ id: "bypass", tool: "space.save_artifact@1", input: { name: "draft.html", title: "Черновик", content: "<html>" } }]);
+          if (n === 1) return callTools([{ id: "pc-1", tool: "page.create@1", input: { brief: "Отчёт", kind: "report", title: "Итоги Q2" } }]);
+          return reply("Отчёт готов.");
+        },
         executeTool: () => ({
           ok: true,
           output: {

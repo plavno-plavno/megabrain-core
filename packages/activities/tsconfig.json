@@ -16,6 +16,9 @@
       "path": "../contracts"
     },
     {
+      "path": "../docx-kit"
+    },
+    {
       "path": "../auth"
     },
     {

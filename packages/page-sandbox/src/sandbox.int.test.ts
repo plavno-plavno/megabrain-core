@@ -25,7 +25,7 @@ describe("page-sandbox: Интеграция с headless Electron 45.7.0 (сбо
     expect(h.ok).toBe(true);
     expect(h.electron).toBe(SANDBOX_ELECTRON_VERSION);
     expect(h.chromium.length).toBeGreaterThan(2);
-    expect(h.maxIterations).toBe(5);
+    expect(h.maxIterations).toBe(8);
   });
 
   it("page-sandbox: Белый список путей и неизменяемый шаблон проекта + sandbox-import-guard", async () => {
@@ -103,6 +103,7 @@ import { Footer, Report, Section, StatusPill } from "./kit";
 
 export default function App() {
   const [count, setCount] = useState(0);
+  const [tooltip, setTooltip] = useState(false);
   const [tab, setTab] = useState<"summary" | "details">("summary");
   return (
     <Report title="Сводка показателей" subtitle="Проверка интерактивности и шлюзов">
@@ -126,6 +127,11 @@ export default function App() {
             Подробности
           </button>
         </div>
+        <svg width="140" height="140" aria-label="Продажи" role="img">
+          <circle id="arc" cx="70" cy="70" r="50" fill="none" stroke="#1d4ed8" strokeWidth="20" strokeDasharray="80 500"
+            onClick={() => setCount(1)} onMouseEnter={() => setTooltip(true)} onMouseLeave={() => setTooltip(false)} />
+        </svg>
+        {tooltip && <p role="tooltip" className="text-sm text-slate-900">Продажи 125</p>}
         {tab === "details" ? (
           <p data-testid="details-panel" className="text-sm text-slate-700">Открыта вкладка подробностей без переполнения.</p>
         ) : (
@@ -149,7 +155,7 @@ export default function App() {
     expect(check.interactiveControls).toBeGreaterThanOrEqual(2);
     expect(check.print.pass).toBe(true);
 
-    // Behave runs two scenarios: scenario 2 MUST start from fresh state (count === 0)!
+    // Scenario 2 MUST start from fresh state (count === 0)!
     const behave = await sbx.client.behave({
       kind: "report",
       scenarios: [
@@ -169,10 +175,23 @@ export default function App() {
             { action: "assert", selector: '[data-testid="summary-panel"]', expect: { visible: true } },
           ],
         },
+        {
+          name: "hover-arc-outside-centre",
+          steps: [
+            { action: "assert", selector: '[role="tooltip"]', expect: { hidden: true } },
+            { action: "hover", selector: "#arc" },
+            { action: "assert", selector: '[role="tooltip"]', expect: { visible: true, textContains: "125" } },
+            { action: "click", selector: "#arc" },
+            { action: "assert", selector: '[data-testid="count"]', expect: { textContains: "Счётчик: 1" } },
+            { action: "hover", selector: '[data-testid="inc"]' },
+            { action: "assert", selector: '[role="tooltip"]', expect: { hidden: true } },
+          ],
+        },
       ],
     });
     expect(behave.pass).toBe(true);
-    expect(behave.scenarios).toHaveLength(2);
+    expect(behave.scenarios).toHaveLength(3);
+    expect(behave.scenarios[2]?.hoverProof).toMatchObject({ hoverStep: 1, assertStep: 2 });
     expect(behave.scenarios.every((s) => s.pass)).toBe(true);
 
     // Snapshot still blocked because trusted review verdict is missing.
@@ -194,6 +213,7 @@ export default function App() {
         minScore: 5,
         scores: { hierarchy: 5 },
         kindChecksPassed: true,
+        decision: "accept", briefSatisfied: true,
       }),
     ).rejects.toBeInstanceOf(SandboxApiError);
 
@@ -204,11 +224,13 @@ export default function App() {
       minScore: 4,
       scores: { hierarchy: 5, alignment: 5, spacing: 4, typography: 5, color: 5, dataViz: 4, consistency: 5, density: 4 },
       kindChecksPassed: true,
+      decision: "accept", briefSatisfied: true,
       model: "test/vlm",
     });
 
     const snap = await sbx.client.snapshot({ kind: "report" });
     expect(snap.ok).toBe(true);
+    expect(snap.gates.runtime).toBe(true);
     expect(snap.status).toBe("passed");
     expect(snap.electron).toBe(SANDBOX_ELECTRON_VERSION);
     expect(snap.sha256).toMatch(/^[0-9a-f]{64}$/);
@@ -217,7 +239,10 @@ export default function App() {
 
     // Iteration 2 (new content -> new buildHash invalidates gates) allowed, iteration 3 rejected with MAX_ITERATIONS_EXCEEDED!
     await sbx.client.writeFiles({
-      files: { "src/App.tsx": interactiveApp.replace("Сводка показателей", "Сводка показателей v2") },
+      files: { "src/App.tsx": interactiveApp + `
+if (window.innerWidth === 832) {
+  setTimeout(() => { throw new Error("late startup error"); }, 350);
+}` },
     });
     const build2 = await sbx.client.build();
     expect(build2.ok).toBe(true);
@@ -228,16 +253,73 @@ export default function App() {
       code: "MAX_ITERATIONS_EXCEEDED",
     });
 
+    await expect(sbx.client.writeFiles({ files: { "src/App.tsx": "broken" } }))
+      .rejects.toMatchObject({ code: "MAX_ITERATIONS_EXCEEDED" });
+    expect((await sbx.client.health()).lastBuild).toBe(build2.hash);
     // Without force, build2 is rejected because check/behave/review were for build1.
     await expect(sbx.client.snapshot({ kind: "report" })).rejects.toMatchObject({
       status: 409,
       code: "GATE_NOT_MET",
     });
 
-    // force: true publishes best_effort even without re-running check/review on build2!
-    const forced = await sbx.client.snapshot({ force: true, kind: "report" });
-    expect(forced.ok).toBe(true);
-    expect(forced.status).toBe("best_effort");
-    expect(forced.gates.forced).toBe(true);
+    await expect(sbx.client.snapshot({ force: true, kind: "report" })).rejects.toMatchObject({ code: "GATE_NOT_MET" });
+    expect((await sbx.client.check({ kind: "report" })).pass).toBe(true);
+    const click = { action: "click", selector: '[data-testid="inc"]' } as const;
+    await expect(sbx.client.behave({ scenarios: [{ name: "no-assertion", steps: [click] }] }))
+      .rejects.toMatchObject({ code: "INVALID_SCENARIO" });
+    const rerun = await sbx.client.behave({ kind: "report", scenarios: [{
+      name: "increment",
+      steps: [click, { action: "assert", selector: '[data-testid="count"]', expect: { textContains: "Счётчик: 1" } }],
+    }] });
+    expect(rerun.pass).toBe(true);
+    await sbx.client.recordReviewGate({
+      buildHash: build2.hash!, overall: 5, minScore: 5, scores: { hierarchy: 5 },
+      kindChecksPassed: true, decision: "accept", briefSatisfied: true,
+    });
+    // A delayed exception at the final preview width must block publication even with a positive verdict.
+    await expect(sbx.client.snapshot({ kind: "report", force: true })).rejects.toMatchObject({ code: "RUNTIME_ERROR" });
+    await expect(sbx.client.snapshot({ kind: "report" })).rejects.toMatchObject({ code: "NO_BUILD" });
   }, 120_000);
+
+  it("targets chart coordinates and restores a checked version after a broken final edit without reusing gates", async () => {
+    const source = `
+import { useState } from "react";
+import { Report, Section, Footer } from "./kit";
+export default function App() {
+  const [label, setLabel] = useState("Total");
+  return <Report title="Продажи"><Section id="main" title="Доли продаж">
+    <svg id="donut" width="200" height="200" role="img" aria-label="Доли"
+      onClick={e => setLabel(e.clientX - e.currentTarget.getBoundingClientRect().left > 140 ? "85,8%" : "11,2%")}>
+      <circle cx="100" cy="100" r="80" fill="none" stroke="#222" strokeWidth="20" />
+    </svg><p id="center">{label}</p>
+  </Section><Footer updatedAt="2026-05-15" /></Report>;
+}`;
+    await sbx.client.writeFiles({ reset: true, maxIterations: 2, files: { "src/App.tsx": source } });
+    const build = await sbx.client.build();
+    expect(build.typeErrors).toEqual([]);
+    const check = await sbx.client.check({ kind: "report" });
+    expect(check.pass, JSON.stringify(check.results.map(r => r.issues))).toBe(true);
+    await sbx.client.writeFiles({ files: { "src/App.tsx": source + "\nconst broken: number = 'x';" } });
+    const failed = await sbx.client.build();
+    expect(failed.typeErrors.length).toBeGreaterThan(0);
+    expect(failed.thumbnail).toBeUndefined();
+    await expect(sbx.client.restore("unknown")).rejects.toMatchObject({ status: 409 });
+    expect(build.thumbnail).toMatch(/^data:image\/jpeg;base64,/);
+    expect(await sbx.client.restore(build.hash!)).toMatchObject({ hash: build.hash, iterations: 2, thumbnail: build.thumbnail });
+    expect((await sbx.client.health()).gates).toEqual({});
+    expect(await fs.readFile(path.join(sbx.workDir, "app/src/App.tsx"), "utf8")).toBe(source);
+    const invalid = await sbx.client.behave({ scenarios: [{ name: "bad point", steps: [
+      { action: "click", selector: "#donut", position: { x: 250, y: 100 } },
+      { action: "assert", selector: "#center", expect: { textContains: "11,2%" } },
+    ] }] });
+    expect(invalid.scenarios[0]?.error).toContain("outside");
+    const valid = await sbx.client.behave({ scenarios: [{ name: "switch sectors", steps: [
+      { action: "click", selector: "#donut", position: { x: 180, y: 100 } },
+      { action: "assert", selector: "#center", expect: { textContains: "85,8%" } },
+      { action: "click", selector: "#donut", offsetX: 20, offsetY: 100 },
+      { action: "assert", selector: "#center", expect: { textContains: "11,2%" } },
+    ] }] });
+    expect(valid.pass, JSON.stringify(valid.scenarios)).toBe(true);
+    expect((await sbx.client.health()).iterations).toBe(2);
+  }, 90_000);
 });

@@ -39,6 +39,7 @@ export interface PreviewOptions {
   readonly onEvent?: (e: PreviewEvent) => void;
   readonly hangTimeoutMs?: number;
   readonly offscreen?: boolean;
+  readonly normalMotion?: boolean;
 }
 
 const MIME: Readonly<Record<string, string>> = {
@@ -79,6 +80,12 @@ const INIT_SCRIPT = `(() => {
   let t = 0;
   Object.defineProperty(window, '__sandboxTick', { get: () => t, configurable: false });
   setInterval(() => { t += 1; }, 50);
+  // Register before user code so a rejected promise cannot be hidden by a later catch-all handler.
+  const logError = console.error.bind(console);
+  window.addEventListener("unhandledrejection", (event) => logError("Unhandled rejection", event.reason));
+  window.addEventListener("error", (event) => {
+    if (event instanceof ErrorEvent) logError("Uncaught JavaScript error", event.message, event.lineno);
+  }, true);
   const violations = [];
   Object.defineProperty(window, '__sandboxStorageViolations', { get: () => violations, configurable: false });
   const trapStorage = (name) => {
@@ -113,6 +120,7 @@ export class AgentPreview {
   private readonly hangTimeoutMs: number;
   private readonly onEvent?: (e: PreviewEvent) => void;
   private readonly buildId: string;
+  private readonly normalMotion: boolean;
   private heartbeat?: NodeJS.Timeout;
   private disposed = false;
 
@@ -121,6 +129,7 @@ export class AgentPreview {
       throw new Error(`bad buildId: ${opts.buildId}`);
     }
     this.buildId = opts.buildId;
+    this.normalMotion = opts.normalMotion ?? false;
     this.allowHosts = opts.allowHosts ?? [];
     this.hangTimeoutMs = opts.hangTimeoutMs ?? 5000;
     this.onEvent = opts.onEvent;
@@ -157,7 +166,7 @@ export class AgentPreview {
     await this.cdp("Page.enable");
     await this.cdp("Page.addScriptToEvaluateOnNewDocument", { source: INIT_SCRIPT });
     await this.cdp("Accessibility.enable");
-    await this.cdp("Emulation.setEmulatedMedia", {
+    if (!this.normalMotion) await this.cdp("Emulation.setEmulatedMedia", {
       features: [{ name: "prefers-reduced-motion", value: "reduce" }],
     });
     this.startHeartbeat();
@@ -193,6 +202,22 @@ export class AgentPreview {
       captureBeyondViewport: opts.fullPage ?? false,
     })) as { data: string };
     return Buffer.from(r.data, "base64");
+  }
+
+  /** Bounded raster for the parent stream. CDP scales before encoding long documents. */
+  async progressImage(): Promise<Buffer | undefined> {
+    const { width, height } = await this.evaluate<{ width: number; height: number }>(
+      "({width: innerWidth, height: Math.min(4800, Math.max(innerHeight, document.documentElement.scrollHeight))})",
+    );
+    for (const [scale, quality] of [[1, 84], [0.8, 69], [0.55, 54]] as const) {
+      const r = await this.cdp("Page.captureScreenshot", {
+        format: "jpeg", quality, captureBeyondViewport: true,
+        clip: { x: 0, y: 0, width, height, scale },
+      }) as { data: string };
+      const bytes = Buffer.from(r.data, "base64");
+      if (bytes.length && bytes.length <= 512 * 1024) return bytes;
+    }
+    return this.screenshot({ format: "jpeg", quality: 45 });
   }
 
   async dispatchKey(key: string): Promise<void> {
@@ -433,8 +458,17 @@ export class AgentPreview {
         "content-type": MIME[ext] ?? "application/octet-stream",
         "cache-control": "no-store",
         "content-security-policy": [
-          "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:",
-          `connect-src 'self'${this.allowHosts.length ? " " + this.allowHosts.map((h) => `https://${h}`).join(" ") : ""}`,
+          // Match the client's PAGE_PREVIEW_CSP for offline builds.
+          "default-src 'none'",
+          "script-src 'unsafe-inline'",
+          "style-src 'unsafe-inline'",
+          "img-src data: blob:",
+          "font-src data:",
+          this.allowHosts.length ? "connect-src " + this.allowHosts.map((h) => `https://${h}`).join(" ") : "connect-src 'none'",
+          "frame-src 'none'",
+          "object-src 'none'",
+          "base-uri 'none'",
+          "form-action 'none'",
           "frame-ancestors 'none'",
         ].join("; "),
       },

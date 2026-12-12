@@ -135,6 +135,7 @@ describe("page-generation: Сквозной 6-фазный цикл на сте�
       JSON.stringify({
         scores: { hierarchy: 5, alignment: 5, spacing: 4, typography: 5, color: 4, dataViz: 5, consistency: 5, density: 4 },
         kindChecksPassed: true,
+        evidence: ["Видны результаты фильтрации"], decision: "accept", briefSatisfied: true,
         issues: [],
         summary: "Визуальная структура и контраст соответствуют стандарту Page Kit.",
       }),

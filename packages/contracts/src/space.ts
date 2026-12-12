@@ -15,6 +15,91 @@ export const HARNESS_AGENT_ID = "harness";
 export const PAGE_BUILDER_AGENT_ID = "page-builder";
 /** Platform delegation tool auto-attached to client-facing runs. */
 export const PAGE_CREATE_TOOL_KEY = "page.create@1";
+/** Structured Word (.docx) agent tools auto-attached to eligible client-facing runs. */
+export const DOC_CREATE_TOOL_KEY = "doc.create@1";
+export const DOC_READ_TOOL_KEY = "doc.read@1";
+export const DOC_EDIT_TOOL_KEY = "doc.edit@1";
+export const DOC_TOOL_KEYS = [DOC_CREATE_TOOL_KEY, DOC_READ_TOOL_KEY, DOC_EDIT_TOOL_KEY] as const;
+export const DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+export const MAX_BINARY_PAYLOAD_BYTES = 10_485_760;
+export const MAX_BASE64_PAYLOAD_CHARS = 14_000_000;
+
+export const FileEncoding = z.enum(["utf8", "base64"]);
+export type FileEncoding = z.infer<typeof FileEncoding>;
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+const BASE64_CHARS = /^[A-Za-z0-9+/]*={0,2}$/;
+
+/** Browser-safe UTF-8 byte length calculation without allocating a copy of the string. */
+export function utf8ByteLength(s: string): number {
+  let bytes = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) bytes += 1;
+    else if (c < 0x800) bytes += 2;
+    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+      const next = s.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+export function isValidBase64(s: string): boolean {
+  if (s.length === 0) return true;
+  if (s.length % 4 !== 0) return false;
+  return BASE64_CHARS.test(s);
+}
+
+export function decodedBase64ByteLength(s: string): number {
+  if (s.length === 0) return 0;
+  const pad = s.endsWith("==") ? 2 : s.endsWith("=") ? 1 : 0;
+  return (s.length * 3) / 4 - pad;
+}
+
+function validateSpacePayload(
+  v: { content: string; encoding?: FileEncoding },
+  ctx: z.RefinementCtx,
+): void {
+  const enc = v.encoding ?? "utf8";
+  if (enc === "base64") {
+    if (!isValidBase64(v.content)) {
+      ctx.addIssue({ code: "custom", path: ["content"], message: "content must be valid base64" });
+      return;
+    }
+    if (decodedBase64ByteLength(v.content) > MAX_BINARY_PAYLOAD_BYTES) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["content"],
+        message: "decoded base64 payload must not exceed 10 MiB",
+      });
+    }
+    return;
+  }
+  if (v.content.length > MAX_BINARY_PAYLOAD_BYTES) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["content"],
+      message: "utf8 content must not exceed 10 MiB",
+    });
+    return;
+  }
+  if (v.content.length > Math.floor(MAX_BINARY_PAYLOAD_BYTES / 3) && utf8ByteLength(v.content) > MAX_BINARY_PAYLOAD_BYTES) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["content"],
+      message: "utf8 content must not exceed 10 MiB",
+    });
+  }
+}
 
 /** Space sections (`user-space` spec, "Isolated Space per User"). */
 export const SPACE_SECTIONS = ["inbox/", "docs/", "artifacts/", ".derived/"] as const;
@@ -84,7 +169,11 @@ export const SpaceErrorCode = z.enum([
   "upload_mismatch",
   "conflict",
 ]);
-export const SpaceError = z.object({ code: SpaceErrorCode, message: z.string() });
+export const SpaceError = z.object({
+  code: SpaceErrorCode,
+  message: z.string(),
+  currentSha256: z.string().regex(SHA256_HEX).optional(),
+});
 export type SpaceError = z.infer<typeof SpaceError>;
 
 // --- Space -----------------------------------------------------------------------------------
@@ -139,14 +228,19 @@ export const ReadFileResponse = z.object({
   untrusted: z.literal(true),
 });
 
-/** `POST /v1/files/write` — text write by the owner's harness; overwriting creates a new version. */
-export const WriteFileRequest = z.object({
-  path: SpacePath,
-  /** Maximum 10 MiB (10_485_760 chars) to accommodate self-contained single-file HTML artifacts. */
-  content: z.string().max(10_485_760),
-  mediaType: z.string().default("text/plain; charset=utf-8"),
-  sources: z.array(z.string()).max(100).default([]),
-});
+/** `POST /v1/files/write` — text or binary (base64) write; overwriting creates a new version. */
+export const WriteFileRequest = z
+  .object({
+    path: SpacePath,
+    /** UTF-8 text (≤ 10 MiB) or base64 binary payload (≤ 14_000_000 chars, decoded ≤ 10 MiB). */
+    content: z.string().max(MAX_BASE64_PAYLOAD_CHARS),
+    encoding: FileEncoding.default("utf8"),
+    mediaType: z.string().default("text/plain; charset=utf-8"),
+    sources: z.array(z.string()).max(100).default([]),
+    /** Optimistic concurrency guard: must match current file sha256 if provided. */
+    expectedSha256: z.string().regex(SHA256_HEX).optional(),
+  })
+  .superRefine(validateSpacePayload);
 
 /** `DELETE /v1/files?path=` — deletion (owner approval is handled by the workflow prior to calling). */
 export const DeleteFileResponse = z.object({ path: SpacePath, deleted: z.literal(true) });
@@ -181,16 +275,19 @@ export const ConfirmUploadResponse = FileEntry;
 // --- Artifacts and grants ---------------------------------------------------------------------
 
 /** `POST /v1/artifacts` — saves an agent result to `artifacts/{agent}/{run}/`. */
-export const SaveArtifactRequest = z.object({
-  name: z.string().regex(/^[^/\\]{1,200}$/, "file name without slashes"),
-  title: z.string().min(1).max(500),
-  mediaType: z.string().default("text/markdown; charset=utf-8"),
-  /** Maximum 10 MiB (10_485_760 chars) to accommodate self-contained single-file HTML artifacts. */
-  content: z.string().max(10_485_760),
-  sources: z.array(z.string()).max(100).default([]),
-  threadId: z.string().min(1).max(200).optional(),
-  tags: z.array(z.string().min(1).max(100)).max(50).optional(),
-});
+export const SaveArtifactRequest = z
+  .object({
+    name: z.string().regex(/^[^/\\]{1,200}$/, "file name without slashes"),
+    title: z.string().min(1).max(500),
+    mediaType: z.string().default("text/markdown; charset=utf-8"),
+    /** UTF-8 text (≤ 10 MiB) or base64 binary payload (≤ 14_000_000 chars, decoded ≤ 10 MiB). */
+    content: z.string().max(MAX_BASE64_PAYLOAD_CHARS),
+    encoding: FileEncoding.default("utf8"),
+    sources: z.array(z.string()).max(100).default([]),
+    threadId: z.string().min(1).max(200).optional(),
+    tags: z.array(z.string().min(1).max(100)).max(50).optional(),
+  })
+  .superRefine(validateSpacePayload);
 export const ArtifactCard = z.object({
   id: z.string(),
   type: z.string(),

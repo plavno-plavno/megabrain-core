@@ -2,10 +2,14 @@ import { AgentEvent, type AuthorAttribution, type StreamEventDraft } from "@mega
 import type { Redis } from "ioredis";
 import {
   compactThreadPreview,
+  formatMessageBodyForSearch,
+  stripAttachmentsForSearch,
   type PresenceRegistry,
   type RedisStreamPort,
+  type SearchDocumentInput,
   type SpaceActivityBus,
   type ThreadStatePort,
+  type WorkspaceSearchStore,
 } from "@megabrain/stream";
 import type { DeltaSink, StreamMeta } from "../model/activity.js";
 import type { NotifyInput } from "../notify/notify.js";
@@ -35,11 +39,36 @@ export interface ThreadPublishMeta {
   readonly autoReadUserId?: string;
 }
 
+export interface PersonalSearchMessageMeta {
+  readonly role: "user" | "assistant";
+  readonly messageId: string;
+  readonly seq: number;
+  readonly text: string;
+  readonly attachments?: readonly string[];
+  readonly ts?: string;
+}
+
+export interface PersonalPublishMeta {
+  readonly tenant: string;
+  readonly userId: string;
+  readonly conversationId: string;
+  readonly title: string;
+  readonly updatedAt: string;
+  readonly messages?: readonly PersonalSearchMessageMeta[];
+}
+
+export interface ThreadArchiveMeta {
+  readonly tenant: string;
+  readonly spaceId: string;
+  readonly threadId: string;
+}
+
 export interface StreamThreadSync {
   readonly threadState?: ThreadStatePort;
   readonly spaceActivity?: SpaceActivityBus;
   readonly presence?: PresenceRegistry;
   readonly notifyOwner?: (input: NotifyInput) => Promise<unknown>;
+  readonly workspaceSearch?: WorkspaceSearchStore;
 }
 
 function parseThreadTenant(streamKey: string, fallback?: string): string | undefined {
@@ -59,6 +88,8 @@ export function createStreamActivities(
       events: readonly StreamEventDraft[];
       agentEvents?: readonly AgentEvent[];
       threadMeta?: ThreadPublishMeta;
+      personalMeta?: PersonalPublishMeta;
+      archiveThread?: ThreadArchiveMeta;
     }): Promise<void> {
       // Bus events first: retrying the activity after a failure produces a duplicate with the same id, which the consumer deduplicates.
       if (outbox && input.agentEvents?.length) {
@@ -69,6 +100,58 @@ export function createStreamActivities(
       for (const e of input.events) await port.publish(input.streamKey, e);
 
       if (!threadSync) return;
+
+      // Best-effort cleanup when a space thread is archived/cancelled.
+      if (input.archiveThread) {
+        const arch = input.archiveThread;
+        await threadSync.workspaceSearch
+          ?.deleteThread(arch.tenant, arch.spaceId, arch.threadId)
+          .catch((err) => {
+            console.warn(`[workspace-search] deleteThread failed: ${err instanceof Error ? err.message : String(err)}`);
+          });
+        await threadSync.threadState
+          ?.archiveThread({ tenant: arch.tenant, spaceId: arch.spaceId, threadId: arch.threadId })
+          .catch(() => undefined);
+      }
+
+      // Best-effort indexing of personal harness conversations & messages.
+      if (input.personalMeta && threadSync.workspaceSearch) {
+        const pm = input.personalMeta;
+        const scope = `personal:${pm.userId}`;
+        const docs: SearchDocumentInput[] = [
+          {
+            tenant: pm.tenant,
+            scope,
+            entityType: "conversation",
+            entityId: pm.conversationId,
+            conversationId: pm.conversationId,
+            title: pm.title,
+            body: "",
+            updatedAt: pm.updatedAt,
+          },
+        ];
+        for (const m of pm.messages ?? []) {
+          const cleanBody = formatMessageBodyForSearch(stripAttachmentsForSearch(m.text), m.attachments);
+          docs.push({
+            tenant: pm.tenant,
+            scope,
+            entityType: "personal_message",
+            entityId: `${pm.conversationId}:${m.messageId}`,
+            conversationId: pm.conversationId,
+            messageId: m.messageId,
+            messageSeq: m.seq,
+            title: pm.title,
+            body: cleanBody,
+            authorKind: m.role === "assistant" ? "agent" : "user",
+            authorId: m.role === "assistant" ? "harness" : pm.userId,
+            updatedAt: m.ts ?? pm.updatedAt,
+          });
+        }
+        await threadSync.workspaceSearch.upsertMany(docs).catch((err) => {
+          console.warn(`[workspace-search] personal index failed: ${err instanceof Error ? err.message : String(err)}`);
+        });
+      }
+
       const tenant = parseThreadTenant(input.streamKey, input.threadMeta?.tenant);
       if (!tenant) return;
 
@@ -77,12 +160,55 @@ export function createStreamActivities(
           continue;
         }
         const messageId = e.type === "thread.message" ? e.messageId : e.responseId;
+        // For assistant replies in Space threads, ShownMessage.id is `runId` (fallback `responseId`).
+        const searchMessageId = e.type === "thread.message" ? e.messageId : (e.runId ?? e.responseId);
         const ts = e.ts ?? new Date().toISOString();
         const author: AuthorAttribution = e.author ?? { kind: "agent", id: "harness", name: "Оркестратор" };
         const preview = compactThreadPreview(e.text || "[вложения]");
         const mentionedUserIds = e.type === "thread.message" ? (input.threadMeta?.mentionedUserIds ?? []) : [];
         const autoReadUserId = e.type === "thread.message" ? input.threadMeta?.autoReadUserId : undefined;
         const title = input.threadMeta?.title ?? e.threadId;
+
+        if (threadSync.workspaceSearch) {
+          const scope = `shared:${e.spaceId}`;
+          const cleanBody =
+            e.type === "thread.message"
+              ? formatMessageBodyForSearch(stripAttachmentsForSearch(e.text), e.attachments)
+              : stripAttachmentsForSearch(e.text);
+          await threadSync.workspaceSearch
+            .upsertMany([
+              {
+                tenant,
+                scope,
+                entityType: "thread",
+                entityId: e.threadId,
+                spaceId: e.spaceId,
+                threadId: e.threadId,
+                title,
+                body: "",
+                updatedAt: ts,
+              },
+              {
+                tenant,
+                scope,
+                entityType: "thread_message",
+                entityId: `${e.threadId}:${e.seq}`,
+                spaceId: e.spaceId,
+                threadId: e.threadId,
+                messageId: searchMessageId,
+                messageSeq: e.seq,
+                title,
+                body: cleanBody,
+                authorKind: author.kind,
+                authorId: author.id,
+                authorName: author.name,
+                updatedAt: ts,
+              },
+            ])
+            .catch((err) => {
+              console.warn(`[workspace-search] thread index failed: ${err instanceof Error ? err.message : String(err)}`);
+            });
+        }
 
         const res = await threadSync.threadState
           ?.recordMessage({

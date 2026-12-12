@@ -303,6 +303,7 @@ describe("collaborative-spaces: SpaceThreadWorkflow", () => {
       await handle.signal(cancelSignal, { reason: "space_archived" });
       const res = await handle.result();
       expect(res).toEqual({ archived: true, messageCount: 1 });
+      expect(testEnv.published.some((p) => p.archiveThread?.tenant === "acme" && p.archiveThread?.spaceId === "spc_1" && p.archiveThread?.threadId === "thr_archive")).toBe(true);
 
       const childRes = await childHandle.result();
       expect(childRes).toEqual({ archived: true, messageCount: 0 });
