@@ -21,6 +21,25 @@ describe("client-gateway: Потоковый ответ", () => {
     expect(result.text).toBe("Привет");
     expect(result.finishReason).toBe("stop");
     expect(result.usage.totalTokens).toBe(15);
+    expect(result.usage.cachedInputTokens).toBe(0);
+  });
+
+  it("извлекает cachedInputTokens из inputTokenDetails.cacheReadTokens", async () => {
+    const fake = new FakeLanguageModel([
+      { text: ["ok"], usage: { inputTokens: 1000, cachedInputTokens: 600, outputTokens: 200 } },
+    ]);
+    const port = new AiSdkModelPort(() => fake);
+    const result = await port.call({
+      model: { provider: "fake", id: "x" },
+      messages: [{ role: "user", content: "hi" }],
+      tools: [],
+    });
+    expect(result.usage).toEqual({
+      inputTokens: 1000,
+      cachedInputTokens: 600,
+      outputTokens: 200,
+      totalTokens: 1200,
+    });
   });
 });
 

@@ -211,4 +211,61 @@ describe("page-generation: Визуальное VLM-ревью registry:page.rev
     expect(connectSpy).not.toHaveBeenCalled();
     expect((await sessions.get("run/acme/page-rev"))?.lastReview).toBeUndefined();
   });
+
+  it("передаёт расход VLM-модели в reportUsage с детерминированным stepId", async () => {
+    const blobs = new MemoryBlobStore();
+    await blobs.putBytes("blob://page-sessions/r1/h1/desktop.png", TINY_PNG);
+    const sessions = new MemoryPageSessionStore();
+    await sessions.set({
+      runId: "run/acme/page-rev",
+      parentRunId: "harness/acme/user:42",
+      parentStreamKey: "harness/acme/user:42",
+      tenant: "acme",
+      userId: "user:42",
+      maxIterations: 5,
+      iterations: 1,
+      ...verifiedBuild("hash-usage", "dashboard"),
+      endpoint: { mode: "uds", socketPath: "/tmp/s.sock", reviewToken: "secret-rev" },
+      updatedAt: new Date().toISOString(),
+    });
+    const conn: SandboxConnection = {
+      endpoint: { mode: "uds", socketPath: "/tmp/s.sock", reviewToken: "secret-rev" },
+      request: vi.fn(async () => ({ ok: true }) as never),
+    };
+    const sandbox: SandboxManager = {
+      acquire: vi.fn(async () => conn),
+      connect: vi.fn(() => conn),
+      release: vi.fn(async () => {}),
+      closeAll: vi.fn(async () => {}),
+    };
+    const vlmJson = JSON.stringify({
+      scores: { hierarchy: 5, alignment: 4, spacing: 4, typography: 5, color: 4, dataViz: 4, consistency: 4, density: 4 },
+      kindChecksPassed: true,
+      evidence: ["OK"],
+      decision: "accept",
+      briefSatisfied: true,
+      issues: [],
+    });
+    const fakeModel = new FakeLanguageModel([
+      { text: [vlmJson], usage: { inputTokens: 800, cachedInputTokens: 200, outputTokens: 120 } },
+    ]);
+    const reportUsage = vi.fn(async () => {});
+
+    const tool = pageReviewTool({
+      blobs,
+      sessions,
+      sandbox,
+      resolveModels: async () => [{ model: fakeModel, ref: { provider: "armada", id: "qwen3.8-vl" } }],
+      reportUsage,
+    });
+
+    await tool.execute("page.review@1", { buildHash: "hash-usage", kind: "dashboard" }, makeCtx());
+    expect(reportUsage).toHaveBeenCalledWith("run/acme/page-rev", {
+      stepId: "tool:run/acme/page-rev/tc-rev:0",
+      model: { provider: "armada", id: "qwen3.8-vl" },
+      inputTokens: 800,
+      cachedInputTokens: 200,
+      outputTokens: 120,
+    });
+  });
 });

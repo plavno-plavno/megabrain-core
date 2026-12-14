@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import type { CortexClient, PermissionCache } from "@megabrain/auth";
-import type { StreamEventDraft } from "@megabrain/contracts";
+import { CortexRefusedError, type CortexClient, type PermissionCache } from "@megabrain/auth";
+import type { QuotaExceededDetail, StreamEventDraft } from "@megabrain/contracts";
 import { WorkflowExecutionAlreadyStartedError, type Client } from "@temporalio/client";
 import { describe, expect, it, vi } from "vitest";
 import type { ToolCallContext } from "../types.js";
@@ -130,6 +130,7 @@ describe("page-generation: Единый инструмент делегиров�
     expect(out.summary.length).toBeLessThanOrEqual(1000);
     expect(out.artifact).toMatchObject({
       path: "artifacts/page-builder/run/sales.html",
+      revisionOf: "artifacts/page-builder/prev/old.html",
       sha256,
       electron: "45.7.0",
     });
@@ -237,5 +238,73 @@ describe("page-generation: Единый инструмент делегиров�
     expect(out.status).toBe("failed");
     expect(closeSpy).toHaveBeenCalledTimes(1);
     expect(releaseSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("при 429 quota_exceeded на авторизации page-builder публикует page.progress(failed) и бросает ToolError(quota_exceeded) с quota", async () => {
+    const published: StreamEventDraft[] = [];
+    const quota: QuotaExceededDetail = {
+      scope: "department",
+      window: "weekly",
+      limit: 50_000,
+      used: 50_000,
+      remaining: 0,
+      resetsAt: "2026-12-14T00:00:00.000Z",
+      departmentName: "Sales",
+    };
+    const tool = pageCreateTool({
+      client: { workflow: { start: vi.fn() } } as unknown as Client,
+      cortex: { getAgent: vi.fn(async () => ({ id: "page-builder", status: "active", currentVersion: 1 })) } as unknown as CortexClient,
+      permissions: {
+        authorize: vi.fn(async () => {
+          throw new CortexRefusedError("quota_exceeded", 429, "department quota exhausted", quota);
+        }),
+      } as unknown as PermissionCache,
+      farmTaskQueue: "farm",
+      sessions: new MemoryPageSessionStore(),
+      sandbox: { release: vi.fn(async () => {}) } as unknown as SandboxManager,
+      stream: { publish: vi.fn(async (_k, d) => { published.push(d); }) },
+    });
+
+    await expect(tool.execute("page.create@1", { brief: "Дашборд", title: "Отчёт" }, makeCtx())).rejects.toMatchObject({
+      name: "ToolError",
+      code: "quota_exceeded",
+      quota,
+    });
+    expect(published.some((e) => e.type === "page.progress" && e.phase === "failed" && e.message?.includes(quota.resetsAt))).toBe(true);
+  });
+
+  it("при завершении дочернего page-builder со статусом quota_exceeded публикует failed и бросает ToolError(quota_exceeded) с quota", async () => {
+    const published: StreamEventDraft[] = [];
+    const quota: QuotaExceededDetail = {
+      scope: "user",
+      window: "session",
+      limit: 10_000,
+      used: 10_000,
+      remaining: 0,
+      resetsAt: "2026-12-12T22:00:00.000Z",
+    };
+    const tool = pageCreateTool({
+      client: {
+        workflow: {
+          start: vi.fn(async () => ({
+            signal: vi.fn(async () => {}),
+            result: async () => ({ status: "quota_exceeded", quota }),
+          })),
+        },
+      } as unknown as Client,
+      cortex: { getAgent: vi.fn(async () => ({ id: "page-builder", status: "active", currentVersion: 1 })) } as unknown as CortexClient,
+      permissions: { authorize: vi.fn(async () => ({})) } as unknown as PermissionCache,
+      farmTaskQueue: "farm",
+      sessions: new MemoryPageSessionStore(),
+      sandbox: { release: vi.fn(async () => {}) } as unknown as SandboxManager,
+      stream: { publish: vi.fn(async (_k, d) => { published.push(d); }) },
+    });
+
+    await expect(tool.execute("page.create@1", { brief: "Отчёт" }, makeCtx())).rejects.toMatchObject({
+      name: "ToolError",
+      code: "quota_exceeded",
+      quota,
+    });
+    expect(published.some((e) => e.type === "page.progress" && e.phase === "failed" && e.message?.includes(quota.resetsAt))).toBe(true);
   });
 });

@@ -2,8 +2,15 @@ import { Consumer, stringDeserializers } from "@platformatic/kafka";
 import type { Client } from "@temporalio/client";
 import type { Redis } from "ioredis";
 import { CORTEX_EVENTS_TOPIC, CortexEvent } from "@megabrain/contracts/cortex";
-import { DEVICE_REVOKED_CHANNEL, SPACE_REVOKED_CHANNEL, type DeviceRevocations, type SpaceRevocationMessage } from "@megabrain/stream";
-import { cancelSignal, permissionsChangedSignal } from "@megabrain/workflows";
+import {
+  DEVICE_REVOKED_CHANNEL,
+  SPACE_REVOKED_CHANNEL,
+  type DeviceRevocations,
+  type SpaceRevocationMessage,
+  type SpaceRevocations,
+} from "@megabrain/stream";
+import { cancelSignal, permissionsChangedSignal, reindexContextWorkflowId } from "@megabrain/workflows";
+import { DEPLOYMENTS } from "./deployments.js";
 
 export { DEVICE_REVOKED_CHANNEL, SPACE_REVOKED_CHANNEL };
 
@@ -11,6 +18,16 @@ export interface CortexEventDeps {
   readonly client: Client;
   readonly redis: Redis;
   readonly revocations: DeviceRevocations;
+  readonly spaceRevocations?: SpaceRevocations;
+  readonly farmTaskQueue?: string;
+  /** Called immediately when Cortex publishes `llm.embedding_model_changed` (e.g. invalidates EmbeddingClient cache). */
+  readonly onEmbeddingModelChanged?: (ev: {
+    readonly tenant: string;
+    readonly enabled: boolean;
+    readonly model?: string;
+    readonly dimensions?: number;
+    readonly generation: number;
+  }) => Promise<void> | void;
   /** Sends the phone verification code and trial notification; without it, such events are ignored. */
   readonly notifications?: {
     sendPhoneCode(tenant: string, userId: string, verificationId: string): Promise<void>;
@@ -63,6 +80,7 @@ export async function handleCortexEvent(raw: unknown, deps: CortexEventDeps): Pr
         client.workflow.getHandle(id).signal(cancelSignal, { reason: "user disabled" }),
       );
       const msg: SpaceRevocationMessage = { kind: "user_disabled", tenant: e.tenant, spaceId: "*", userId: e.userId };
+      await deps.spaceRevocations?.applyMessage(msg);
       await deps.redis.publish(SPACE_REVOKED_CHANNEL, JSON.stringify(msg));
       return { handled: true, affected };
     }
@@ -99,6 +117,7 @@ export async function handleCortexEvent(raw: unknown, deps: CortexEventDeps): Pr
         (id) => client.workflow.getHandle(id).signal(cancelSignal, { reason: "space member removed" }),
       );
       const msg: SpaceRevocationMessage = { kind: "member_removed", tenant: e.tenant, spaceId: e.spaceId, userId: e.userId };
+      await deps.spaceRevocations?.applyMessage(msg);
       await deps.redis.publish(SPACE_REVOKED_CHANNEL, JSON.stringify(msg));
       return { handled: true, affected };
     }
@@ -129,8 +148,50 @@ export async function handleCortexEvent(raw: unknown, deps: CortexEventDeps): Pr
         (id) => client.workflow.getHandle(id).signal(cancelSignal, { reason: "space archived" }),
       );
       const msg: SpaceRevocationMessage = { kind: "archived", tenant: e.tenant, spaceId: e.spaceId };
+      await deps.spaceRevocations?.applyMessage(msg);
       await deps.redis.publish(SPACE_REVOKED_CHANNEL, JSON.stringify(msg));
       return { handled: true, affected };
+    }
+    case "llm.embedding_model_changed": {
+      await deps.onEmbeddingModelChanged?.({
+        tenant: e.tenant,
+        enabled: e.enabled,
+        ...(e.model ? { model: e.model } : {}),
+        ...(e.dimensions !== undefined ? { dimensions: e.dimensions } : {}),
+        generation: e.generation,
+      });
+      // Cancel any previous running reindex workflow for older generations of this tenant
+      let cancelled = 0;
+      for (let prevGen = Math.max(1, e.generation - 5); prevGen < e.generation; prevGen += 1) {
+        const prevId = reindexContextWorkflowId(e.tenant, prevGen);
+        try {
+          await client.workflow.getHandle(prevId).cancel();
+          cancelled += 1;
+        } catch {
+          // Not running or already completed
+        }
+      }
+      if (e.enabled && e.model && e.dimensions && e.generation > 0) {
+        const wfId = reindexContextWorkflowId(e.tenant, e.generation);
+        try {
+          await client.workflow.start("reindexContextWorkflow", {
+            workflowId: wfId,
+            taskQueue: deps.farmTaskQueue ?? DEPLOYMENTS.farm.taskQueue,
+            args: [
+              {
+                tenant: e.tenant,
+                generation: e.generation,
+                dimensions: e.dimensions,
+                model: e.model,
+                concurrency: 4,
+              },
+            ],
+          });
+        } catch {
+          // Already started for this generation
+        }
+      }
+      return { handled: true, affected: cancelled };
     }
   }
 }

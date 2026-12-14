@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { CortexClient, PermissionCache } from "@megabrain/auth";
 import { CortexRefusedError } from "@megabrain/auth";
+import type { QuotaExceededDetail } from "@megabrain/contracts";
 import { DelegatedDataSourcePath, PAGE_BUILDER_AGENT_ID } from "@megabrain/contracts/cortex";
 import { KIND_TO_SKILL, type PageKind } from "@megabrain/page-skills";
 import { WorkflowExecutionAlreadyStartedError, type Client } from "@temporalio/client";
@@ -48,6 +49,7 @@ export interface PageCreateResult {
   readonly status: "passed" | "passed_with_warnings" | "best_effort" | "failed";
   readonly artifact?: {
     readonly path: string;
+    readonly revisionOf?: string;
     readonly title: string;
     readonly mediaType: "text/html";
     readonly sha256: string;
@@ -94,6 +96,18 @@ export interface PageCreateDeps {
 export function deterministicPageRunId(tenant: string, idempotencyKey: string): string {
   const suffix = createHash("sha256").update(idempotencyKey).digest("hex").slice(0, 16);
   return `run/${tenant}/page-${suffix}`;
+}
+
+function formatPageQuotaMessage(quota?: QuotaExceededDetail): string {
+  const scopeText =
+    quota?.scope === "department"
+      ? `Исчерпан бюджет токенов отдела${quota.departmentName ? ` «${quota.departmentName}»` : ""}`
+      : quota?.scope === "tenant"
+        ? "Исчерпана квота токенов организации"
+        : quota?.window === "weekly"
+          ? "Исчерпана недельная квота токенов"
+          : "Исчерпана сессионная квота токенов";
+  return quota?.resetsAt ? `${scopeText}. Сброс: ${quota.resetsAt}` : `${scopeText}.`;
 }
 
 function buildChildTaskPrompt(input: PageCreateInput, dataSources: readonly string[], prior?: PageSessionState, files?: string[]): string {
@@ -276,7 +290,24 @@ export function pageCreateTool(deps: PageCreateDeps): ToolHandler {
         });
       } catch (e) {
         if (e instanceof CortexRefusedError) {
-          throw new ToolError(e.code, `cortex refused page-builder run: ${e.code}`);
+          if (e.code === "quota_exceeded") {
+            const msg = formatPageQuotaMessage(e.quota);
+            await publishPageProgress(
+              deps.stream,
+              {
+                runId: childRunId,
+                parentRunId: ctx.runId,
+                parentStreamKey,
+                ...(ctx.spaceId ? { spaceId: ctx.spaceId } : {}),
+                ...(ctx.threadId ? { threadId: ctx.threadId } : {}),
+                maxIterations: input.maxIterations,
+                iterations: 0,
+              },
+              { phase: "failed", iteration: 0, message: msg.slice(0, 500) },
+            );
+            throw new ToolError("quota_exceeded", msg, e.quota);
+          }
+          throw new ToolError(e.code, `cortex refused page-builder run: ${e.code}`, e.quota);
         }
         throw e;
       }
@@ -298,9 +329,9 @@ export function pageCreateTool(deps: PageCreateDeps): ToolHandler {
         ...(input.kind ? { requestedKind: input.kind } : {}),
         ...(prior ? {
           resumedFrom: prior.runId, planPath: prior.planPath, plan: prior.plan, skillsUsed: prior.skillsUsed,
-          previousReview: prior.lastReview ?? prior.previousReview, revision: prior.revision,
+          previousReview: prior.lastReview ?? prior.previousReview, revision: prior.revision, revisionOf: prior.revisionOf,
         } : {}),
-        ...(input.revise ? { revision: input.revise.instructions } : {}),
+        ...(input.revise ? { revision: input.revise.instructions, revisionOf: input.revise.artifactRef } : {}),
         maxIterations: input.maxIterations,
         iterations: 0,
         ...(dataSources.length > 0 ? { dataSources } : {}),
@@ -371,9 +402,11 @@ export function pageCreateTool(deps: PageCreateDeps): ToolHandler {
       if (ctx.signal.aborted) onAbort();
 
       let childRunStatus: string;
+      let childQuota: QuotaExceededDetail | undefined;
       try {
-        const result = (await handle.result()) as { status?: string } | undefined;
+        const result = (await handle.result()) as { status?: string; quota?: QuotaExceededDetail } | undefined;
         childRunStatus = result?.status ?? "completed";
+        childQuota = result?.quota;
       } catch {
         childRunStatus = ctx.signal.aborted ? "cancelled" : "failed";
       } finally {
@@ -386,6 +419,20 @@ export function pageCreateTool(deps: PageCreateDeps): ToolHandler {
       const finalSession = await deps.sessions.get(childRunId);
       const snap = finalSession?.lastSnapshot;
       const iterations = snap?.iterations ?? finalSession?.iterations ?? 0;
+
+      if (childRunStatus === "quota_exceeded" && !snap) {
+        const saved = await deps.sessions.getDraft(childRunId);
+        const resumable = !!saved && !!finalSession?.planPath && Object.keys(saved.files).length > 0;
+        if (resumable) await deps.sessions.saveDraft(childRunId, saved);
+        await deps.sessions.update(childRunId, (cur) => ({ ...cur, endpoint: undefined, resumable }));
+        const msg = formatPageQuotaMessage(childQuota);
+        await publishPageProgress(deps.stream, finalSession ?? initialSession, {
+          phase: "failed",
+          iteration: iterations,
+          message: msg.slice(0, 500),
+        });
+        throw new ToolError("quota_exceeded", msg, childQuota);
+      }
 
       if (snap) {
         await deps.sessions.deleteDraft(childRunId);
@@ -407,6 +454,7 @@ export function pageCreateTool(deps: PageCreateDeps): ToolHandler {
           status: snap.status,
           artifact: {
             path: snap.artifactPath,
+            ...(initialSession.revisionOf ? { revisionOf: initialSession.revisionOf } : {}),
             title: snap.title,
             mediaType: "text/html",
             sha256: snap.sha256,

@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import type { AgentEvent, StreamEventDraft } from "@megabrain/contracts";
+import type { AgentEvent, ContextSearchHit, StreamEventDraft } from "@megabrain/contracts";
+import type { ReportUsageResponse } from "@megabrain/contracts/cortex";
 import { defineSearchAttributeKey, SearchAttributeType } from "@temporalio/common";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { Worker } from "@temporalio/worker";
@@ -29,6 +30,16 @@ export interface AgentTestOptions {
   readonly currentAgentVersion?: () => number | null;
   /** `prepareRun` override (e.g., cortex failure for a new version). */
   readonly onPrepare?: (input: Parameters<RunActivities["prepareRun"]>[0], setup: RunSetup) => RunSetup | Promise<RunSetup>;
+  /** `reportRunUsage` override for quota accounting tests (defaults to `null`). */
+  readonly onReportUsage?: (input: Parameters<RunActivities["reportRunUsage"]>[0]) => Promise<ReportUsageResponse | null> | ReportUsageResponse | null;
+  /** Ambient context retrieval override for `retrieveContext` activity (defaults to empty hits). */
+  readonly onRetrieveContext?: (input: {
+    runId: string;
+    query: string;
+    threadId?: string;
+    turnSeq?: number;
+    limit?: number;
+  }) => Promise<{ hits: ContextSearchHit[]; degraded: boolean; degradedReason?: string; containsSharedContext: boolean }>;
   /** Dynamic test server configuration, e.g., `limit.historyCount.suggestContinueAsNew=40`. */
   readonly dynamicConfig?: readonly string[];
 }
@@ -47,6 +58,7 @@ export interface AgentTestEnv {
     streamKey?: string;
   }[];
   readonly prepareCalls: Parameters<RunActivities["prepareRun"]>[0][];
+  readonly usageReports: Parameters<RunActivities["reportRunUsage"]>[0][];
   readonly transcripts: Map<string, ChatMessageData[]>;
   /** `mb.agent.events` events emitted alongside stream publications. */
   readonly agentEvents: AgentEvent[];
@@ -112,6 +124,7 @@ export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentT
   const modelCalls: AgentTestEnv["modelCalls"] = [];
   const toolCalls: AgentTestEnv["toolCalls"] = [];
   const prepareCalls: AgentTestEnv["prepareCalls"] = [];
+  const usageReports: AgentTestEnv["usageReports"] = [];
   const taskQueue = `agent-test-${randomUUID().slice(0, 8)}`;
   const setup: RunSetup = { ...DEFAULT_SETUP, ...opts.setup, tools: opts.tools ?? opts.setup?.tools ?? [] };
   const transcripts = new Map<string, ChatMessageData[]>();
@@ -123,6 +136,10 @@ export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentT
       prepareCalls.push(input);
       const base = { ...setup, agent: { id: input.agentId, version: input.version } };
       return opts.onPrepare ? opts.onPrepare(input, base) : base;
+    },
+    async reportRunUsage(input) {
+      usageReports.push(input);
+      return opts.onReportUsage ? opts.onReportUsage(input) : null;
     },
     async turnTools() {
       return [...(opts.turnTools ?? [])];
@@ -182,9 +199,21 @@ export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentT
       Worker.create({ connection: conn, taskQueue, workflowsPath }),
       Worker.create({ connection: conn, taskQueue: toolTaskQueue("system"), activities: { ...runActivities, ...toolActs } }),
       Worker.create({ connection: conn, taskQueue: toolTaskQueue("llm"), activities: { ...modelActivities, ...toolActs } }),
-      ...(["mcp", "web-fetch", "docs", "space", "device", "sandbox"] as const).map((q) =>
+      ...(["mcp", "web-fetch", "docs", "device", "sandbox"] as const).map((q) =>
         Worker.create({ connection: conn, taskQueue: toolTaskQueue(q), activities: toolActs }),
       ),
+      Worker.create({
+        connection: conn,
+        taskQueue: toolTaskQueue("space"),
+        activities: {
+          ...toolActs,
+          async retrieveContext(input: { runId: string; query: string; threadId?: string; turnSeq?: number; limit?: number }) {
+            return opts.onRetrieveContext
+              ? opts.onRetrieveContext(input)
+              : { hits: [], degraded: false, containsSharedContext: false };
+          },
+        },
+      }),
       Worker.create({
         connection: conn,
         taskQueue: toolTaskQueue("notify"),
@@ -211,6 +240,7 @@ export async function createAgentTestEnv(opts: AgentTestOptions): Promise<AgentT
     modelCalls,
     toolCalls,
     prepareCalls,
+    usageReports,
     transcripts,
     notifications,
     agentEvents,

@@ -4,6 +4,9 @@ import { NativeConnection, Worker } from "@temporalio/worker";
 import { Redis } from "ioredis";
 import {
   AiSdkModelPort,
+  contextTools,
+  createContextRetrievalActivity,
+  createEmbedActivities,
   createModelActivities,
   createProvisioningActivities,
   createRunActivities,
@@ -16,12 +19,16 @@ import {
   docParseTool,
   docReadTool,
   blobDocumentSource,
+  EmbeddingClient,
   imageAnalyzeTool,
   listAgentsTool,
+  loadEmbeddingEnvFallback,
   selectVisionModelRefs,
   spaceImageSource,
   specAllowedAgents,
+  type EmbeddingEnvFallback,
   type VisionModelTarget,
+  type VlmUsageReporter,
   mcpTool,
   runAgentTool,
   S3BlobStore,
@@ -55,7 +62,14 @@ import {
 } from "@megabrain/activities";
 import type { WatchQuotas } from "@megabrain/contracts";
 import { CortexClient, PermissionCache, TokenVerifier, type TokenStore } from "@megabrain/auth";
-import { PostgresThreadStateStore, PostgresWorkspaceSearchStore } from "@megabrain/space";
+import {
+  ContextDb,
+  ObjectStore,
+  PostgresContextStore,
+  PostgresThreadStateStore,
+  PostgresWorkspaceSearchStore,
+  type ContextStore,
+} from "@megabrain/space";
 import {
   DeviceBridge,
   PresenceRegistry,
@@ -66,6 +80,7 @@ import {
 } from "@megabrain/stream";
 import { toolTaskQueue, workflowsPath } from "@megabrain/workflows";
 import { kafkaSender, startAgentEventsRelay } from "./agent-events-relay.js";
+import { createContextIngestActivities } from "./context-ingest.js";
 import { createWorkflowWorker } from "./create-worker.js";
 import { DEPLOYMENTS } from "./deployments.js";
 
@@ -87,6 +102,13 @@ export interface RuntimeConfig {
   readonly spaceUrl?: string;
   /** PostgreSQL connection URL for Space projections (`thread_index`, `search_documents`). */
   readonly spaceDbUrl?: string;
+  /** Optional dedicated Context DB URL (`MB_CONTEXT_DB`); defaults to `spaceDbUrl`. */
+  readonly contextDbUrl?: string;
+  readonly contextDbReadUrl?: string;
+  readonly contextDbPoolMax?: number;
+  readonly contextSearchTimeoutMs?: number;
+  readonly contextStore?: ContextStore;
+  readonly embeddingFallback?: EmbeddingEnvFallback;
   readonly technicalToken?: string;
   /** Workflow queues; tests use separate ones to avoid interfering with other staging workers. */
   readonly harnessTaskQueue?: string;
@@ -177,6 +199,8 @@ export interface Runtime {
   readonly permissions: PermissionCache;
   readonly threadState?: ThreadStatePort;
   readonly workspaceSearch?: WorkspaceSearchStore;
+  readonly contextStore?: ContextStore;
+  readonly embeddingClient: EmbeddingClient;
   /** Phone verification code and test notification — driven by cortex events. */
   readonly notifications: {
     sendPhoneCode(tenant: string, userId: string, verificationId: string): Promise<void>;
@@ -253,6 +277,9 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
       if (resolved.length === 0) throw firstError ?? new ModelError("no vision model is configured", false);
       return resolved;
     });
+  const reportToolUsage: VlmUsageReporter = async (runId, req) => {
+    await cortex.reportUsage(runId, req).catch(() => undefined);
+  };
   const pageSessions = new RedisPageSessionStore(redis);
   const sandboxManager: SandboxManager =
     o.sandboxManager ??
@@ -287,15 +314,17 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
       sessions: pageSessions,
       sandbox: sandboxManager,
       resolveModels: resolveVisionModels,
+      reportUsage: reportToolUsage,
       stream,
     }),
     ...(space
       ? [
           ...spaceTools(space),
-          docCreateTool({ space, visualQa: { resolveVisionModels } }),
+          ...contextTools(space),
+          docCreateTool({ space, visualQa: { resolveVisionModels, reportUsage: reportToolUsage } }),
           docReadTool({ space }),
-          docEditTool({ space, visualQa: { resolveVisionModels } }),
-          imageAnalyzeTool({ source: spaceImageSource(space), resolveModels: resolveVisionModels }),
+          docEditTool({ space, visualQa: { resolveVisionModels, reportUsage: reportToolUsage } }),
+          imageAnalyzeTool({ source: spaceImageSource(space), resolveModels: resolveVisionModels, reportUsage: reportToolUsage }),
           ...pageSandboxTools({ sandbox: sandboxManager, sessions: pageSessions, blobs, space, stream }),
         ]
       : []),
@@ -350,6 +379,37 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
   const ownedWorkspaceSearch = !cfg.workspaceSearch && cfg.spaceDbUrl ? new PostgresWorkspaceSearchStore(cfg.spaceDbUrl) : undefined;
   const threadState = cfg.threadState ?? ownedThreadState;
   const workspaceSearch = cfg.workspaceSearch ?? ownedWorkspaceSearch;
+
+  const effectiveContextDbUrl = cfg.contextDbUrl ?? cfg.spaceDbUrl;
+  const ownedContextStore =
+    !cfg.contextStore && effectiveContextDbUrl
+      ? new PostgresContextStore(
+          new ContextDb({
+            writeUrl: effectiveContextDbUrl,
+            ...(cfg.contextDbReadUrl ? { readUrl: cfg.contextDbReadUrl } : {}),
+            ...(cfg.contextDbPoolMax ? { poolMax: cfg.contextDbPoolMax } : {}),
+            ...(cfg.contextSearchTimeoutMs ? { searchTimeoutMs: cfg.contextSearchTimeoutMs } : {}),
+          }),
+          workspaceSearch,
+        )
+      : undefined;
+  const contextStore = cfg.contextStore ?? ownedContextStore;
+  const embeddingClient = new EmbeddingClient({
+    getConfig: () => cortex.getEmbeddingConfig(),
+    secrets,
+    ...(cfg.embeddingFallback ?? loadEmbeddingEnvFallback() ? { envFallback: cfg.embeddingFallback ?? loadEmbeddingEnvFallback() } : {}),
+  });
+  const embedActivities = createEmbedActivities(embeddingClient);
+  const spaceObjects = new ObjectStore({
+    bucket: cfg.s3.bucket,
+    config: { endpoint: cfg.s3.endpoint, credentials: { accessKeyId: cfg.s3.accessKeyId, secretAccessKey: cfg.s3.secretAccessKey } },
+  });
+  const contextIngestActivities = createContextIngestActivities({
+    objects: spaceObjects,
+    ...(contextStore ? { contextStore } : {}),
+    ...(cfg.spaceActivity ? { spaceActivity: cfg.spaceActivity } : {}),
+  });
+  const contextRetrievalActivity = createContextRetrievalActivity(space);
 
   const systemActivities = {
     ...createRunActivities({
@@ -414,7 +474,8 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
       act("web-fetch", { ...tools, checkWatchTarget: watchActivities.checkWatchTarget }),
       act("notify", notifyActivities),
       act("docs", tools),
-      act("space", tools),
+      act("space", { ...tools, ...contextIngestActivities, ...contextRetrievalActivity }),
+      act("embed", embedActivities),
       act("device", tools),
       act("sandbox", tools),
     ];
@@ -434,6 +495,8 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     permissions,
     ...(threadState ? { threadState } : {}),
     ...(workspaceSearch ? { workspaceSearch } : {}),
+    ...(contextStore ? { contextStore } : {}),
+    embeddingClient,
     /** Cortex notification setup event handlers: phone verification code and test notification. */
     notifications: {
       sendPhoneCode: async (tenant: string, userId: string, verificationId: string) => void (await notifyActivities.sendPhoneCode(tenant, userId, verificationId)),
@@ -453,6 +516,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
       for (const m of mcp) await m.close();
       await ownedThreadState?.close();
       await ownedWorkspaceSearch?.close();
+      await ownedContextStore?.close();
       redis.disconnect();
       await client.connection.close();
       await native.close();

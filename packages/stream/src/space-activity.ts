@@ -1,5 +1,5 @@
 import type { Redis } from "ioredis";
-import type { ThreadActivityEvent, ThreadReadWatermarkEvent } from "@megabrain/contracts";
+import type { ContextIndexingEvent, ThreadActivityEvent, ThreadReadWatermarkEvent } from "@megabrain/contracts";
 
 export interface ThreadDeletedActivityEvent {
   readonly type: "thread.deleted_activity";
@@ -7,7 +7,11 @@ export interface ThreadDeletedActivityEvent {
   readonly threadId: string;
 }
 
-export type SpaceActivityPayload = ThreadActivityEvent | ThreadReadWatermarkEvent | ThreadDeletedActivityEvent;
+export type SpaceActivityPayload =
+  | ThreadActivityEvent
+  | ThreadReadWatermarkEvent
+  | ThreadDeletedActivityEvent
+  | ContextIndexingEvent;
 
 export interface SpaceActivityBus {
   publish(tenant: string, spaceId: string, event: SpaceActivityPayload): Promise<void>;

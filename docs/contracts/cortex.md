@@ -89,3 +89,11 @@
 Допустимы значения `megabrain` и `deepseek`. Отсутствие ключа `harness` или `page-builder` в `overrides` означает наследование. При отсутствии записи или ответе 404 от старого Cortex используется Megabrain. Ошибки доступа и некорректные ответы завершают вызов с ошибкой.
 
 В режиме DeepSeek Harness воркер запускает `@deepseek-ai/dsh-agent-loop` с адаптером модели Cortex, инструментами текущего агента и подсказками о повторных вызовах. На каждом шаге он восстанавливает текущий ход по сохранённым ответам и результатам инструментов. Восстановление не вызывает провайдера и не выполняет действия повторно. Новые вызовы проходят через обычные проверки прав, подтверждения и ограничения Temporal. Для HTML сохраняются проверки перед публикацией. Профиль CLI, доступ к терминалу и локальной файловой системе DeepSeek не подключаются.
+
+## Возобновляемые квоты токенов (`token-quotas`)
+
+- **Взвешенные единицы:** расход каждого шага модели и VLM-инструмента переводится в целые единицы `ceil((max(0, input - cachedInput) * inputWeight + cachedInput * cachedInputWeight + output * outputWeight) * modelMultiplier)` (`computeWeightedTokenUnits` в `@megabrain/contracts/cortex`).
+- **Жёсткий стоп `429 quota_exceeded`:** при исчерпании сессионного `N`-часового или календарного недельного окна на любом из уровней (`user`, `department`, `tenant`) эндпоинты `POST /internal/v1/runs`, `/renew` и `/upgrade` возвращают HTTP `429` с телом `{ code: "quota_exceeded", message, quota: QuotaExceededDetail }`.
+- **Опциональный claim `quota` в `CapabilityTokenClaims`:** при наличии активных квот токен содержит `quota: { remainingUnits, limitingScope, limitingWindow, resetsAt, departmentName?, weights }` для локального fail-safe контроля в runtime.
+- **Идемпотентное списание (`POST /internal/v1/runs/{runId}/usage`):** runtime отправляет `{ stepId, model: { provider, id }, inputTokens, cachedInputTokens, outputTokens }` с правом `internal:runtime`; cortex списывает единицы идемпотентно по `(runId, stepId)` на инициатора, дерево его департаментов и тенант, возвращая `{ unitsCharged, exhausted, quota?, exceeded? }`.
+- **Множитель модели:** `LlmConnectionInfo.models[]` поддерживает опциональное поле `costMultiplier` (`0.1..100`).

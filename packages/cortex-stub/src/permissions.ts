@@ -1,5 +1,11 @@
 import { combineApproval, specTools, type AgentSpec } from "@megabrain/contracts";
-import { DOC_TOOL_KEYS, PAGE_BUILDER_AGENT_ID, PAGE_CREATE_TOOL_KEY, type GrantedTool } from "@megabrain/contracts/cortex";
+import {
+  DOC_TOOL_KEYS,
+  PAGE_BUILDER_AGENT_ID,
+  PAGE_CREATE_TOOL_KEY,
+  PLATFORM_CONTEXT_TOOL_KEYS,
+  type GrantedTool,
+} from "@megabrain/contracts/cortex";
 import type { StubConfig } from "./config.js";
 
 /**
@@ -47,6 +53,7 @@ export function narrowToParent(
         !t.key.startsWith("fs.") &&
         !t.key.startsWith("mcp:") &&
         !t.key.startsWith("space.") &&
+        !t.key.startsWith("context.") &&
         !t.key.startsWith("web.fetch"),
     );
   }
@@ -86,7 +93,7 @@ export function withPlatformAutoAttach(
     canRunAgents = [PAGE_BUILDER_AGENT_ID];
   }
 
-  for (const key of DOC_TOOL_KEYS) {
+  for (const key of [...DOC_TOOL_KEYS, ...PLATFORM_CONTEXT_TOOL_KEYS]) {
     if (denied.has(key)) continue;
     if (opts.toolRisk && !opts.toolRisk[key]) continue;
     if (!existing.has(key)) {

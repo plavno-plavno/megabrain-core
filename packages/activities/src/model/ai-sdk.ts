@@ -124,15 +124,24 @@ export class AiSdkModelPort implements ModelPort {
       }));
       const usage = await result.usage;
       const finish = await result.finishReason;
+      const inputTokens = usage.inputTokens ?? 0;
+      const cachedInputTokens = Math.max(
+        0,
+        usage.inputTokenDetails?.cacheReadTokens ??
+          (usage as { cachedInputTokens?: number }).cachedInputTokens ??
+          0,
+      );
+      const outputTokens = usage.outputTokens ?? 0;
       return {
         text: await result.text,
         toolCalls,
         ...(req.responseSchema ? { object: await result.output } : {}),
         finishReason: finish === "stop" || finish === "tool-calls" || finish === "length" || finish === "content-filter" ? finish : "other",
         usage: {
-          inputTokens: usage.inputTokens ?? 0,
-          outputTokens: usage.outputTokens ?? 0,
-          totalTokens: usage.totalTokens ?? (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0),
+          inputTokens,
+          cachedInputTokens,
+          outputTokens,
+          totalTokens: usage.totalTokens ?? inputTokens + outputTokens,
         },
       };
     } catch (e) {

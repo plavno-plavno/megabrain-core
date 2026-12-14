@@ -11,7 +11,7 @@ x-temporal-db: &temporal-db
 
 services:
   postgres:
-    image: postgres:${POSTGRES_VERSION}
+    image: ${POSTGRES_IMAGE:-pgvector/pgvector:pg17}
     environment:
       POSTGRES_USER: temporal
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
@@ -19,6 +19,24 @@ services:
     volumes:
       - postgres-data:/var/lib/postgresql/data
       - ./postgres/init.sql:/docker-entrypoint-initdb.d/10-megabrain.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U temporal"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+
+  # Optional dedicated Context / Vector PostgreSQL 17 server (`space-context-stage-1`, Split-DB mode via MB_CONTEXT_DB).
+  # Run: docker compose --env-file .env -f compose.yaml --profile context-db up -d
+  context-db:
+    profiles: ["context-db"]
+    image: ${CONTEXT_DB_IMAGE:-pgvector/pgvector:pg17}
+    environment:
+      POSTGRES_USER: temporal
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports: ["127.0.0.1:${CONTEXT_DB_PORT:-15434}:5432"]
+    volumes:
+      - context-db-data:/var/lib/postgresql/data
+      - ./postgres/context-init.sql:/docker-entrypoint-initdb.d/10-context.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U temporal"]
       interval: 3s
@@ -108,7 +126,7 @@ services:
     entrypoint: ["/bin/sh", "-c"]
     command:
       - >-
-        for t in mb.agent.events mb.cortex.events; do
+        for t in mb.agent.events mb.cortex.events mb.space.events; do
           rpk topic describe $$t -X brokers=redpanda:9092 >/dev/null 2>&1 ||
           rpk topic create $$t -p 3 -X brokers=redpanda:9092;
         done
@@ -269,6 +287,7 @@ services:
 
 volumes:
   postgres-data:
+  context-db-data:
   directory-data:
   demo-db-data:
   demo-hr-data:

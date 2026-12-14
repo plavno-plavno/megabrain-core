@@ -12,17 +12,67 @@ import {
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import pg from "pg";
 
-/** Applies SQL migrations using an admin role (the service role is created by the first migration). */
-export async function migrate(adminUrl: string): Promise<void> {
+async function applySqlDir(client: pg.Client, relDir: string): Promise<void> {
+  const dir = fileURLToPath(new URL(relDir, import.meta.url));
+  for (const f of (await readdir(dir)).filter((x) => x.endsWith(".sql")).sort()) {
+    await client.query(await readFile(dir + f, "utf8"));
+  }
+}
+
+/** Applies primary OLTP Space migrations (`migrations/core/`). Does NOT require `pgvector`. */
+export async function migrateCore(adminUrl: string): Promise<void> {
   const client = new pg.Client({ connectionString: adminUrl });
   await client.connect();
   try {
-    const dir = fileURLToPath(new URL("./migrations/", import.meta.url));
-    for (const f of (await readdir(dir)).filter((x) => x.endsWith(".sql")).sort()) {
-      await client.query(await readFile(dir + f, "utf8"));
-    }
+    await applySqlDir(client, "./migrations/core/");
   } finally {
     await client.end();
+  }
+}
+
+/** Applies isolated Context & Vector migrations (`migrations/context/`, requires `pgvector`). */
+export async function migrateContext(adminUrl: string): Promise<void> {
+  const client = new pg.Client({ connectionString: adminUrl });
+  await client.connect();
+  try {
+    await applySqlDir(client, "./migrations/context/");
+  } finally {
+    await client.end();
+  }
+}
+
+/**
+ * Applies SQL migrations using an admin role:
+ * - Always applies `migrations/core/` on `adminUrl` (zero `pgvector` requirement on OLTP DB).
+ * - When `contextAdminUrl` is provided, applies `migrations/context/` on that dedicated DB.
+ * - Otherwise applies `migrations/context/` on `adminUrl` if `includeContext` is true or `pgvector` is installed.
+ */
+export async function migrate(
+  adminUrl: string,
+  opts?: { readonly contextAdminUrl?: string; readonly includeContext?: boolean },
+): Promise<{ readonly contextMigrated: boolean }> {
+  await migrateCore(adminUrl);
+  if (opts?.contextAdminUrl) {
+    await migrateContext(opts.contextAdminUrl);
+    return { contextMigrated: true };
+  }
+  if (opts?.includeContext) {
+    await migrateContext(adminUrl);
+    return { contextMigrated: true };
+  }
+  const probe = new pg.Client({ connectionString: adminUrl });
+  await probe.connect();
+  try {
+    const ext = await probe.query<{ ok: number }>(
+      `SELECT 1 AS ok FROM pg_available_extensions WHERE name = 'vector' LIMIT 1`,
+    );
+    if (ext.rowCount && ext.rowCount > 0) {
+      await applySqlDir(probe, "./migrations/context/");
+      return { contextMigrated: true };
+    }
+    return { contextMigrated: false };
+  } finally {
+    await probe.end();
   }
 }
 

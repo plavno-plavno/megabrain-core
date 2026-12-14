@@ -7,7 +7,7 @@ import { streamText } from "ai";
 import { getDocumentProxy } from "unpdf";
 import { z } from "zod";
 import type { ToolCallContext } from "../types.js";
-import type { VisionModelsResolver } from "./image-analyze.js";
+import { extractStreamTokenUsage, type VisionModelsResolver, type VlmUsageReporter } from "./image-analyze.js";
 
 export interface DocVisualQaResult {
   readonly pageCount?: number;
@@ -23,6 +23,7 @@ export type ExecFileRunner = (
 
 export interface DocVisualQaOptions {
   readonly resolveVisionModels?: VisionModelsResolver;
+  readonly reportUsage?: VlmUsageReporter;
   readonly execFile?: ExecFileRunner;
   readonly sofficeBin?: string;
   readonly pdftoppmBin?: string;
@@ -109,7 +110,7 @@ function pageSortKey(fileName: string): number {
  */
 export async function runDocVisualQa(
   docxBytes: Uint8Array,
-  ctx: Pick<ToolCallContext, "signal" | "heartbeat">,
+  ctx: Pick<ToolCallContext, "signal" | "heartbeat"> & Partial<Pick<ToolCallContext, "runId" | "idempotencyKey">>,
   opts: DocVisualQaOptions = {},
 ): Promise<DocVisualQaResult> {
   const runExec = opts.execFile ?? defaultExecFile;
@@ -237,7 +238,8 @@ export async function runDocVisualQa(
       ...pages.map((data) => ({ type: "file" as const, data, mediaType: "image/png" as const })),
     ];
 
-    for (const target of targets) {
+    for (let i = 0; i < targets.length; i += 1) {
+      const target = targets[i]!;
       let streamErr: unknown;
       try {
         const res = streamText({
@@ -257,7 +259,18 @@ export async function runDocVisualQa(
           if (part.type === "error") throw part.error;
         }
         if (streamErr) throw streamErr;
-        const parsed = parseVlmQaResponse(await res.text);
+        const rawText = await res.text;
+        if (opts.reportUsage && ctx.runId) {
+          const tokens = extractStreamTokenUsage(await res.usage);
+          await opts
+            .reportUsage(ctx.runId, {
+              stepId: `tool:${ctx.idempotencyKey ?? "doc-visual-qa"}:${i}`.slice(0, 200),
+              model: { provider: target.ref.provider, id: target.ref.id },
+              ...tokens,
+            })
+            .catch(() => undefined);
+        }
+        const parsed = parseVlmQaResponse(rawText);
         if (!parsed) continue;
         const merged = [...new Set([...deterministicIssues, ...parsed.issues])].map((s) => s.slice(0, 500)).slice(0, 20);
         const visualStatus = merged.length > 0 || parsed.status === "warnings" ? "warnings" : "passed";

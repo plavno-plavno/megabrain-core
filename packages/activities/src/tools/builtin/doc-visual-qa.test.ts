@@ -35,17 +35,28 @@ describe("docx-editor: Визуальный QA doc-visual-qa.ts", () => {
       return { stdout: "", stderr: "" };
     };
 
-    const model = new FakeLanguageModel([{ text: '{"status":"passed","issues":[]}' }]);
-    const c = ctx();
+    const model = new FakeLanguageModel([
+      { text: ['{"status":"passed","issues":[]}'], usage: { inputTokens: 600, cachedInputTokens: 50, outputTokens: 40 } },
+    ]);
+    const reportUsage = vi.fn(async () => {});
+    const c = { ...ctx(), runId: "run/acme/doc-1", idempotencyKey: "wf-doc/tc-doc" };
     const res = await runDocVisualQa(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), c, {
       execFile: fakeExec,
       resolveVisionModels: async () => [{ model, ref: { provider: "test", id: "vlm-1" } }],
+      reportUsage,
       onTempDir: (d) => {
         observedTmpDir = d;
       },
     });
 
     expect(res).toEqual({ pageCount: 2, visualStatus: "passed" });
+    expect(reportUsage).toHaveBeenCalledWith("run/acme/doc-1", {
+      stepId: "tool:wf-doc/tc-doc:0",
+      model: { provider: "test", id: "vlm-1" },
+      inputTokens: 600,
+      cachedInputTokens: 50,
+      outputTokens: 40,
+    });
     expect(c.heartbeat).toHaveBeenCalled();
 
     // Verify isolated LibreOffice profile flag & pdftoppm flags

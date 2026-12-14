@@ -49,6 +49,10 @@ export interface ProcessConfig {
   readonly mcpConnections: readonly string[];
   readonly spaceUrl?: string;
   readonly spaceDbUrl?: string;
+  readonly contextDbUrl?: string;
+  readonly contextDbReadUrl?: string;
+  readonly contextDbPoolMax?: number;
+  readonly contextSearchTimeoutMs?: number;
   readonly technicalToken?: string;
   readonly visionModel?: { readonly provider: string; readonly id: string };
   readonly sandbox?: SandboxProcessConfig;
@@ -112,6 +116,10 @@ export function loadProcessConfig(env: NodeJS.ProcessEnv = process.env): Process
     mcpConnections: list(env.MB_MCP_CONNECTIONS),
     ...(env.MB_SPACE_URL ? { spaceUrl: env.MB_SPACE_URL } : {}),
     ...(env.MB_SPACE_DB ? { spaceDbUrl: env.MB_SPACE_DB } : {}),
+    ...(env.MB_CONTEXT_DB ? { contextDbUrl: env.MB_CONTEXT_DB } : {}),
+    ...(env.MB_CONTEXT_DB_READ_URL ? { contextDbReadUrl: env.MB_CONTEXT_DB_READ_URL } : {}),
+    ...(env.MB_CONTEXT_DB_POOL_MAX ? { contextDbPoolMax: positiveInt("MB_CONTEXT_DB_POOL_MAX", env.MB_CONTEXT_DB_POOL_MAX) } : {}),
+    ...(env.MB_CONTEXT_SEARCH_TIMEOUT_MS ? { contextSearchTimeoutMs: positiveInt("MB_CONTEXT_SEARCH_TIMEOUT_MS", env.MB_CONTEXT_SEARCH_TIMEOUT_MS) } : {}),
     ...(env.MB_TECHNICAL_TOKEN ? { technicalToken: env.MB_TECHNICAL_TOKEN } : {}),
     ...(env.MB_VISION_PROVIDER && env.MB_VISION_MODEL ? { visionModel: { provider: env.MB_VISION_PROVIDER, id: env.MB_VISION_MODEL } } : {}),
     ...(sandbox ? { sandbox } : {}),

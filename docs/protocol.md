@@ -116,3 +116,8 @@
 
 - **`files.write` → `files.written` (`encoding`, `expectedSha256`, `SpaceFile.sha256`):** клиент может записывать как текстовые (`encoding: "utf8"` по умолчанию, до `2_000_000` символов), так и бинарные файлы (`encoding: "base64"`, строка до `14_000_000` символов, декодированный буфер до `10_485_760` байт). Опциональное поле `expectedSha256` (64 hex-символа) включает оптимистическую блокировку: при успехе `files.written` (а также `files.listing` и `files.uploaded`) возвращает `SpaceFile` с актуальным `sha256`; при конкурентном изменении (HTTP `409` от Space) шлюз отправляет `error { code: "conflict", message, ref: requestId }` без разрыва соединения. Лимит фрейма WebSocket шлюза — `20 MiB`.
 - **`tool.finished.artifact.doc` (опциональное расширение):** при завершении `registry:doc.create@1` или `registry:doc.edit@1` с сохранённым `.docx` карточка артефакта включает `doc: { pageCount?, wordCount, sectionsCount, fidelity: "lossless" | "imported", visualStatus?: "passed" | "skipped" | "warnings", visualIssues? }`. Существующие события `tool.finished` без `artifact.doc` полностью совместимы.
+
+## Возобновляемые квоты токенов (`token-quotas`)
+
+- **`error` с кодом `"quota_exceeded"`:** при отклонении запуска или хода из-за исчерпанной квоты шлюз отправляет `{ type: "error", code: "quota_exceeded", message, ref?, quota: { scope, window, limit, used, remaining: 0, resetsAt, departmentName? } }`.
+- **`quota.exceeded` (сервер → клиент, долговечное событие `StreamEvent` с `cursor`):** публикуется в поток личного диалога или треда Space при жёстком стопе по квоте, воспроизводится на `stream.resume` и содержит `quota: QuotaExceededDetail`, опциональное `message` и контекст `spaceId`/`threadId`/`author`.

@@ -23,8 +23,10 @@ import {
   type ActivityOptions,
 } from "@temporalio/workflow";
 import { defineSearchAttributeKey, SearchAttributeType } from "@temporalio/common";
-import type { AgentEvent, StreamEventDraft } from "@megabrain/contracts";
-import { agentEventId, conversationTitle, routeTool, toShownMessages, withAttachments } from "@megabrain/contracts";
+import type { AgentEvent, ContextSearchHit, QuotaExceededDetail, QuotaTokenBudget, StreamEventDraft } from "@megabrain/contracts";
+import type { ReportUsageRequest, ReportUsageResponse } from "@megabrain/contracts/cortex";
+import { agentEventId, computeWeightedTokenUnits, conversationTitle, routeTool, splitAttachments, toShownMessages, withAttachments } from "@megabrain/contracts";
+import { buildCitationsFromAnswer, formatAmbientSnippetsBlock, mergeContextHits, withTransientContext } from "./context-citations.js";
 import { QUEUE_ACTIVITY_OPTIONS, toolActivity, toolTaskQueue } from "./dispatch.js";
 import {
   cancelSignal,
@@ -65,6 +67,7 @@ import type {
 /** Activities on the `system` service queue required by the loop. */
 export interface RunActivities {
   prepareRun(input: { runId: string; kind: "harness" | "farm"; tenant: string; userId: string; agentId: string; version: number; spaceId?: string; upgrade?: boolean; refresh?: boolean }): Promise<RunSetup>;
+  reportRunUsage(input: { runId: string } & ReportUsageRequest): Promise<ReportUsageResponse | null>;
   turnTools(input: { runId: string; kind: "harness" | "farm"; tenant: string; userId: string; deviceId?: string; spaceId?: string }): Promise<RunTool[]>;
   publishStream(input: StreamPublish): Promise<void>;
   storeTranscript(input: { runId: string; messages: readonly ChatMessageData[] }): Promise<string>;
@@ -88,9 +91,29 @@ export interface ModelActivities {
   }): Promise<ModelResponseData & { object?: unknown }>;
 }
 
+export interface ContextRetrievalActivities {
+  retrieveContext(input: {
+    runId: string;
+    query: string;
+    threadId?: string;
+    turnSeq?: number;
+    limit?: number;
+  }): Promise<{
+    hits: ContextSearchHit[];
+    degraded: boolean;
+    degradedReason?: string;
+    containsSharedContext: boolean;
+  }>;
+}
+
 const systemOptions: ActivityOptions = { ...QUEUE_ACTIVITY_OPTIONS.system, taskQueue: toolTaskQueue("system") };
 const run = proxyActivities<RunActivities>(systemOptions);
 const model = proxyActivities<ModelActivities>({ ...QUEUE_ACTIVITY_OPTIONS.llm, taskQueue: toolTaskQueue("llm") });
+const contextRetrieval = proxyActivities<ContextRetrievalActivities>({
+  startToCloseTimeout: "15 seconds",
+  retry: { maximumAttempts: 2 },
+  taskQueue: toolTaskQueue("space"),
+});
 const notifier = proxyActivities<{
   notifyOwner(input: { tenant: string; userId: string; notificationId: string; title: string; body: string }): Promise<unknown>;
 }>({ ...QUEUE_ACTIVITY_OPTIONS.notify, taskQueue: toolTaskQueue("notify") });
@@ -109,7 +132,13 @@ const AUTO_CLASSIFIER_SCHEMA = {
 };
 
 function addUsage(a: UsageData, b: UsageData): UsageData {
-  return { inputTokens: a.inputTokens + b.inputTokens, outputTokens: a.outputTokens + b.outputTokens, totalTokens: a.totalTokens + b.totalTokens };
+  const cached = (a.cachedInputTokens ?? 0) + (b.cachedInputTokens ?? 0);
+  return {
+    inputTokens: a.inputTokens + b.inputTokens,
+    ...(cached > 0 ? { cachedInputTokens: cached } : {}),
+    outputTokens: a.outputTokens + b.outputTokens,
+    totalTokens: a.totalTokens + b.totalTokens,
+  };
 }
 
 function sizeOf(value: unknown): number {
@@ -122,6 +151,8 @@ const SA_STATUS_PATCH = "observability-sa-status";
 const FARM_TURN_FLUSH_PATCH = "observability-farm-turn-flush";
 const PAGE_DELEGATED_PATCH = "page-delegated-child";
 const SEARCH_INDEX_PATCH = "search-index-v1";
+const TOKEN_QUOTAS_PATCH = "token-quotas-v1";
+const CONTEXT_AMBIENT_PATCH = "context-ambient-v1";
 const SA_STATUS_KEY = defineSearchAttributeKey("status", SearchAttributeType.KEYWORD);
 
 /** 1-based display sequence matching `toShownMessages(messages)` at `targetIndex`. */
@@ -175,6 +206,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   let currentDevice: string | undefined;
   let permissionsDirty = false;
   let finalStatus: RunStatus | undefined;
+  let finalQuota: QuotaExceededDetail | undefined;
+  let quotaBlocked = c?.quotaBlocked ?? false;
   let status: RunSnapshot["status"] = "running";
   let lastSearchStatus: string | undefined;
   const setStatus = (next: RunSnapshot["status"] | RunStatus): void => {
@@ -300,15 +333,40 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   if (c?.transcriptRef) messages = [...(await run.loadTranscript({ ref: c.transcriptRef })), ...messages];
 
   // --- Setup: spec, context, permissions (token already acquired before workflow start) ---
-  let setup = await run.prepareRun({
-    runId: input.runId,
-    kind: input.kind,
-    tenant: input.tenant,
-    userId: input.userId,
-    agentId: input.agentId,
-    version: agentVersion,
-    ...(input.spaceId ? { spaceId: input.spaceId } : {}),
-  });
+  let setup: RunSetup;
+  try {
+    setup = await run.prepareRun({
+      runId: input.runId,
+      kind: input.kind,
+      tenant: input.tenant,
+      userId: input.userId,
+      agentId: input.agentId,
+      version: agentVersion,
+      ...(input.spaceId ? { spaceId: input.spaceId } : {}),
+    });
+  } catch (e) {
+    const qe = extractQuotaExceeded(e);
+    if (qe && !isHarness && patched(TOKEN_QUOTAS_PATCH)) {
+      const message = formatQuotaExceededMessage(qe);
+      await run.finishRun({ runId: input.runId, status: "quota_exceeded" });
+      if (!isSilentDelegated && streamKey) {
+        await run.publishStream({
+          streamKey,
+          events: [
+            {
+              ...(input.spaceId ? { spaceId: input.spaceId, ...(input.threadId ? { threadId: input.threadId } : {}), runId: input.runId } : {}),
+              type: "quota.exceeded",
+              quota: qe,
+              message,
+            },
+          ],
+        });
+      }
+      return { status: "quota_exceeded", text: message, usage, quota: qe };
+    }
+    throw e;
+  }
+  let quotaState: QuotaTokenBudget | undefined = setup.quota;
   const limits = (): RunSetup["limits"] => setup.limits;
   ready = true;
 
@@ -435,9 +493,10 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     }
     setStatus("running");
     if (onceSessionExpired(input.kind, lastUserActivityMs, Date.now())) onceApproved = new Set();
-    if (permissionsDirty) {
+    const shouldRefreshQuota = isHarness && patched(TOKEN_QUOTAS_PATCH) && (quotaState !== undefined || quotaBlocked);
+    if (permissionsDirty || shouldRefreshQuota) {
       permissionsDirty = false;
-      // Permissions changed: recompute with cortex immediately without waiting for token renewal.
+      // Permissions changed or pre-turn quota refresh: recompute with cortex immediately without waiting for token renewal.
       try {
         setup = await run.prepareRun({
           runId: input.runId,
@@ -449,7 +508,23 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
           ...(input.spaceId ? { spaceId: input.spaceId } : {}),
           refresh: true,
         });
+        quotaState = setup.quota;
+        quotaBlocked = false;
       } catch (e) {
+        const qe = extractQuotaExceeded(e);
+        if (qe && patched(TOKEN_QUOTAS_PATCH)) {
+          quotaBlocked = true;
+          const message = formatQuotaExceededMessage(qe);
+          emitTurnCompleted(turn as TurnState);
+          turn = undefined;
+          if (!isSilentDelegated) {
+            await publish([{ type: "quota.exceeded", quota: qe, message }]);
+          }
+          if (isHarness) continue;
+          finalStatus = "quota_exceeded";
+          finalQuota = qe;
+          break;
+        }
         // Cortex denied permissions (agent stopped, user disabled): terminate run as cancelled.
         if (!isRunRevoked(e)) throw e;
         cancelled ??= "revoked";
@@ -482,6 +557,19 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       if (isHarness && !cancelled) continue;
       finalStatus = "cancelled";
       break;
+    }
+    if (outcome.kind === "quota_exceeded") {
+      quotaBlocked = true;
+      await withdrawPending("withdrawn");
+      if (!isSilentDelegated) {
+        await publish([{ type: "quota.exceeded", quota: outcome.quota, message: outcome.message }]);
+      }
+      if (!isHarness) {
+        finalStatus = "quota_exceeded";
+        finalQuota = outcome.quota;
+        break;
+      }
+      continue;
     }
     if (outcome.kind === "limit") {
       const limitIdx = messages.length;
@@ -517,11 +605,11 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   await run.finishRun({ runId: input.runId, status: finalStatus as RunStatus });
   emit({
     type: "run.completed",
-    status: finalStatus as RunStatus,
-    usage,
+    status: finalStatus === "quota_exceeded" ? "limit_exceeded" : (finalStatus as Exclude<RunStatus, "quota_exceeded">),
+    usage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, totalTokens: usage.totalTokens },
     durationMs: Math.max(0, Date.now() - runStartedMs),
     model: modelRef(),
-    ...(cancelled ? { reason: cancelled.slice(0, 100) } : {}),
+    ...(cancelled ? { reason: cancelled.slice(0, 100) } : finalStatus === "quota_exceeded" ? { reason: "quota_exceeded" } : {}),
   });
   // Harness has no further stream publishes on cancellation — flush events in a separate publish.
   if (isHarness) await publish([]);
@@ -534,13 +622,27 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       await publish([{ type: "task.update", taskId: workflowId, kind: "agent_run", title: taskTitle, status: finalStatus === "completed" ? "completed" : finalStatus === "cancelled" ? "cancelled" : "failed", ...(text ? { summary: text.slice(0, 4000) } : {}) }]);
       // Report outcome to owner's harness regardless of result (spec `harness`, "Farm result returns to harness").
       if (input.parent) {
+        const lastCitations = lastAssistant && lastAssistant.role === "assistant" ? lastAssistant.citations : undefined;
         await getExternalWorkflowHandle(input.parent.workflowId)
-          .signal(taskResultSignal, { taskId: input.parent.taskId, agentId: input.agentId, title: taskTitle, status: finalStatus as RunStatus, text })
+          .signal(taskResultSignal, {
+            taskId: input.parent.taskId,
+            agentId: input.agentId,
+            title: taskTitle,
+            status: finalStatus as RunStatus,
+            text,
+            ...(lastCitations?.length ? { citations: lastCitations } : {}),
+          })
           .catch(() => undefined);
       }
     }
   }
-  return { status: finalStatus as RunStatus, text: lastAssistant && lastAssistant.role === "assistant" ? lastAssistant.content : "", usage, ...(cancelled ? { reason: cancelled } : {}) };
+  return {
+    status: finalStatus as RunStatus,
+    text: lastAssistant && lastAssistant.role === "assistant" ? lastAssistant.content : "",
+    usage,
+    ...(cancelled ? { reason: cancelled } : {}),
+    ...(finalQuota ? { quota: finalQuota } : {}),
+  };
 
   // =========================================================================================
   // Turn
@@ -551,7 +653,46 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     | { kind: "cancelled" }
     | { kind: "failed" }
     | { kind: "continue_as_new" }
-    | { kind: "limit"; status: RunStatus; message: string };
+    | { kind: "limit"; status: RunStatus; message: string }
+    | { kind: "quota_exceeded"; quota: QuotaExceededDetail; message: string };
+
+  async function recordStepUsage(stepId: string, stepUsage: UsageData): Promise<QuotaExceededDetail | undefined> {
+    if (!patched(TOKEN_QUOTAS_PATCH)) return undefined;
+    const res = await run.reportRunUsage({
+      runId: input.runId,
+      stepId,
+      model: modelRef(),
+      inputTokens: stepUsage.inputTokens,
+      cachedInputTokens: stepUsage.cachedInputTokens ?? 0,
+      outputTokens: stepUsage.outputTokens,
+    });
+    if (res !== null) {
+      if (res.exhausted) {
+        if (res.exceeded) return res.exceeded;
+        if (quotaState) return buildLocalExceeded(quotaState, res.unitsCharged);
+        return {
+          scope: "user",
+          window: "session",
+          limit: res.unitsCharged,
+          used: res.unitsCharged,
+          remaining: 0,
+          resetsAt: new Date(Date.now()).toISOString(),
+        };
+      }
+      if (res.quota) quotaState = res.quota;
+      return undefined;
+    }
+    if (quotaState) {
+      const localUnits = computeWeightedTokenUnits(stepUsage, quotaState.weights);
+      const prevRemaining = quotaState.remainingUnits;
+      const nextRemaining = Math.max(0, prevRemaining - localUnits);
+      quotaState = { ...quotaState, remainingUnits: nextRemaining };
+      if (nextRemaining === 0) {
+        return buildLocalExceeded({ ...quotaState, remainingUnits: prevRemaining }, localUnits);
+      }
+    }
+    return undefined;
+  }
 
   async function runTurn(t: TurnState): Promise<TurnOutcome> {
     const turnTools = isHarness
@@ -566,6 +707,44 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       : [];
     let prematureFinish = false;
     const tools = new Map<string, RunTool>([...setup.tools, ...turnTools].map((x) => [x.key, x]));
+
+    // Cache-safe ambient retrieval (`space-context-stage-1`): runs once per turn under `context-ambient-v1`,
+    // injects transient `<context_snippets untrusted="true">` into current user-turn WITHOUT mutating `systemPrompt` or persisted `messages`.
+    if (
+      t.steps === 0 &&
+      t.ambientSnippets === undefined &&
+      !isSilentDelegated &&
+      patched(CONTEXT_AMBIENT_PATCH) &&
+      (tools.has("context.search@1") || Boolean(input.spaceId))
+    ) {
+      const lastUser = [...messages].reverse().find((m) => m.role === "user");
+      const rawQuery = lastUser && lastUser.role === "user" ? splitAttachments(lastUser.content).text.trim() : "";
+      if (rawQuery) {
+        try {
+          const retrieved = await contextRetrieval.retrieveContext({
+            runId: input.runId,
+            query: rawQuery.slice(0, 1000),
+            ...(input.threadId ? { threadId: input.threadId } : {}),
+            turnSeq: t.responseSeq,
+            limit: 6,
+          });
+          if (retrieved.hits.length > 0) {
+            t.contextHits = retrieved.hits;
+            t.ambientSnippets = formatAmbientSnippetsBlock(retrieved.hits);
+            if (retrieved.containsSharedContext) {
+              t.untrustedContextRead = true;
+            }
+          } else {
+            t.ambientSnippets = "";
+          }
+        } catch (e) {
+          if (isCancellation(e)) throw e;
+          t.ambientSnippets = "";
+        }
+      } else {
+        t.ambientSnippets = "";
+      }
+    }
 
     for (;;) {
       // Unfinished calls from the previous step (including after Continue-As-New) — finish them first.
@@ -588,7 +767,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
           request: {
             model: setup.model,
             system: setup.system + UNTRUSTED_NOTE,
-            messages,
+            messages: t.ambientSnippets ? withTransientContext(messages, t.ambientSnippets) : messages,
             tools: [...tools.values()].map((x) => ({ key: x.key, description: x.description, inputSchema: x.inputSchema })),
           },
           ...((isHarness || Boolean(input.spaceId)) && !isSilentDelegated && streamKey
@@ -620,6 +799,11 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       t.tokens += resp.usage.totalTokens;
       usage = addUsage(usage, resp.usage);
 
+      const quotaExceeded = await recordStepUsage(`${t.responseSeq}:${t.steps}`, resp.usage);
+      if (quotaExceeded) {
+        return { kind: "quota_exceeded", quota: quotaExceeded, message: formatQuotaExceededMessage(quotaExceeded) };
+      }
+
       if (resp.toolCalls.length === 0) {
         // A silent builder completes on a saved artifact. Give it one opportunity to recover from an early stop.
         if (verifyPage) {
@@ -634,16 +818,32 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
           });
           continue;
         }
-        const assistantIdx = messages.push({ role: "assistant", content: resp.text }) - 1;
+        const cited = t.contextHits?.length ? buildCitationsFromAnswer(resp.text, t.contextHits) : { text: resp.text, citations: [] };
+        const assistantIdx =
+          messages.push({
+            role: "assistant",
+            content: cited.text,
+            ...(cited.citations.length ? { citations: cited.citations } : {}),
+          }) - 1;
         // Farm agent response is not written to the conversation; the user receives the outcome via task.update and harness.
         emitTurnCompleted(t);
         if (isHarness) {
           conversationUpdatedMs = Date.now();
           const ts = new Date(conversationUpdatedMs).toISOString();
-          const items: PersonalSearchMessageMeta[] = resp.text
-            ? [{ role: "assistant", messageId: String(assistantIdx), seq: shownSeqAt(messages, assistantIdx), text: resp.text, ts }]
+          const items: PersonalSearchMessageMeta[] = cited.text
+            ? [{ role: "assistant", messageId: String(assistantIdx), seq: shownSeqAt(messages, assistantIdx), text: cited.text, ts }]
             : [];
-          await publish([{ type: "assistant.message", responseId, text: resp.text }], personalMetaFor(items));
+          await publish(
+            [
+              {
+                type: "assistant.message",
+                responseId,
+                text: cited.text,
+                ...(cited.citations.length ? { citations: cited.citations } : {}),
+              },
+            ],
+            personalMetaFor(items),
+          );
         } else if (patched(FARM_TURN_FLUSH_PATCH)) await publish([]);
         return { kind: "done" };
       }
@@ -657,7 +857,12 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     if (verifyPage) {
       // Calls share one mutable sandbox. Never race a build, test, review or publication against another call.
       for (const cs of t.calls) {
-        if (await processCall(t, cs, tools) === "continue_as_new") return { kind: "continue_as_new" };
+        const stepRes = await processCall(t, cs, tools);
+        if (stepRes === "continue_as_new") return { kind: "continue_as_new" };
+        if (typeof stepRes === "object") {
+          t.calls = [];
+          return stepRes;
+        }
         const result = cs.result;
         if (result?.role !== "tool") continue;
         messages.push(result);
@@ -674,13 +879,22 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       return undefined;
     }
     const results = await Promise.all(t.calls.map((cs) => processCall(t, cs, tools)));
+    const quotaStop = results.find((r): r is Extract<TurnOutcome, { kind: "quota_exceeded" }> => typeof r === "object");
+    if (quotaStop) {
+      t.calls = [];
+      return quotaStop;
+    }
     if (results.some((r) => r === "continue_as_new")) return { kind: "continue_as_new" };
     for (const cs of t.calls) if (cs.result) messages.push(cs.result);
     t.calls = [];
     return undefined;
   }
 
-  async function processCall(t: TurnState, cs: CallState, tools: Map<string, RunTool>): Promise<"ok" | "continue_as_new"> {
+  async function processCall(
+    t: TurnState,
+    cs: CallState,
+    tools: Map<string, RunTool>,
+  ): Promise<"ok" | "continue_as_new" | Extract<TurnOutcome, { kind: "quota_exceeded" }>> {
     const { call } = cs;
     if (cs.status === "done") return "ok";
     const tool = tools.get(call.tool);
@@ -701,13 +915,21 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       }
     }
     if (cs.status === "new") {
-      const plan = planApproval(tool, { onceApproved, localReadInTurn: t.localRead, othersJoinedTurn: false });
+      const plan = planApproval(tool, {
+        onceApproved,
+        localReadInTurn: t.localRead,
+        othersJoinedTurn: false,
+        untrustedContextReadInTurn: Boolean(t.untrustedContextRead),
+      });
       let ask = plan.kind === "ask" ? plan : undefined;
       // Run attachments expose user files to the agent — only with user approval (spec `harness`, "Run attachments").
       const attach = call.tool === "run_agent" ? (call.input as { attach?: unknown[] } | undefined)?.attach : undefined;
       if (Array.isArray(attach) && attach.length > 0) ask = { kind: "ask", scope: "call", reason: "policy" };
       if (plan.kind === "classify") {
         const verdict = await classify(t, tool, call);
+        if (typeof verdict === "object") {
+          return { kind: "quota_exceeded", quota: verdict.quota, message: formatQuotaExceededMessage(verdict.quota) };
+        }
         if (verdict === "clear") {
           emit({ type: "approval.decided", requestId: `${workflowId}|${call.id}`, tool: call.tool, decision: "approved", decidedBy: "auto" });
         } else {
@@ -716,6 +938,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       }
       if (ask) {
         const requestId = `${workflowId}|${call.id}`;
+        const emitReason = ask.reason === "untrusted_context" ? ask.reason : undefined;
         const req: PendingApproval = {
           requestId,
           toolCallId: call.id,
@@ -723,12 +946,24 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
           args: typeof call.input === "object" && call.input !== null ? (call.input as Record<string, unknown>) : { input: call.input },
           scope: ask.scope,
           policy: tool.approval,
+          ...(emitReason ? { reason: emitReason } : {}),
         };
         pending.set(requestId, req);
         cs.status = "waiting";
         setStatus("waiting_approval");
         emit({ type: "approval.requested", requestId, tool: call.tool, policy: tool.approval });
-        await publish([{ type: "approval.request", requestId, tool: call.tool, args: req.args, runId: input.runId, agent: { id: input.agentId, version: agentVersion }, scope: ask.scope }]);
+        await publish([
+          {
+            type: "approval.request",
+            requestId,
+            tool: call.tool,
+            args: req.args,
+            runId: input.runId,
+            agent: { id: input.agentId, version: agentVersion },
+            scope: ask.scope,
+            ...(emitReason ? { reason: emitReason } : {}),
+          },
+        ]);
       } else {
         cs.status = "approved";
       }
@@ -801,6 +1036,10 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       });
     } catch (e) {
       if (isCancellation(e)) throw e;
+      const qe = extractQuotaExceeded(e);
+      if (qe && patched(TOKEN_QUOTAS_PATCH)) {
+        return { kind: "quota_exceeded", quota: qe, message: formatQuotaExceededMessage(qe) };
+      }
       // Timeout (e.g., device did not respond) uses a distinct code so the model can distinguish it from a failure.
       const timedOut = e instanceof Error && e.cause instanceof TimeoutFailure;
       out = { ok: false, error: { code: timedOut ? "timeout" : "failed", message: timedOut ? "the tool did not respond in time" : e instanceof Error ? e.message : "tool failed" } };
@@ -817,6 +1056,19 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     }
     if (tool.source === "local" && (call.tool === "fs.read" || call.tool === "fs.search")) t.localRead = true;
     const routedName = routeTool(call.tool)?.name;
+    if ((routedName === "context.search" || routedName === "context.read") && out.ok && "output" in out) {
+      const payload = out.output as { containsSharedContext?: boolean; scope?: string; hits?: ContextSearchHit[] } | null;
+      if (
+        payload?.containsSharedContext ||
+        (typeof payload?.scope === "string" && !payload.scope.startsWith("personal:")) ||
+        (Array.isArray(payload?.hits) && payload.hits.some((h) => typeof h?.scope === "string" && !h.scope.startsWith("personal:")))
+      ) {
+        t.untrustedContextRead = true;
+      }
+      if (routedName === "context.search" && Array.isArray(payload?.hits) && payload.hits.length > 0) {
+        t.contextHits = mergeContextHits(t.contextHits ?? [], payload.hits);
+      }
+    }
     if (routedName === "page.create" && out.ok && "output" in out && patched("page-builder-failed-result-v1")) {
       const page = out.output as { status?: string; summary?: string; resumeRunId?: string } | null;
       if (page?.status === "failed") {
@@ -854,6 +1106,14 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     } else {
       await publish([{ type: "tool.finished", toolCallId: call.id, tool: call.tool, outcome: toolOutcome, ...(saved ? { artifact: saved } : {}) }]);
     }
+    if (!out.ok && out.error.code === "quota_exceeded" && patched(TOKEN_QUOTAS_PATCH)) {
+      const qe: QuotaExceededDetail =
+        out.error.quota ??
+        (quotaState
+          ? buildLocalExceeded(quotaState, 0)
+          : { scope: "user", window: "session", limit: 0, used: 0, remaining: 0, resetsAt: new Date(Date.now()).toISOString() });
+      return { kind: "quota_exceeded", quota: qe, message: out.error.message || formatQuotaExceededMessage(qe) };
+    }
     cs.status = "done";
     cs.result = out.ok
       ? {
@@ -867,7 +1127,11 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     return "ok";
   }
 
-  async function classify(t: TurnState, tool: RunTool, call: { tool: string; input: unknown }): Promise<"clear" | "caution"> {
+  async function classify(
+    t: TurnState,
+    tool: RunTool,
+    call: { id: string; tool: string; input: unknown },
+  ): Promise<"clear" | "caution" | { readonly quota: QuotaExceededDetail }> {
     try {
       const r = await model.callModel({
         request: {
@@ -882,6 +1146,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       });
       t.tokens += r.usage.totalTokens;
       usage = addUsage(usage, r.usage);
+      const exceeded = await recordStepUsage(`classify:${t.responseSeq}:${t.steps}:${call.id}`, r.usage);
+      if (exceeded) return { quota: exceeded };
       const v = (r.object as { verdict?: string } | undefined)?.verdict;
       return v === "clear" ? "clear" : "caution";
     } catch (e) {
@@ -1004,6 +1270,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       ...(nextRefused !== undefined ? { versionRefused: nextRefused } : {}),
       conversation: { id: conversationId, updatedMs: conversationUpdatedMs },
       ...(archive.length > 0 ? { archive } : {}),
+      ...(quotaBlocked ? { quotaBlocked: true } : {}),
     };
     const next = makeContinueAsNewFunc<typeof agentWorkflow>(
       workflowInfo().targetWorkerDeploymentVersionChanged ? { initialVersioningBehavior: "AUTO_UPGRADE" } : {},
@@ -1032,6 +1299,63 @@ function isRunRevoked(e: unknown): boolean {
   return e instanceof ActivityFailure && e.cause instanceof ApplicationFailure && e.cause.type === "RunRevoked";
 }
 
+/** Cortex quota exhaustion (`QuotaExceededError`, non-retryable activity error carrying `QuotaExceededDetail`). */
+function extractQuotaExceeded(e: unknown): QuotaExceededDetail | undefined {
+  if (!(e instanceof ActivityFailure) || !(e.cause instanceof ApplicationFailure) || e.cause.type !== "QuotaExceededError") {
+    return undefined;
+  }
+  const detail = e.cause.details?.[0] as Partial<QuotaExceededDetail> | undefined;
+  if (
+    detail &&
+    typeof detail === "object" &&
+    (detail.scope === "user" || detail.scope === "department" || detail.scope === "tenant") &&
+    (detail.window === "session" || detail.window === "weekly") &&
+    typeof detail.resetsAt === "string"
+  ) {
+    return {
+      scope: detail.scope,
+      window: detail.window,
+      limit: typeof detail.limit === "number" ? detail.limit : 0,
+      used: typeof detail.used === "number" ? detail.used : 0,
+      remaining: 0,
+      resetsAt: detail.resetsAt,
+      ...(typeof detail.departmentName === "string" ? { departmentName: detail.departmentName } : {}),
+    };
+  }
+  return {
+    scope: "user",
+    window: "session",
+    limit: 0,
+    used: 0,
+    remaining: 0,
+    resetsAt: new Date(Date.now()).toISOString(),
+  };
+}
+
+function buildLocalExceeded(q: QuotaTokenBudget, usedDelta: number): QuotaExceededDetail {
+  return {
+    scope: q.limitingScope,
+    window: q.limitingWindow,
+    limit: Math.max(0, q.remainingUnits),
+    used: Math.max(q.remainingUnits, usedDelta),
+    remaining: 0,
+    resetsAt: q.resetsAt,
+    ...(q.departmentName ? { departmentName: q.departmentName } : {}),
+  };
+}
+
+function formatQuotaExceededMessage(quota: QuotaExceededDetail): string {
+  const scopeText =
+    quota.scope === "department"
+      ? `Исчерпан бюджет токенов отдела${quota.departmentName ? ` «${quota.departmentName}»` : ""}`
+      : quota.scope === "tenant"
+        ? "Исчерпана квота токенов организации"
+        : quota.window === "weekly"
+          ? "Исчерпана недельная квота токенов"
+          : "Исчерпана сессионная квота токенов";
+  return `${scopeText}. Сброс: ${quota.resetsAt}`;
+}
+
 /** Saved artifact card for the client: path, title, type, and optional page/doc verification metadata. */
 function artifactOf(
   toolName: string,
@@ -1046,6 +1370,7 @@ function artifactOf(
         status: "passed" | "passed_with_warnings" | "best_effort";
         electron: string;
         reportPath?: string;
+        revisionOf?: string;
         kind?: string;
       };
       doc?: {
@@ -1132,7 +1457,7 @@ function artifactOf(
   if (toolName === "page.create") {
     const res = output as {
       status?: unknown;
-      artifact?: { path?: unknown; title?: unknown; mediaType?: unknown; sha256?: unknown; electron?: unknown };
+      artifact?: { path?: unknown; title?: unknown; mediaType?: unknown; sha256?: unknown; electron?: unknown; revisionOf?: unknown };
       report?: { path?: unknown };
       kind?: unknown;
     } | null;
@@ -1155,6 +1480,8 @@ function artifactOf(
               sha256,
               status,
               electron,
+              ...(typeof res.artifact.revisionOf === "string" && res.artifact.revisionOf.length > 0 && res.artifact.revisionOf.length <= 1024
+                ? { revisionOf: res.artifact.revisionOf } : {}),
               ...(typeof res.report?.path === "string" ? { reportPath: res.report.path } : {}),
               ...(typeof res.kind === "string" ? { kind: res.kind.slice(0, 100) } : {}),
             },
@@ -1209,7 +1536,14 @@ export function summarizeToolCall(tool: string, input: unknown): string | undefi
       const target = fileBase(strField(rec, ["prefix", "path", "dir"]));
       return target ? `Просматривает ${target}` : "Просматривает файлы";
     }
-    case "space.search":
+    case "context.search":
+      return query ? `Ищет в документах: «${shortText(query, 36)}»` : "Ищет в документах";
+    case "context.read": {
+      const src = fileBase(strField(rec, ["sourceId", "path", "file"]));
+      return src ? `Читает фрагмент ${src}` : "Читает фрагмент документа";
+    }
+    case "context.list":
+      return "Просматривает доступные документы";
     case "fs.search":
       return query ? `Ищет в файлах: «${shortText(query, 36)}»` : "Ищет в файлах";
     case "space.save_artifact": {

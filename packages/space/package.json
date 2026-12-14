@@ -35,6 +35,6 @@
     "pdf-lib": "^1.17.1"
   },
   "scripts": {
-    "build:sql": "mkdir -p dist/migrations && cp src/migrations/*.sql dist/migrations/"
+    "build:sql": "mkdir -p dist/migrations/core dist/migrations/context && cp src/migrations/core/*.sql dist/migrations/core/ && cp src/migrations/context/*.sql dist/migrations/context/"
   }
 }

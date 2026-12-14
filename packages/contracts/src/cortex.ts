@@ -9,6 +9,9 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { ApprovalPolicy } from "./approval.js";
 import { AgentSpec } from "./agent-spec.js";
+import { QuotaExceededDetail, QuotaTokenBudget } from "./quotas.js";
+
+export * from "./quotas.js";
 import {
   DOC_CREATE_TOOL_KEY,
   DOC_EDIT_TOOL_KEY,
@@ -18,9 +21,19 @@ import {
   PAGE_CREATE_TOOL_KEY,
   SpacePath,
 } from "./space.js";
-import { PAGE_SYSTEM_TOOL_KEYS } from "./tool-classes.js";
+import {
+  CONTEXT_LIST_TOOL_KEY,
+  CONTEXT_READ_TOOL_KEY,
+  CONTEXT_SEARCH_TOOL_KEY,
+  PAGE_SYSTEM_TOOL_KEYS,
+  PLATFORM_CONTEXT_TOOL_KEYS,
+  TOOL_QUEUES,
+} from "./tool-classes.js";
 
 export {
+  CONTEXT_LIST_TOOL_KEY,
+  CONTEXT_READ_TOOL_KEY,
+  CONTEXT_SEARCH_TOOL_KEY,
   DOC_CREATE_TOOL_KEY,
   DOC_EDIT_TOOL_KEY,
   DOC_READ_TOOL_KEY,
@@ -28,6 +41,7 @@ export {
   PAGE_BUILDER_AGENT_ID,
   PAGE_CREATE_TOOL_KEY,
   PAGE_SYSTEM_TOOL_KEYS,
+  PLATFORM_CONTEXT_TOOL_KEYS,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -81,7 +95,7 @@ export const ToolRegistration = z.object({
       z.object({
         name: z.string().regex(/^[a-z0-9][a-z0-9._-]*$/).max(100),
         version: z.number().int().positive(),
-        queue: z.enum(["llm", "mcp", "web-fetch", "docs", "space", "system", "device", "notify", "sandbox"]),
+        queue: z.enum(TOOL_QUEUES),
         description: z.string().max(1000).optional(),
         systemOnly: z.boolean().optional(),
       }),
@@ -158,6 +172,10 @@ export const CapabilityTokenClaims = z
         writePrefix: z.string().min(1),
       })
       .optional(),
+    /** Active renewable quota budget for local fail-safe enforcement (`token-quotas`). */
+    quota: QuotaTokenBudget.optional(),
+    /** User department ancestor IDs from root to current department (`space-context-stage-1`). */
+    dept_ancestors: z.array(z.number().int().positive()).max(64).optional(),
   })
   .refine((c) => (c.tools === undefined) !== (c.tools_hash === undefined), {
     message: "exactly one of tools or tools_hash is required",
@@ -174,6 +192,8 @@ export const SpaceTokenClaims = z.object({
   space_id: z.string().min(1),
   space_role: CortexSpaceRole,
   pv: z.number().int().nonnegative(),
+  /** User department ancestor IDs from root to current department (`space-context-stage-1`). */
+  dept_ancestors: z.array(z.number().int().positive()).max(64).optional(),
 });
 export type SpaceTokenClaims = z.infer<typeof SpaceTokenClaims>;
 
@@ -208,9 +228,14 @@ export const CortexErrorCode = z.enum([
   "tool_conflict",
   "connection_closed",
   "conflict",
+  "quota_exceeded",
 ]);
 export type CortexErrorCode = z.infer<typeof CortexErrorCode>;
-export const CortexError = z.object({ code: CortexErrorCode, message: z.string() });
+export const CortexError = z.object({
+  code: CortexErrorCode,
+  message: z.string(),
+  quota: QuotaExceededDetail.optional(),
+});
 export type CortexError = z.infer<typeof CortexError>;
 
 /** `GET /internal/v1/agents/{agentId}` — agent, its status, and current version. */
@@ -288,6 +313,27 @@ export const UpgradeRunRequest = z.object({ token: z.string().min(1), version: z
 export const PermissionsResponse = z.object({ hash: z.string(), tools: z.array(GrantedTool) });
 export type PermissionsResponse = z.infer<typeof PermissionsResponse>;
 
+/** `POST /internal/v1/runs/{runId}/usage` — idempotent per-step weighted token accounting (`token-quotas`). */
+export const ReportUsageRequest = z.object({
+  stepId: z.string().min(1).max(200),
+  model: z.object({
+    provider: z.string().min(1).max(100),
+    id: z.string().min(1).max(200),
+  }),
+  inputTokens: z.number().int().nonnegative(),
+  cachedInputTokens: z.number().int().nonnegative().default(0),
+  outputTokens: z.number().int().nonnegative(),
+});
+export type ReportUsageRequest = z.infer<typeof ReportUsageRequest>;
+
+export const ReportUsageResponse = z.object({
+  unitsCharged: z.number().int().nonnegative(),
+  exhausted: z.boolean(),
+  quota: QuotaTokenBudget.optional(),
+  exceeded: QuotaExceededDetail.optional(),
+});
+export type ReportUsageResponse = z.infer<typeof ReportUsageResponse>;
+
 /**
  * `GET /internal/v1/connections/{connectionId}` — MCP connection registry entry (cortex, `connection-registry`).
  * The response contains no secret, only a reference to it in the secret store; the worker fetches the value at call time.
@@ -333,7 +379,13 @@ export const LlmConnectionInfo = z.object({
     z.object({ mode: z.literal("none") }),
     z.object({ mode: z.literal("api_key"), secretRef: z.string().regex(/^[^#\s]+#[^#\s]+$/) }),
   ]),
-  models: z.array(z.object({ id: z.string().min(1).max(200), label: z.string().max(200).optional() })),
+  models: z.array(
+    z.object({
+      id: z.string().min(1).max(200),
+      label: z.string().max(200).optional(),
+      costMultiplier: z.number().min(0.1).max(100).optional(),
+    }),
+  ),
   /** Default connection and model: used for internal runtime calls (observation conditions). */
   isDefault: z.boolean(),
   defaultModel: z.string().nullable(),
@@ -342,6 +394,28 @@ export const LlmConnectionInfo = z.object({
 export type LlmConnectionInfo = z.infer<typeof LlmConnectionInfo>;
 export const LlmConnections = z.object({ connections: z.array(LlmConnectionInfo) });
 export type LlmConnections = z.infer<typeof LlmConnections>;
+
+/** Built-in external embedding provider presets configured in cortex `/settings/llm` (`embedding-model-settings`). */
+export const EmbeddingPresetId = z.enum(["openai", "voyage", "cohere", "jina", "mistral", "openrouter"]);
+export type EmbeddingPresetId = z.infer<typeof EmbeddingPresetId>;
+
+export const EmbeddingModelMode = z.enum(["preset", "local", "connection"]);
+export type EmbeddingModelMode = z.infer<typeof EmbeddingModelMode>;
+
+/**
+ * `GET /internal/v1/llm-connections/embedding` — system embedding model configuration for runtime.
+ * Contains only a Vault `secretRef` (or `null` for unauthenticated local servers), never the raw API key.
+ */
+export const InternalEmbeddingConfig = z.object({
+  enabled: z.boolean(),
+  baseUrl: z.url().optional(),
+  secretRef: z.string().regex(/^[^#\s]+#[^#\s]+$/).nullable().optional(),
+  model: z.string().min(1).max(200).optional(),
+  dimensions: z.number().int().min(64).max(4000).optional(),
+  batchSize: z.number().int().min(1).max(512).default(64),
+  generation: z.number().int().nonnegative(),
+});
+export type InternalEmbeddingConfig = z.infer<typeof InternalEmbeddingConfig>;
 
 /** `GET /internal/v1/users/{userId}/contacts` — contacts for notifications (cortex, `identity-access`). */
 export const UserContacts = z.object({
@@ -461,6 +535,15 @@ export const CortexEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("space.member_role_changed"), ...eventBase, spaceId: z.string().min(1), userId: z.string().min(1), role: CortexSpaceRole }),
   z.object({ type: z.literal("space.roster_changed"), ...eventBase, spaceId: z.string().min(1) }),
   z.object({ type: z.literal("space.archived"), ...eventBase, spaceId: z.string().min(1) }),
+  /** System embedding model changed in cortex `/settings/llm` (`embedding-model-settings`). */
+  z.object({
+    type: z.literal("llm.embedding_model_changed"),
+    ...eventBase,
+    enabled: z.boolean(),
+    model: z.string().min(1).max(200).optional(),
+    dimensions: z.number().int().min(64).max(4000).optional(),
+    generation: z.number().int().nonnegative(),
+  }),
 ]);
 export type CortexEvent = z.infer<typeof CortexEvent>;
 

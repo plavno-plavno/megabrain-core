@@ -40,6 +40,7 @@ export {
   type VisionModelResolver,
   type VisionModelsResolver,
   type VisionModelTarget,
+  type VlmUsageReporter,
 } from "./image-analyze.js";
 export {
   MemoryPageSessionStore,

@@ -30,7 +30,9 @@ function makeEventDeps() {
         signal: vi.fn(async (_sig: unknown, arg: { reason?: string }) => {
           signals.push({ workflowId, ...(arg?.reason ? { reason: arg.reason } : {}) });
         }),
+        cancel: vi.fn(async () => undefined),
       })),
+      start: vi.fn(async () => undefined),
     },
   };
 
@@ -40,7 +42,7 @@ function makeEventDeps() {
     revocations: { revoke: vi.fn(async () => undefined) },
   } as unknown as CortexEventDeps;
 
-  return { deps, published, signals };
+  return { deps, published, signals, client };
 }
 
 describe("workspace-search: cortex-events публикация user_disabled на mb:space-revoked", () => {
@@ -66,5 +68,39 @@ describe("workspace-search: cortex-events публикация user_disabled н�
         payload: { kind: "user_disabled", tenant: "acme", spaceId: "*", userId: "user:7" },
       },
     ]);
+  });
+
+  it("сбрасывает кэш эмбеддингов и запускает reindexContextWorkflow при llm.embedding_model_changed", async () => {
+    const { deps, client } = makeEventDeps();
+    const invalidated: number[] = [];
+    const res = await handleCortexEvent(
+      {
+        id: "evt-emb-changed-1",
+        type: "llm.embedding_model_changed",
+        time: "2026-12-13T00:00:00.000Z",
+        tenant: "acme",
+        pv: 10,
+        enabled: true,
+        model: "text-embedding-3-large",
+        dimensions: 3072,
+        generation: 3,
+      },
+      {
+        ...deps,
+        onEmbeddingModelChanged: (ev) => {
+          invalidated.push(ev.generation);
+        },
+      },
+    );
+
+    expect(res.handled).toBe(true);
+    expect(invalidated).toEqual([3]);
+    expect(client.workflow.start).toHaveBeenCalledWith(
+      "reindexContextWorkflow",
+      expect.objectContaining({
+        workflowId: "reindex/acme/gen-3",
+        args: [{ tenant: "acme", generation: 3, dimensions: 3072, model: "text-embedding-3-large", concurrency: 4 }],
+      }),
+    );
   });
 });

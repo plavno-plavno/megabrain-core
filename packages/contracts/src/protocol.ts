@@ -6,6 +6,8 @@
  * used by the client to resume the stream after a disconnect (`stream.resume`).
  */
 import { z } from "zod";
+import { CitationRef, ContextBlock, IndexStatus } from "./context.js";
+import { QuotaExceededDetail } from "./quotas.js";
 import {
   decodedBase64ByteLength,
   FileEncoding,
@@ -48,6 +50,7 @@ export const ErrorCode = z.enum([
   "conflict",
   "timeout",
   "rate_limited",
+  "quota_exceeded",
   "unavailable",
   "internal",
 ]);
@@ -107,6 +110,8 @@ export const FilesUpload = z.object({
   size: z.number().int().nonnegative(),
   mediaType: z.string().max(200).optional(),
   spaceId: id.optional(),
+  /** Originating Space thread ID (`space-context-stage-1`). */
+  originThreadId: id.optional(),
 });
 
 export const FilesUploadConfirm = z.object({
@@ -147,6 +152,7 @@ export const FilesWrite = z
     mediaType: z.string().max(200).optional(),
     spaceId: id.optional(),
     expectedSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+    originThreadId: id.optional(),
   })
   .superRefine((v, ctx) => {
     const enc = v.encoding ?? "utf8";
@@ -363,6 +369,13 @@ export const DeviceResult = z.discriminatedUnion("ok", [
   z.object({ type: z.literal("device.result"), callId: id, ok: z.literal(false), error: DeviceError }),
 ]);
 
+export const ContextBlocksRead = z.object({
+  type: z.literal("context.blocks"),
+  requestId,
+  path: z.string().min(1).max(1024),
+  spaceId: id.optional(),
+});
+
 export const ClientMessage = z.union([
   ClientHello,
   UserMessage,
@@ -393,6 +406,7 @@ export const ClientMessage = z.union([
   ThreadNotifyModeSet,
   SearchQuery,
   SearchContext,
+  ContextBlocksRead,
 ]);
 export type ClientMessage = z.infer<typeof ClientMessage>;
 
@@ -426,6 +440,7 @@ export const CLIENT_MESSAGE_TYPES = [
   "thread.notify_mode",
   "search.query",
   "search.context",
+  "context.blocks",
 ] as const;
 export type ClientMessageType = (typeof CLIENT_MESSAGE_TYPES)[number];
 
@@ -464,6 +479,7 @@ export const AssistantMessage = z.object({
   ...spaceContext,
   responseId: id,
   text: text,
+  citations: z.array(CitationRef).max(50).optional(),
   seq: z.number().int().positive().optional(),
   ts: z.string().max(40).optional(),
 });
@@ -497,6 +513,7 @@ export const ArtifactPageMeta = z.object({
   status: z.enum(["passed", "passed_with_warnings", "best_effort"]),
   electron: z.string().min(1).max(40),
   reportPath: z.string().max(1024).optional(),
+  revisionOf: z.string().min(1).max(1024).optional(),
   kind: z.string().max(100).optional(),
 });
 export type ArtifactPageMeta = z.infer<typeof ArtifactPageMeta>;
@@ -585,6 +602,8 @@ export const ApprovalRequest = z.object({
   agent: z.object({ id: id, version: z.number().int().positive() }).optional(),
   /** Scope of user approval: a single call or until the end of the approval session (`once`). */
   scope: z.enum(["call", "session"]),
+  /** Reason approval was triggered (`policy`, `local_read`, or `untrusted_context`). */
+  reason: z.enum(["policy", "local_read", "untrusted_context"]).optional(),
 });
 
 /** Approval request is no longer pending: resolved (possibly from another device), withdrawn, or expired. */
@@ -623,6 +642,15 @@ export const ConversationSwitched = z.object({
   conversationId,
 });
 
+/** Durable hard-stop event emitted when a user, department, or tenant token quota is exhausted (`token-quotas`). */
+export const QuotaExceeded = z.object({
+  type: z.literal("quota.exceeded"),
+  ...streamed,
+  ...spaceContext,
+  quota: QuotaExceededDetail,
+  message: z.string().max(500).optional(),
+});
+
 /** Dialog or thread message formatted for display. */
 export const ShownMessage = z.object({
   role: z.enum(["user", "assistant"]),
@@ -635,6 +663,7 @@ export const ShownMessage = z.object({
   author: AuthorAttribution.optional(),
   ts: z.string().max(40).optional(),
   seq: z.number().int().positive().optional(),
+  citations: z.array(CitationRef).max(50).optional(),
 });
 
 /** Dialog or thread snapshot: returned instead of a gap when the client cursor is older than the stored stream. */
@@ -669,6 +698,8 @@ export const SpaceFile = z.object({
   sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   createdAt: z.string().max(40),
   author: z.object({ user: z.string(), agent: z.string().optional(), runId: z.string().optional() }),
+  originThreadId: z.string().min(1).max(200).optional(),
+  indexStatus: IndexStatus.optional(),
 });
 
 export const FilesListing = z.object({ type: z.literal("files.listing"), requestId, files: z.array(SpaceFile).max(5000) });
@@ -856,12 +887,31 @@ export const SearchContextResult = z.object({
   hasNewer: z.boolean(),
 });
 
+export const ContextIndexingEvent = z.object({
+  type: z.literal("context.indexing"),
+  spaceId: id.optional(),
+  path: z.string().min(1).max(1024),
+  status: IndexStatus,
+  error: z.string().max(500).optional(),
+});
+
+export const ContextBlocksResult = z.object({
+  type: z.literal("context.blocks.result"),
+  requestId,
+  path: z.string().min(1).max(1024),
+  mediaType: z.string().max(200),
+  totalPages: z.number().int().positive().optional(),
+  blocks: z.array(ContextBlock),
+});
+
 export const ErrorMessage = z.object({
   type: z.literal("error"),
   code: ErrorCode,
   message: z.string().max(2000),
   /** Type or ID of the client message to which the error relates. */
   ref: z.string().max(200).optional(),
+  /** Structured details when `code === "quota_exceeded"`. */
+  quota: QuotaExceededDetail.optional(),
 });
 
 export const ServerMessage = z.discriminatedUnion("type", [
@@ -876,6 +926,7 @@ export const ServerMessage = z.discriminatedUnion("type", [
   ApprovalResolved,
   TaskUpdate,
   Notification,
+  QuotaExceeded,
   StreamSnapshot,
   DeviceCall,
   FilesListing,
@@ -900,6 +951,8 @@ export const ServerMessage = z.discriminatedUnion("type", [
   ThreadNotifyModeUpdated,
   SearchResults,
   SearchContextResult,
+  ContextIndexingEvent,
+  ContextBlocksResult,
   ErrorMessage,
 ]);
 export type ServerMessage = z.infer<typeof ServerMessage>;
@@ -917,6 +970,7 @@ export const StreamEvent = z.discriminatedUnion("type", [
   ApprovalResolved,
   TaskUpdate,
   Notification,
+  QuotaExceeded,
   ConversationSwitched,
 ]);
 export type StreamEvent = z.infer<typeof StreamEvent>;
@@ -940,6 +994,7 @@ export type ApprovalResolved = z.infer<typeof ApprovalResolved>;
 export type ThreadMessage = z.infer<typeof ThreadMessage>;
 export type PageProgress = z.infer<typeof PageProgress>;
 export type TaskUpdate = z.infer<typeof TaskUpdate>;
+export type QuotaExceeded = z.infer<typeof QuotaExceeded>;
 export type StreamSnapshot = z.infer<typeof StreamSnapshot>;
 export type ErrorMessage = z.infer<typeof ErrorMessage>;
 export type SpaceFile = z.infer<typeof SpaceFile>;
@@ -970,6 +1025,9 @@ export type SearchContext = z.infer<typeof SearchContext>;
 export type SearchHit = z.infer<typeof SearchHit>;
 export type SearchResults = z.infer<typeof SearchResults>;
 export type SearchContextResult = z.infer<typeof SearchContextResult>;
+export type ContextBlocksRead = z.infer<typeof ContextBlocksRead>;
+export type ContextIndexingEvent = z.infer<typeof ContextIndexingEvent>;
+export type ContextBlocksResult = z.infer<typeof ContextBlocksResult>;
 export type ShownMessage = z.infer<typeof ShownMessage>;
 
 /** Attachments block in the message text for the model; the gateway strips it when displaying the dialog snapshot. */
@@ -992,14 +1050,16 @@ export function splitAttachments(content: string): { text: string; attachments?:
 }
 
 /** Dialog messages for display: user text without the attachments block and non-empty assistant replies, at most the last 1000. */
-export function toShownMessages(messages: readonly { role: string; content?: unknown }[]): ShownMessage[] {
+export function toShownMessages(messages: readonly { role: string; content?: unknown; citations?: readonly CitationRef[] }[]): ShownMessage[] {
   const out = messages.flatMap((m, i): ShownMessage[] => {
     if (typeof m.content !== "string") return [];
     if (m.role === "user") {
       const { text, attachments } = splitAttachments(m.content);
       return [{ role: "user", id: `${i}`, text, ...(attachments ? { attachments } : {}) }];
     }
-    return m.role === "assistant" && m.content ? [{ role: "assistant", id: `${i}`, text: m.content }] : [];
+    return m.role === "assistant" && m.content
+      ? [{ role: "assistant", id: `${i}`, text: m.content, ...(m.citations?.length ? { citations: [...m.citations] } : {}) }]
+      : [];
   });
   return out.slice(-1000);
 }
@@ -1041,6 +1101,7 @@ const CLIENT_SCHEMAS: Record<ClientMessageType, z.ZodType<ClientMessage>> = {
   "thread.notify_mode": ThreadNotifyModeSet,
   "search.query": SearchQuery,
   "search.context": SearchContext,
+  "context.blocks": ContextBlocksRead,
 };
 
 export type ParseClientMessageResult =

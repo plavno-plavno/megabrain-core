@@ -5,15 +5,19 @@ import {
   CORTEX_INTERNAL_PREFIX,
   CortexError,
   PermissionsResponse,
+  ReportUsageResponse,
   TokenResponse,
   UserContacts,
   MailboxToken,
   PhoneVerification,
+  InternalEmbeddingConfig,
   InternalSpaceInfo,
   InternalSpaceMember,
   InternalUserSpaces,
   type AuthorizeRunRequest,
   type CortexErrorCode,
+  type QuotaExceededDetail,
+  type ReportUsageRequest,
 } from "@megabrain/contracts/cortex";
 import type { z } from "zod";
 
@@ -23,6 +27,7 @@ export class CortexRefusedError extends Error {
     readonly code: CortexErrorCode,
     readonly status: number,
     message: string,
+    readonly quota?: QuotaExceededDetail,
   ) {
     super(message);
     this.name = "CortexRefusedError";
@@ -96,6 +101,10 @@ export class CortexClient {
     return this.call("GET", `/runs/${encodeURIComponent(runId)}/permissions?hash=${encodeURIComponent(hash)}`, PermissionsResponse);
   }
 
+  reportUsage(runId: string, req: ReportUsageRequest): Promise<ReportUsageResponse> {
+    return this.call("POST", `/runs/${encodeURIComponent(runId)}/usage`, ReportUsageResponse, req);
+  }
+
   getSpace(spaceId: string): Promise<InternalSpaceInfo> {
     return this.call("GET", `/spaces/${encodeURIComponent(spaceId)}`, InternalSpaceInfo);
   }
@@ -106,6 +115,25 @@ export class CortexClient {
 
   listUserSpaces(userId: string): Promise<InternalUserSpaces> {
     return this.call("GET", `/users/${encodeURIComponent(userId)}/spaces`, InternalUserSpaces);
+  }
+
+  /**
+   * Fetches global embedding model configuration (`GET /internal/v1/llm-connections/embedding`).
+   * Older Cortex installations without the endpoint return 404 → treated as `{ enabled: false }`.
+   */
+  async getEmbeddingConfig(): Promise<InternalEmbeddingConfig> {
+    try {
+      return await this.call("GET", "/llm-connections/embedding", InternalEmbeddingConfig);
+    } catch (e) {
+      if (e instanceof CortexRefusedError && e.status === 404) {
+        return {
+          enabled: false,
+          generation: 0,
+          batchSize: 32,
+        };
+      }
+      throw e;
+    }
   }
 
   private async call<S extends z.ZodType>(method: "GET" | "POST", path: string, schema: S, body?: unknown): Promise<z.infer<S>> {
@@ -126,7 +154,7 @@ export class CortexClient {
     if (!res.ok) {
       const err = CortexError.safeParse(json);
       if (!err.success) throw new CortexUnavailableError(`cortex ${method} ${path}: HTTP ${res.status} without error body`);
-      throw new CortexRefusedError(err.data.code, res.status, err.data.message);
+      throw new CortexRefusedError(err.data.code, res.status, err.data.message, err.data.quota);
     }
     return schema.parse(json) as z.infer<S>;
   }

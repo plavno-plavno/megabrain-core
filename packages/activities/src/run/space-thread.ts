@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { WorkflowExecutionAlreadyStartedError, type Client } from "@temporalio/client";
 import { ApplicationFailure } from "@temporalio/activity";
 import { CortexRefusedError, type CortexClient, type PermissionCache } from "@megabrain/auth";
+import { QUOTA_EXCEEDED_ERROR_TYPE } from "../tools/execute.js";
 import { SA_AGENT, SA_KIND, SA_OWNER, SA_SPACE, SA_STATUS, SA_TENANT } from "../tools/system.js";
 
 export interface SpaceThreadActivityDeps {
@@ -58,6 +59,14 @@ export function createSpaceThreadActivities(deps: SpaceThreadActivityDeps) {
         });
       } catch (e) {
         if (e instanceof CortexRefusedError) {
+          if (e.code === "quota_exceeded") {
+            throw ApplicationFailure.create({
+              type: QUOTA_EXCEEDED_ERROR_TYPE,
+              message: e.message,
+              nonRetryable: true,
+              details: e.quota ? [e.quota] : [],
+            });
+          }
           throw ApplicationFailure.nonRetryable(`cortex refused the run: ${e.code}`, "RunRefused");
         }
         throw e;

@@ -6,6 +6,7 @@ import { redactSecrets } from "./redact.js";
 import { ToolError, type ExecuteToolInput, type ToolHandler, type ToolOutcome } from "./types.js";
 
 export const RUN_REVOKED_ERROR_TYPE = "RunRevoked";
+export const QUOTA_EXCEEDED_ERROR_TYPE = "QuotaExceededError";
 
 export interface ToolActivityDeps {
   readonly handlers: readonly ToolHandler[];
@@ -54,6 +55,14 @@ export function createToolActivities(deps: ToolActivityDeps) {
           }
         } catch (e) {
           if (e instanceof RunRevokedError) {
+            if (e.code === "quota_exceeded") {
+              throw ApplicationFailure.create({
+                type: QUOTA_EXCEEDED_ERROR_TYPE,
+                message: e.message,
+                nonRetryable: true,
+                details: e.quota ? [e.quota] : [],
+              });
+            }
             throw ApplicationFailure.create({ type: RUN_REVOKED_ERROR_TYPE, message: e.message, nonRetryable: true });
           }
           if (e instanceof CortexUnavailableError) throw e; // retry per activity policy
@@ -85,7 +94,14 @@ export function createToolActivities(deps: ToolActivityDeps) {
         return { ok: true, ref, summary: json.slice(0, summaryChars), size: Buffer.byteLength(json, "utf8") };
       } catch (e) {
         if (e instanceof ToolError) {
-          return { ok: false, error: { code: e.code, message: redactSecrets(e.message, secrets) } };
+          return {
+            ok: false,
+            error: {
+              code: e.code,
+              message: redactSecrets(e.message, secrets),
+              ...(e.quota ? { quota: e.quota } : {}),
+            },
+          };
         }
         if (e instanceof ApplicationFailure || e instanceof CompleteAsyncError) throw e;
         // Transient failure: the activity will retry per its policy. Error message has no secrets.

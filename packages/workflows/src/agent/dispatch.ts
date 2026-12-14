@@ -36,6 +36,11 @@ export const QUEUE_ACTIVITY_OPTIONS: Readonly<Record<ToolQueue, ActivityOptions>
     heartbeatTimeout: "30 seconds",
     retry: { initialInterval: "1 second", backoffCoefficient: 2, maximumAttempts: 2 },
   },
+  embed: {
+    startToCloseTimeout: "2 minutes",
+    heartbeatTimeout: "30 seconds",
+    retry: { initialInterval: "2 seconds", backoffCoefficient: 2, maximumInterval: "30 seconds", maximumAttempts: 5 },
+  },
 };
 
 /** Per-tool activity overrides where a specific tool legitimately runs longer than its queue default. */

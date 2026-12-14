@@ -1064,3 +1064,39 @@ describe("docx-editor: files.write (encoding/expectedSha256), SpaceFile.sha256 �
     expect(StreamEvent.safeParse(badFidelity).success).toBe(false);
   });
 });
+
+describe("token-quotas: Валидация события quota.exceeded и ошибки протокола", () => {
+  it("принимает error code=quota_exceeded и долговечное событие quota.exceeded, отклоняя невалидные поля", () => {
+    const quota = {
+      scope: "department" as const,
+      window: "weekly" as const,
+      limit: 40_000_000,
+      used: 40_010_000,
+      remaining: 0 as const,
+      resetsAt: "2026-12-14T00:00:00.000Z",
+      departmentName: "Отдел продаж",
+    };
+    const errMsg = {
+      type: "error" as const,
+      code: "quota_exceeded" as const,
+      message: "Исчерпан недельный бюджет отдела «Отдел продаж».",
+      ref: "msg-1",
+      quota,
+    };
+    expect(ServerMessage.safeParse(errMsg).success).toBe(true);
+
+    const streamEv = {
+      type: "quota.exceeded" as const,
+      cursor: "1796640000100-0",
+      spaceId: "spc_01",
+      threadId: "thr_01",
+      quota,
+      message: "Исчерпан недельный бюджет отдела.",
+    };
+    expect(StreamEvent.safeParse(streamEv).success).toBe(true);
+    expect(ServerMessage.safeParse(streamEv).success).toBe(true);
+
+    expect(StreamEvent.safeParse({ ...streamEv, quota: { ...quota, scope: "org" } }).success).toBe(false);
+    expect(StreamEvent.safeParse({ ...streamEv, quota: { ...quota, remaining: -1 } }).success).toBe(false);
+  });
+});

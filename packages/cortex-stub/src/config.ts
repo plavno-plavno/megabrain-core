@@ -1,6 +1,14 @@
 import { readFile } from "node:fs/promises";
 import { AgentSpec, ApprovalPolicy } from "@megabrain/contracts";
-import { ConnectionInfo, CortexSpaceRole, HarnessEngines, LlmConnectionInfo, PAGE_SYSTEM_TOOL_KEYS, RiskClass } from "@megabrain/contracts/cortex";
+import {
+  ConnectionInfo,
+  CortexSpaceRole,
+  HarnessEngines,
+  InternalEmbeddingConfig,
+  LlmConnectionInfo,
+  PAGE_SYSTEM_TOOL_KEYS,
+  RiskClass,
+} from "@megabrain/contracts/cortex";
 import { z } from "zod";
 
 /** Cortex stub data (design, decision 14): everything the real cortex would store in its database. */
@@ -34,6 +42,8 @@ export const StubConfig = z.object({
       canRun: z.array(z.string()).default([]),
       /** Tools the user is not authorized to use. */
       deniedTools: z.array(z.string()).default([]),
+      /** Optional department ancestor IDs for nested context scopes (`space-context-stage-1`). */
+      deptAncestors: z.array(z.number().int().positive()).optional(),
     }),
   ),
   agents: z.record(
@@ -59,6 +69,7 @@ export const StubConfig = z.object({
   /** LLM connections from system settings; when empty, the runtime uses the fallback model from env. */
   harnessEngines: HarnessEngines.default({ defaultEngine: "megabrain", overrides: {} }),
   llmConnections: z.array(LlmConnectionInfo).default([]),
+  embeddingConfig: InternalEmbeddingConfig.default({ enabled: false, batchSize: 64, generation: 0 }),
   /** Disabled MCP connections: their tools are excluded from permissions. */
   closedConnections: z.array(z.string()).default([]),
   /** Shared spaces and their membership/roster for the internal API and tests. */
@@ -84,6 +95,47 @@ export const StubConfig = z.object({
       }),
     )
     .default({}),
+  /** Optional renewable quota configuration (`token-quotas`) for unit and integration tests. */
+  quotas: z
+    .object({
+      sessionWindowHours: z.number().int().min(1).max(72).default(5),
+      timezone: z.string().min(1).max(64).default("UTC"),
+      weights: z
+        .object({
+          input: z.number().nonnegative().default(0.25),
+          cachedInput: z.number().nonnegative().default(0.05),
+          output: z.number().nonnegative().default(1.0),
+        })
+        .default({ input: 0.25, cachedInput: 0.05, output: 1.0 }),
+      modelMultipliers: z.record(z.string(), z.number().positive()).default({}),
+      defaultSessionLimit: z.number().int().nonnegative().nullable().default(null),
+      defaultWeeklyLimit: z.number().int().nonnegative().nullable().default(null),
+      tenantSessionLimit: z.number().int().nonnegative().nullable().default(null),
+      tenantWeeklyLimit: z.number().int().nonnegative().nullable().default(null),
+      departments: z
+        .record(
+          z.string(),
+          z.object({
+            id: z.number().int().positive(),
+            name: z.string().min(1),
+            parentId: z.string().optional(),
+            sessionLimit: z.number().int().nonnegative().nullable().default(null),
+            weeklyLimit: z.number().int().nonnegative().nullable().default(null),
+          }),
+        )
+        .default({}),
+      users: z
+        .record(
+          z.string(),
+          z.object({
+            departmentKey: z.string().optional(),
+            sessionLimit: z.number().int().nonnegative().nullable().optional(),
+            weeklyLimit: z.number().int().nonnegative().nullable().optional(),
+          }),
+        )
+        .default({}),
+    })
+    .optional(),
 });
 export type StubConfig = z.infer<typeof StubConfig>;
 export type StubConfigInput = z.input<typeof StubConfig>;

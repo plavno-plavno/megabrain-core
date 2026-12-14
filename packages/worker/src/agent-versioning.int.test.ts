@@ -22,6 +22,9 @@ const run: RunActivities = {
       limits: { maxSteps: 5, maxTokens: 100_000, timeoutMs: 600_000 },
     };
   },
+  async reportRunUsage() {
+    return null;
+  },
   async turnTools() {
     return [];
   },

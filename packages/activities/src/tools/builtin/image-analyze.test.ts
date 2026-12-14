@@ -158,6 +158,27 @@ describe("imageAnalyzeTool", () => {
     expect(brokenArmada.calls).toHaveLength(1);
     expect(deepseekFlash.calls).toHaveLength(1);
   });
+
+  it("передаёт расход VLM-модели в reportUsage с детерминированным stepId", async () => {
+    const model = new FakeLanguageModel([
+      { text: ["График"], usage: { inputTokens: 500, cachedInputTokens: 100, outputTokens: 80 } },
+    ]);
+    const reportUsage = vi.fn(async () => {});
+    const handler = imageAnalyzeTool({
+      source: async (path) => ({ bytes: PNG_BYTES, name: path }),
+      resolveModel: async () => ({ model, ref: { provider: "armada", id: "qwen3.8-27b-nfp4" } }),
+      reportUsage,
+    });
+
+    await handler.execute("image.analyze", { path: "inbox/chart.png" }, ctx());
+    expect(reportUsage).toHaveBeenCalledWith("run-1", {
+      stepId: "tool:wf-1/tc-1:0",
+      model: { provider: "armada", id: "qwen3.8-27b-nfp4" },
+      inputTokens: 500,
+      cachedInputTokens: 100,
+      outputTokens: 80,
+    });
+  });
 });
 
 describe("spaceImageSource", () => {

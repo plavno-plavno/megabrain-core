@@ -11,17 +11,20 @@ import {
   PAGE_BUILDER_AGENT_ID,
   PAGE_CREATE_TOOL_KEY,
   RenewRunRequest,
+  ReportUsageRequest,
   SESSION_TOKEN_AUDIENCE,
   toolsHash,
   UpgradeRunRequest,
   type CortexErrorCode,
   type GrantedTool,
+  type QuotaExceededDetail,
 } from "@megabrain/contracts/cortex";
 import { z } from "zod";
 import type { StubConfig } from "./config.js";
 import type { EventPublisher } from "./events.js";
 import { signToken, type SigningKey } from "./keys.js";
 import { grantedTools, narrowToParent, withPlatformAutoAttach } from "./permissions.js";
+import { StubQuotaLedger } from "./quotas.js";
 
 interface RunRecord {
   readonly runId: string;
@@ -50,8 +53,8 @@ export interface StubState {
   readonly runs: Map<string, RunRecord>;
 }
 
-function fail(reply: FastifyReply, status: number, code: CortexErrorCode, message: string): FastifyReply {
-  return reply.code(status).send({ code, message });
+function fail(reply: FastifyReply, status: number, code: CortexErrorCode, message: string, quota?: QuotaExceededDetail): FastifyReply {
+  return reply.code(status).send({ code, message, ...(quota ? { quota } : {}) });
 }
 
 /** HTTP server for the cortex stub: JWKS, internal API for runtime, and `/stub/*` utility endpoints for tests. */
@@ -59,6 +62,7 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
   const { config, key, events } = deps;
   const now = deps.now ?? (() => Math.floor(Date.now() / 1000));
   const state: StubState = { pv: 1, runs: new Map() };
+  const quotas = new StubQuotaLedger(config, now);
   const app = Fastify({ logger: false });
 
   const technical = async (req: FastifyRequest, reply: FastifyReply): Promise<void> => {
@@ -117,6 +121,7 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
     const iat = now();
     const exp = iat + config.capabilityTtlSec;
     const inline = tools.length <= config.toolsHashThreshold;
+    const quotaCheck = quotas.check(run.userId, spec.model);
     const token = await signToken(key, {
       iss: config.issuer,
       aud: CAPABILITY_TOKEN_AUDIENCE,
@@ -135,6 +140,8 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
       ...(isSystem && run.agentId === PAGE_BUILDER_AGENT_ID
         ? { space_access: { read: [...(run.dataSources ?? [])], writePrefix: `artifacts/${PAGE_BUILDER_AGENT_ID}/${run.runId}/` } }
         : {}),
+      ...(quotaCheck.budget ? { quota: quotaCheck.budget } : {}),
+      ...(user?.deptAncestors?.length ? { dept_ancestors: user.deptAncestors } : {}),
     });
     return { token, expiresAt: new Date(exp * 1000).toISOString() };
   };
@@ -243,6 +250,7 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
       });
 
       api.get("/llm-connections/engines", async () => config.harnessEngines);
+      api.get("/llm-connections/embedding", async () => config.embeddingConfig);
       api.get("/llm-connections", async () => ({ connections: config.llmConnections }));
 
       api.get<{ Params: { connectionId: string } }>("/connections/:connectionId", async (req, reply) => {
@@ -316,7 +324,12 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
           clientFacing,
         });
         if (refused) return fail(reply, refused.status, refused.code, `run is not allowed: ${refused.code}`);
-        if (!config.agents[agentId]?.versions[String(version)]) return fail(reply, 404, "version_not_found", "agent version not found");
+        const spec = config.agents[agentId]?.versions[String(version)];
+        if (!spec) return fail(reply, 404, "version_not_found", "agent version not found");
+        const quotaCheck = quotas.check(userId, spec.model);
+        if (quotaCheck.exhausted && quotaCheck.exceeded) {
+          return fail(reply, 429, "quota_exceeded", "token quota exhausted", quotaCheck.exceeded);
+        }
         const run: RunRecord = {
           runId,
           userId,
@@ -342,6 +355,13 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
           clientFacing: run.clientFacing,
         });
         if (refused) return fail(reply, refused.status, refused.code, `renewal refused: ${refused.code}`);
+        const spec = config.agents[run.agentId]?.versions[String(run.version)];
+        if (spec) {
+          const quotaCheck = quotas.check(run.userId, spec.model);
+          if (quotaCheck.exhausted && quotaCheck.exceeded) {
+            return fail(reply, 429, "quota_exceeded", "token quota exhausted", quotaCheck.exceeded);
+          }
+        }
         return issueCapability(run);
       });
 
@@ -360,8 +380,21 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
         if (agent.currentVersion === null || body.data.version > agent.currentVersion) {
           return fail(reply, 409, "version_not_published", "version is not published");
         }
+        const nextSpec = agent.versions[String(body.data.version)]!;
+        const quotaCheck = quotas.check(run.userId, nextSpec.model);
+        if (quotaCheck.exhausted && quotaCheck.exceeded) {
+          return fail(reply, 429, "quota_exceeded", "token quota exhausted", quotaCheck.exceeded);
+        }
         run.version = body.data.version;
         return issueCapability(run);
+      });
+
+      api.post<{ Params: { runId: string } }>("/runs/:runId/usage", async (req, reply) => {
+        const body = ReportUsageRequest.safeParse(req.body);
+        if (!body.success) return fail(reply, 400, "invalid_request", body.error.message);
+        const run = state.runs.get(req.params.runId);
+        if (!run) return fail(reply, 404, "not_found", "run not found");
+        return quotas.recordUsage(run.runId, run.userId, body.data);
       });
 
       api.get<{ Params: { runId: string }; Querystring: { hash?: string } }>("/runs/:runId/permissions", async (req, reply) => {
@@ -374,6 +407,31 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
     },
     { prefix: CORTEX_INTERNAL_PREFIX },
   );
+
+  // --- User-facing quota snapshot & stub utility operations ---
+
+  app.get("/api/v1/me/quotas", async (req, reply) => {
+    const header = req.headers.authorization ?? "";
+    const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+    if (!token) return fail(reply, 401, "unauthorized", "session token required");
+    let sub: unknown;
+    try {
+      sub = decodeJwt(token).sub;
+    } catch {
+      return fail(reply, 401, "unauthorized", "invalid session token");
+    }
+    if (typeof sub !== "string" || !config.users[sub]) return fail(reply, 401, "unauthorized", "unknown user");
+    return quotas.snapshot(sub);
+  });
+
+  app.post("/stub/quotas/reset", async (req) => {
+    const body = z
+      .object({ scope: z.enum(["user", "department", "tenant"]).optional(), scopeId: z.string().optional() })
+      .optional()
+      .parse(req.body);
+    quotas.reset(body?.scope, body?.scopeId);
+    return { ok: true };
+  });
 
   // --- Stub utility operations: what login and the admin UI do in the real cortex ---
 

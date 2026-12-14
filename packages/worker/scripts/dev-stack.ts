@@ -22,9 +22,20 @@ import { TokenVerifier } from "@megabrain/auth";
 import { startStub } from "@megabrain/cortex-stub";
 import { CortexSpaceAccess, followDeviceRevocations, SpaceFiles, startGateway, TemporalRuntime } from "@megabrain/gateway";
 import { harnessWorkflowId } from "@megabrain/workflows";
-import { DeviceRevocations, RedisSpaceActivityBus, SpacePresenceRegistry, StreamHub } from "@megabrain/stream";
-import { buildSpaceServer, migrate as migrateSpace, ObjectStore, PostgresThreadStateStore, PostgresWorkspaceSearchStore, SpaceDb } from "@megabrain/space";
+import { DeviceRevocations, RedisSpaceActivityBus, SpacePresenceRegistry, SpaceRevocations, StreamHub } from "@megabrain/stream";
+import {
+  buildSpaceServer,
+  ContextDb,
+  migrate as migrateSpace,
+  migrateContext,
+  ObjectStore,
+  PostgresContextStore,
+  PostgresThreadStateStore,
+  PostgresWorkspaceSearchStore,
+  SpaceDb,
+} from "@megabrain/space";
 import { Redis } from "ioredis";
+import { handleSpaceEvent, startSpaceEventsConsumer } from "../dist/context-ingest.js";
 import { startCortexEventsConsumer } from "../dist/cortex-events.js";
 import { createRuntime } from "../dist/runtime.js";
 import { selectStandModel, updateHarnessModel } from "./stand-model.ts";
@@ -62,17 +73,52 @@ if (real) console.log(`cortex: mcp connections ${mcpConnections.join(", ") || "n
 // Database credentials are from the stand (infra/stand), the same as in integration tests.
 await migrateSpace(process.env.MB_SPACE_ADMIN_DB ?? "postgres://temporal:temporal@127.0.0.1:15432/megabrain");
 const spaceDbUrl = process.env.MB_SPACE_DB ?? "postgres://megabrain_space:megabrain_space@127.0.0.1:15432/megabrain";
+const contextAdminUrl = process.env.MB_CONTEXT_ADMIN_DB;
+const contextDbUrl = process.env.MB_CONTEXT_DB;
+if (contextAdminUrl) {
+  await migrateContext(contextAdminUrl).catch((e: Error) => console.warn(`context-db migrate skipped: ${e.message}`));
+}
 const threadState = new PostgresThreadStateStore(spaceDbUrl);
 const workspaceSearch = new PostgresWorkspaceSearchStore(spaceDbUrl);
+const contextStore = contextDbUrl
+  ? new PostgresContextStore(
+      new ContextDb({
+        writeUrl: contextDbUrl,
+        ...(process.env.MB_CONTEXT_DB_READ_URL ? { readUrl: process.env.MB_CONTEXT_DB_READ_URL } : {}),
+      }),
+      workspaceSearch,
+    )
+  : undefined;
 const activityPub = new Redis("redis://127.0.0.1:16379");
 const activitySub = new Redis("redis://127.0.0.1:16379");
 const spaceActivity = new RedisSpaceActivityBus(activityPub, activitySub);
+const spaceRevocations = new SpaceRevocations(activityPub);
+const devRuntimeRef: { current?: Awaited<ReturnType<typeof createRuntime>> } = {};
 const space = buildSpaceServer({
   db: new SpaceDb(spaceDbUrl),
   objects: new ObjectStore({ bucket: s3.bucket, config: { endpoint: s3.endpoint, credentials: { accessKeyId: s3.accessKeyId, secretAccessKey: s3.secretAccessKey } } }),
   verifier: new TokenVerifier({ cortexUrl: stub ? stub.baseUrl : cortexUrl }),
   technicalTokens: [stub ? stub.technicalToken : runtimeToken!],
   search: workspaceSearch,
+  ...(contextStore ? { context: contextStore } : {}),
+  embedQuery: async (q) => (devRuntimeRef.current ? devRuntimeRef.current.embeddingClient.embedQuery(q) : null),
+  onContextIndexing: async (ev) => {
+    if (ev.spaceId) {
+      await spaceActivity.publish(ev.tenant, ev.spaceId, {
+        type: "context.indexing",
+        spaceId: ev.spaceId,
+        path: ev.path,
+        status: ev.status,
+        ...(ev.error ? { error: ev.error } : {}),
+      });
+    }
+  },
+  onSpaceEvent: async (ev) => {
+    if (devRuntimeRef.current) {
+      await handleSpaceEvent(ev, { client: devRuntimeRef.current.client, taskQueue: "farm-dev" }).catch(() => undefined);
+    }
+  },
+  isSpaceAccessRevoked: (check) => spaceRevocations.isRevoked(check),
 });
 await space.listen({ port: Number(process.env.MB_SPACE_PORT ?? 18480), host: "127.0.0.1" });
 const spaceUrl = `http://127.0.0.1:${Number(process.env.MB_SPACE_PORT ?? 18480)}`;
@@ -98,8 +144,10 @@ const rt = await createRuntime({
   spaceUrl,
   threadState,
   workspaceSearch,
+  ...(contextStore ? { contextStore } : {}),
   spaceActivity,
 });
+devRuntimeRef.current = rt;
 void rt.run();
 
 if (real) await bootstrapCortex();
@@ -114,10 +162,28 @@ for (const u of real ? [] : users) {
 }
 
 const revocations = new DeviceRevocations(rt.redis);
-const events = await startCortexEventsConsumer(brokers, { client: rt.client, redis: rt.redis, revocations, notifications: rt.notifications }, "megabrain-core-dev-stack").catch((e: Error) => {
+const events = await startCortexEventsConsumer(
+  brokers,
+  {
+    client: rt.client,
+    redis: rt.redis,
+    revocations,
+    spaceRevocations,
+    farmTaskQueue: "farm-dev",
+    notifications: rt.notifications,
+    onEmbeddingModelChanged: () => rt.embeddingClient.invalidateCache(),
+  },
+  "megabrain-core-dev-stack",
+).catch((e: Error) => {
   console.warn(`events consumer not started: ${e.message}`);
   return undefined;
 });
+const spaceEvents = await startSpaceEventsConsumer(brokers, { client: rt.client, taskQueue: "farm-dev" }, "megabrain-core-dev-space-events").catch(
+  (e: Error) => {
+    console.warn(`space events consumer not started: ${e.message}`);
+    return undefined;
+  },
+);
 
 const spaceAccess = new CortexSpaceAccess(rt.cortex, rt.redis);
 const spacePresence = new SpacePresenceRegistry(rt.redis);
@@ -178,6 +244,8 @@ const stop = async () => {
   activityPub.disconnect();
   await threadState.close();
   await workspaceSearch.close();
+  await contextStore?.close();
+  await spaceEvents?.close();
   await events?.close();
   await rt.shutdown();
   await stub?.close();
@@ -242,6 +310,9 @@ async function bootstrapCortex(): Promise<void> {
     "space.read": "read",
     "space.save_artifact": "write",
     "space.delete": "irreversible",
+    "context.search": "read",
+    "context.read": "read",
+    "context.list": "read",
   };
   const registry = await call<{ data: { name: string; version: number; riskClass: string | null }[] }>("GET", "/api/v1/admin/tools?limit=200", admin);
   for (const t of registry.data)

@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { CortexRefusedError } from "@megabrain/auth";
 import {
   parseClientMessage,
   toShownMessages,
   type ClientMessage,
   type DeviceCall,
   type ErrorCode,
+  type QuotaExceededDetail,
   type SearchHit,
   type ServerMessage,
   type ShownMessage,
@@ -107,8 +109,8 @@ export class ClientConnection {
     return this.deviceId;
   }
 
-  private error(code: ErrorCode, message: string, ref?: string): void {
-    this.socket.send({ type: "error", code, message, ...(ref ? { ref } : {}) });
+  private error(code: ErrorCode, message: string, ref?: string, quota?: QuotaExceededDetail): void {
+    this.socket.send({ type: "error", code, message, ...(ref ? { ref } : {}), ...(quota ? { quota } : {}) });
   }
 
   /** Raw client message. */
@@ -122,6 +124,10 @@ export class ClientConnection {
     try {
       await this.handle(parsed.message);
     } catch (e) {
+      if (e instanceof CortexRefusedError && e.code === "quota_exceeded") {
+        this.error("quota_exceeded", e.message, parsed.message.type, e.quota);
+        return;
+      }
       this.error("internal", e instanceof Error ? e.message : "internal error", parsed.message.type);
     }
   }
@@ -211,6 +217,8 @@ export class ClientConnection {
         return this.onSearchQuery(m);
       case "search.context":
         return this.onSearchContext(m);
+      case "context.blocks":
+        return this.onContextBlocks(m);
     }
   }
 
@@ -440,7 +448,7 @@ export class ClientConnection {
     if (this.closed || !this.deps.spaceActivity || this.activitySubs.has(spaceId)) return;
     const unsub = this.deps.spaceActivity.subscribe(this.tenant, spaceId, (ev) => {
       if (this.closed) return;
-      if (ev.type === "thread.activity" || ev.type === "thread.read_watermark") {
+      if (ev.type === "thread.activity" || ev.type === "thread.read_watermark" || ev.type === "context.indexing") {
         this.socket.send(ev);
         return;
       }
@@ -837,6 +845,7 @@ export class ClientConnection {
             name: m.name,
             size: m.size,
             ...(m.spaceId ? { spaceId: m.spaceId } : {}),
+            ...(m.originThreadId ? { originThreadId: m.originThreadId } : {}),
           });
           this.socket.send({ type: "files.upload.ready", requestId: m.requestId, ...up });
           return;
@@ -871,6 +880,7 @@ export class ClientConnection {
             ...(m.mediaType ? { mediaType: m.mediaType } : {}),
             ...(m.spaceId ? { spaceId: m.spaceId } : {}),
             ...(m.expectedSha256 ? { expectedSha256: m.expectedSha256 } : {}),
+            ...(m.originThreadId ? { originThreadId: m.originThreadId } : {}),
           });
           this.socket.send({ type: "files.written", requestId: m.requestId, file });
           return;
@@ -881,6 +891,35 @@ export class ClientConnection {
           this.socket.send({ type: "files.deleted", requestId: m.requestId, path: m.path });
           return;
       }
+    } catch (e) {
+      if (e instanceof FilesError) this.error(e.code, e.message, m.requestId);
+      else this.error("internal", e instanceof Error ? e.message : "internal error", m.requestId);
+    }
+  }
+
+  private async onContextBlocks(m: Extract<ClientMessage, { type: "context.blocks" }>): Promise<void> {
+    const files = this.deps.files;
+    if (!files?.readBlocks) {
+      this.error("unavailable", "context blocks preview is not configured", m.requestId);
+      return;
+    }
+    if (m.spaceId) {
+      const member = await this.requireSpaceMember(m.spaceId, m.requestId, false);
+      if (!member) return;
+    }
+    try {
+      const res = await files.readBlocks(this.tenant, this.userId, {
+        path: m.path,
+        ...(m.spaceId ? { spaceId: m.spaceId } : {}),
+      });
+      this.socket.send({
+        type: "context.blocks.result",
+        requestId: m.requestId,
+        path: res.path,
+        mediaType: res.mediaType,
+        ...(res.totalPages !== undefined ? { totalPages: res.totalPages } : {}),
+        blocks: res.blocks,
+      });
     } catch (e) {
       if (e instanceof FilesError) this.error(e.code, e.message, m.requestId);
       else this.error("internal", e instanceof Error ? e.message : "internal error", m.requestId);

@@ -1,3 +1,5 @@
+import type { QuotaExceededDetail } from "@megabrain/contracts";
+
 /** Tools executed by the activity (spec `tool-execution`). */
 
 export interface ToolCallContext {
@@ -26,6 +28,7 @@ export class ToolError extends Error {
   constructor(
     readonly code: string,
     message: string,
+    readonly quota?: QuotaExceededDetail,
   ) {
     super(message);
     this.name = "ToolError";
@@ -58,4 +61,4 @@ export interface ExecuteToolInput {
 export type ToolOutcome =
   | { readonly ok: true; readonly output: unknown }
   | { readonly ok: true; readonly ref: string; readonly summary: string; readonly size: number }
-  | { readonly ok: false; readonly error: { readonly code: string; readonly message: string } };
+  | { readonly ok: false; readonly error: { readonly code: string; readonly message: string; readonly quota?: QuotaExceededDetail } };

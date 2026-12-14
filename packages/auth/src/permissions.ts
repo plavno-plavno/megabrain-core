@@ -1,4 +1,10 @@
-import { toolsHash, type CapabilityTokenClaims, type GrantedTool, type AuthorizeRunRequest } from "@megabrain/contracts/cortex";
+import {
+  toolsHash,
+  type AuthorizeRunRequest,
+  type CapabilityTokenClaims,
+  type GrantedTool,
+  type QuotaExceededDetail,
+} from "@megabrain/contracts/cortex";
 import { CortexRefusedError, CortexUnavailableError, type CortexClient } from "./cortex-client.js";
 import type { TokenVerifier } from "./verifier.js";
 
@@ -47,6 +53,7 @@ export class RunRevokedError extends Error {
   constructor(
     readonly runId: string,
     readonly code: string,
+    readonly quota?: QuotaExceededDetail,
   ) {
     super(`run ${runId} is no longer authorized: ${code}`);
     this.name = "RunRevokedError";
@@ -184,15 +191,15 @@ export class PermissionCache {
           return await this.authorize(again);
         } catch (re) {
           if (re instanceof CortexRefusedError) {
-            await this.store.delete(runId);
-            throw new RunRevokedError(runId, re.code);
+            if (re.code !== "quota_exceeded") await this.store.delete(runId);
+            throw new RunRevokedError(runId, re.code, re.quota);
           }
           throw re;
         }
       }
       if (e instanceof CortexRefusedError) {
-        await this.store.delete(runId);
-        throw new RunRevokedError(runId, e.code);
+        if (e.code !== "quota_exceeded") await this.store.delete(runId);
+        throw new RunRevokedError(runId, e.code, e.quota);
       }
       // Cortex is briefly unavailable: while the current token is valid, keep using it ("Token renewal" spec).
       if (e instanceof CortexUnavailableError && current && current.exp * 1000 > this.now()) {

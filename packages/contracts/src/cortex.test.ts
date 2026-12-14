@@ -7,6 +7,7 @@ import {
   CORTEX_EVENTS_TOPIC,
   CORTEX_INTERNAL_PREFIX,
   CapabilityTokenClaims,
+  CortexError,
   CortexEvent,
   EXAMPLE_CAPABILITY_CLAIMS_HASH,
   EXAMPLE_CAPABILITY_CLAIMS_LIST,
@@ -20,11 +21,16 @@ import {
   PAGE_BUILDER_AGENT_ID,
   PAGE_CREATE_TOOL_KEY,
   PAGE_SYSTEM_TOOL_KEYS,
+  QuotaExceededDetail,
+  ReportUsageRequest,
+  ReportUsageResponse,
   SESSION_TOKEN_AUDIENCE,
   SessionTokenClaims,
   SpaceTokenClaims,
   TOKEN_ALG,
   ToolRegistration,
+  UserQuotaSnapshot,
+  computeWeightedTokenUnits,
   toolsHash,
   UserContacts,
 } from "./cortex.js";
@@ -419,5 +425,94 @@ describe("page-generation: контракты cortex для page-builder и sand
         ],
       }).success,
     ).toBe(true);
+  });
+});
+
+describe("token-quotas: контракты квот, взвешенных единиц и usage-отчётности", () => {
+  it("Совместимость существующего токена без поля quota и валидация токена с claim quota", () => {
+    expect(CapabilityTokenClaims.safeParse(EXAMPLE_CAPABILITY_CLAIMS_LIST).success).toBe(true);
+    expect(
+      CapabilityTokenClaims.safeParse({
+        ...EXAMPLE_CAPABILITY_CLAIMS_LIST,
+        quota: {
+          remainingUnits: 500_000,
+          limitingScope: "department",
+          limitingWindow: "weekly",
+          resetsAt: "2026-12-14T00:00:00.000Z",
+          departmentName: "Отдел продаж",
+          weights: { input: 0.25, cachedInput: 0.05, output: 1, modelMultiplier: 2 },
+        },
+      }).success,
+    ).toBe(true);
+  });
+
+  it("валидирует CortexError quota_exceeded, ReportUsageRequest/Response и UserQuotaSnapshot", () => {
+    const detail = {
+      scope: "department" as const,
+      window: "weekly" as const,
+      limit: 40_000_000,
+      used: 40_005_120,
+      remaining: 0 as const,
+      resetsAt: "2026-12-14T00:00:00.000Z",
+      departmentName: "Отдел продаж",
+    };
+    expect(QuotaExceededDetail.safeParse(detail).success).toBe(true);
+    expect(QuotaExceededDetail.safeParse({ ...detail, remaining: 1 }).success).toBe(false);
+    expect(CortexError.safeParse({ code: "quota_exceeded", message: "Исчерпан бюджет отдела", quota: detail }).success).toBe(true);
+
+    expect(
+      ReportUsageRequest.safeParse({
+        stepId: "turn-1:0",
+        model: { provider: "deepseek", id: "deepseek-flash" },
+        inputTokens: 200_000,
+        cachedInputTokens: 150_000,
+        outputTokens: 1_000,
+      }).success,
+    ).toBe(true);
+    expect(
+      ReportUsageResponse.safeParse({
+        unitsCharged: 21_000,
+        exhausted: true,
+        exceeded: detail,
+      }).success,
+    ).toBe(true);
+
+    const win = {
+      window: "session" as const,
+      limit: 2_000_000,
+      bonus: 0,
+      effectiveLimit: 2_000_000,
+      used: 500_000,
+      remaining: 1_500_000,
+      percent: 25,
+      windowStart: "2026-12-12T18:00:00.000Z",
+      resetsAt: "2026-12-12T23:00:00.000Z",
+      exhausted: false,
+    };
+    expect(
+      UserQuotaSnapshot.safeParse({
+        sessionWindowHours: 5,
+        timezone: "Europe/Moscow",
+        session: win,
+        weekly: { ...win, window: "weekly" },
+        department: {
+          departmentId: 7,
+          departmentName: "Отдел продаж",
+          session: { ...win, limit: null, effectiveLimit: null, remaining: null, percent: null, windowStart: null, resetsAt: null },
+          weekly: { ...win, window: "weekly" },
+        },
+        tenant: null,
+        blocked: false,
+        blockedBy: null,
+      }).success,
+    ).toBe(true);
+  });
+
+  it("computeWeightedTokenUnits корректно взвешивает input, cachedInput, output и modelMultiplier", () => {
+    const weights = { input: 0.25, cachedInput: 0.05, output: 1.0, modelMultiplier: 1.0 };
+    expect(computeWeightedTokenUnits({ inputTokens: 200_000, cachedInputTokens: 150_000, outputTokens: 1_000 }, weights)).toBe(21_000);
+    expect(computeWeightedTokenUnits({ inputTokens: 40_000, cachedInputTokens: 0, outputTokens: 0 }, { ...weights, modelMultiplier: 3.0 })).toBe(30_000);
+    expect(computeWeightedTokenUnits({ inputTokens: 100, cachedInputTokens: 500, outputTokens: 0 }, weights)).toBe(25);
+    expect(computeWeightedTokenUnits({ inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 }, weights)).toBe(0);
   });
 });

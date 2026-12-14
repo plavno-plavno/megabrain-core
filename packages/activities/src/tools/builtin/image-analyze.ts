@@ -1,5 +1,5 @@
 import type { LanguageModelV4 } from "@ai-sdk/provider";
-import type { LlmConnectionInfo } from "@megabrain/contracts/cortex";
+import type { LlmConnectionInfo, ReportUsageRequest } from "@megabrain/contracts/cortex";
 import { streamText } from "ai";
 import { z } from "zod";
 import { classifyModelError } from "../../model/ai-sdk.js";
@@ -36,6 +36,26 @@ export interface VisionModelTarget {
 export type VisionModelResolver = () => Promise<VisionModelTarget>;
 export type VisionModelsResolver = () => Promise<readonly VisionModelTarget[]>;
 
+/** Optional callback for reporting VLM token usage to Cortex (idempotent per `stepId`). */
+export type VlmUsageReporter = (runId: string, req: ReportUsageRequest) => Promise<void>;
+
+/** Extracts non-negative input, cached input, and output token counts from an AI SDK usage object. */
+export function extractStreamTokenUsage(usage: {
+  readonly inputTokens?: number | undefined;
+  readonly outputTokens?: number | undefined;
+  readonly inputTokenDetails?: { readonly cacheReadTokens?: number | undefined } | undefined;
+}): { readonly inputTokens: number; readonly cachedInputTokens: number; readonly outputTokens: number } {
+  const inputTokens = Math.max(0, usage.inputTokens ?? 0);
+  const cachedInputTokens = Math.max(
+    0,
+    usage.inputTokenDetails?.cacheReadTokens ??
+      (usage as { cachedInputTokens?: number }).cachedInputTokens ??
+      0,
+  );
+  const outputTokens = Math.max(0, usage.outputTokens ?? 0);
+  return { inputTokens, cachedInputTokens, outputTokens };
+}
+
 export interface ImageAnalyzeResult {
   readonly path: string;
   readonly mediaType: ImageMediaType;
@@ -48,6 +68,7 @@ export interface ImageAnalyzeOptions {
   readonly source: ImageSource;
   readonly resolveModel?: VisionModelResolver;
   readonly resolveModels?: VisionModelsResolver;
+  readonly reportUsage?: VlmUsageReporter;
   readonly maxChars?: number;
   readonly maxOutputTokens?: number;
 }
@@ -185,6 +206,16 @@ export function imageAnalyzeTool(deps: ImageAnalyzeOptions): ToolHandler {
             }
             if (streamError) throw streamError;
             const full = (await result.text).trim();
+            if (deps.reportUsage) {
+              const tokens = extractStreamTokenUsage(await result.usage);
+              await deps
+                .reportUsage(ctx.runId, {
+                  stepId: `tool:${ctx.idempotencyKey}:${i}`.slice(0, 200),
+                  model: { provider: ref.provider, id: ref.id },
+                  ...tokens,
+                })
+                .catch(() => undefined);
+            }
             const truncated = full.length > maxChars;
             return {
               path: input.path,

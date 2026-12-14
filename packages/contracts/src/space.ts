@@ -7,6 +7,7 @@
  * run closing are called by platform components with a service account token.
  */
 import { z } from "zod";
+import { IndexStatus } from "./context.js";
 
 export const SPACE_API_PREFIX = "/v1";
 /** Agent owning the harness profile: has access to the owner's entire space. */
@@ -149,6 +150,10 @@ export const FileEntry = z.object({
   author: Author,
   /** Sources from which the object was derived (paths or external URLs). */
   sources: z.array(z.string()).default([]),
+  /** Background context indexing status (`space-context-stage-1`). */
+  indexStatus: IndexStatus.optional(),
+  /** Originating Space thread ID when uploaded from a thread (boosted in that thread). */
+  originThreadId: z.string().min(1).max(200).optional(),
 });
 export type FileEntry = z.infer<typeof FileEntry>;
 
@@ -239,6 +244,8 @@ export const WriteFileRequest = z
     sources: z.array(z.string()).max(100).default([]),
     /** Optimistic concurrency guard: must match current file sha256 if provided. */
     expectedSha256: z.string().regex(SHA256_HEX).optional(),
+    /** Optional Space thread ID where the file was created/uploaded (`space-context-stage-1`). */
+    originThreadId: z.string().min(1).max(200).optional(),
   })
   .superRefine(validateSpacePayload);
 
@@ -257,6 +264,8 @@ export const CreateUploadRequest = z.object({
   maxBytes: z.number().int().positive(),
   /** Operation key `workflowId + toolCallId`. */
   idempotencyKey: z.string().min(1).max(400),
+  /** Optional Space thread ID where the upload originated (`space-context-stage-1`). */
+  originThreadId: z.string().min(1).max(200).optional(),
 });
 export const CreateUploadResponse = z.object({
   uploadId: z.string(),

@@ -3,7 +3,7 @@
  * concept 7.1, 12). Pure function: used by both workflows (queue selection) and workers.
  */
 
-export const TOOL_QUEUES = ["llm", "mcp", "web-fetch", "docs", "space", "system", "device", "notify", "sandbox"] as const;
+export const TOOL_QUEUES = ["llm", "mcp", "web-fetch", "docs", "space", "system", "device", "notify", "sandbox", "embed"] as const;
 export type ToolQueue = (typeof TOOL_QUEUES)[number];
 
 /** Harness system tools: interact with Temporal and platform services rather than the outside world. */
@@ -33,6 +33,16 @@ export const PAGE_SYSTEM_TOOL_KEYS = [
   "page.snapshot@1",
 ] as const;
 
+/** Platform-managed context retrieval tools (`space-context-stage-1`, auto-attached on client-facing runs). */
+export const CONTEXT_SEARCH_TOOL_KEY = "context.search@1";
+export const CONTEXT_READ_TOOL_KEY = "context.read@1";
+export const CONTEXT_LIST_TOOL_KEY = "context.list@1";
+export const PLATFORM_CONTEXT_TOOL_KEYS = [
+  CONTEXT_SEARCH_TOOL_KEY,
+  CONTEXT_READ_TOOL_KEY,
+  CONTEXT_LIST_TOOL_KEY,
+] as const;
+
 const REGISTRY_QUEUES: Readonly<Record<string, ToolQueue>> = {
   "web.fetch": "web-fetch",
   "doc.parse": "docs",
@@ -42,6 +52,9 @@ const REGISTRY_QUEUES: Readonly<Record<string, ToolQueue>> = {
   "space.read": "space",
   "space.save_artifact": "space",
   "space.delete": "space",
+  "context.search": "space",
+  "context.read": "space",
+  "context.list": "space",
   "page.create": "system",
   "page.write_files": "sandbox",
   "page.load_data": "sandbox",

@@ -123,6 +123,20 @@ describe("user-space: Space-сервис на стенде", () => {
     expect(entry[0]?.author.user).toBe(A);
   });
 
+  it("keeps the originating thread across edits but not after deletion and re-creation", async () => {
+    const { token } = await runToken(A, "harness", 1);
+    const path = `docs/${tag}/origin/plan.md`;
+    const originThreadId = `thread-${tag}`;
+    const list = async () => (await call(token, "GET", `/v1/files?prefix=docs/${tag}/origin/`)).json.entries;
+    expect((await call(token, "POST", "/v1/files/write", { path, content: "one", originThreadId })).status).toBe(200);
+    expect((await call(token, "POST", "/v1/files/write", { path, content: "two" })).status).toBe(200);
+    expect(await list()).toMatchObject([{ path, originThreadId }]);
+    expect((await call(token, "DELETE", `/v1/files?path=${encodeURIComponent(path)}`)).status).toBe(200);
+    expect((await call(token, "POST", "/v1/files/write", { path, content: "new" })).status).toBe(200);
+    expect(await list()).toEqual([expect.objectContaining({ path })]);
+    expect(await list()).not.toMatchObject([{ originThreadId }]);
+  });
+
   it("user-space: По умолчанию агент ничего не видит — Чтение без гранта", async () => {
     const h = await runToken(A, "harness", 1);
     await call(h.token, "POST", "/v1/files/write", { path: `inbox/${tag}/offer.pdf`, content: "оферта" });

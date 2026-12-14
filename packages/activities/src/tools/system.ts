@@ -94,7 +94,7 @@ export function runAgentTool(deps: RunAgentDeps): ToolHandler {
       try {
         await deps.permissions.authorize({ runId: taskId, userId: ctx.userId, agentId, version: agent.currentVersion, parentRunId: ctx.runId });
       } catch (e) {
-        if (e instanceof CortexRefusedError) throw new ToolError(e.code, `cortex refused the run: ${e.code}`);
+        if (e instanceof CortexRefusedError) throw new ToolError(e.code, `cortex refused the run: ${e.code}`, e.quota);
         throw e;
       }
       // Attachments: read grant scoped to this run only (user approval happens in the agent loop before the call).

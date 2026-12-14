@@ -83,6 +83,7 @@ export interface PageSessionState {
   /** Captured by page.create, never supplied by the child at review time. */
   readonly brief?: string;
   readonly revision?: string;
+  readonly revisionOf?: string;
   readonly locale?: string;
   readonly requestedKind?: PageKind;
   readonly plan?: { readonly acceptanceCriteria: readonly string[]; readonly scenarios: readonly string[] };

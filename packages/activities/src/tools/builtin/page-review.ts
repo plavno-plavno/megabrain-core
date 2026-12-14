@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { BlobStore } from "../../blob/store.js";
 import { classifyModelError } from "../../model/ai-sdk.js";
 import { ToolError, type ToolHandler } from "../types.js";
-import { detectImageMediaType, type VisionModelsResolver } from "./image-analyze.js";
+import { detectImageMediaType, extractStreamTokenUsage, type VisionModelsResolver, type VlmUsageReporter } from "./image-analyze.js";
 import type { SandboxManager } from "./page-sandbox-manager.js";
 import {
   publishPageProgress,
@@ -67,6 +67,7 @@ export interface PageReviewOptions {
   readonly sessions: PageSessionStore;
   readonly sandbox: SandboxManager;
   readonly resolveModels: VisionModelsResolver;
+  readonly reportUsage?: VlmUsageReporter;
   readonly stream?: ProgressStreamPublisher;
   readonly maxOutputTokens?: number;
 }
@@ -275,6 +276,16 @@ export function pageReviewTool(deps: PageReviewOptions): ToolHandler {
           }
           if (streamError) throw streamError;
           const text = await result.text;
+          if (deps.reportUsage) {
+            const tokens = extractStreamTokenUsage(await result.usage);
+            await deps
+              .reportUsage(ctx.runId, {
+                stepId: `tool:${ctx.idempotencyKey}:${i}`.slice(0, 200),
+                model: { provider: ref.provider, id: ref.id },
+                ...tokens,
+              })
+              .catch(() => undefined);
+          }
           verdict = parseVlmReviewResponse(text, input.buildHash, `${ref.provider}/${ref.id}`);
           break;
         } catch (err) {

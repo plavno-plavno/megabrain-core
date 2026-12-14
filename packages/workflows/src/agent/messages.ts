@@ -1,5 +1,5 @@
 import { defineQuery, defineSignal, defineUpdate } from "@temporalio/workflow";
-import type { ShownMessage } from "@megabrain/contracts";
+import type { CitationRef, ShownMessage } from "@megabrain/contracts";
 import type { ApprovalScope, ChatMessageData, PendingApproval, RunStatus, UsageData } from "./types.js";
 
 /** User utterance to harness (spec `client-gateway`, "Route only to own harness"). */
@@ -65,6 +65,7 @@ export interface TaskResult {
   readonly title: string;
   readonly status: RunStatus;
   readonly text: string;
+  readonly citations?: readonly CitationRef[];
 }
 export const taskResultSignal = defineSignal<[TaskResult]>("taskResult");
 

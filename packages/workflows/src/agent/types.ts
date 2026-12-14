@@ -1,6 +1,6 @@
 /** Agent loop types (spec `agent-workflow`; design, decisions 2, 4, 7, 8). Data only: workflow code is deterministic. */
 import type { HarnessEngine } from "@megabrain/contracts/cortex";
-import type { AgentEvent, ApprovalPolicy, StreamEventDraft } from "@megabrain/contracts";
+import type { AgentEvent, ApprovalPolicy, CitationRef, ContextSearchHit, QuotaExceededDetail, QuotaTokenBudget, StreamEventDraft } from "@megabrain/contracts";
 
 export type RunKind = "harness" | "farm";
 export type RiskClassName = "read" | "write" | "external" | "irreversible";
@@ -35,6 +35,7 @@ export interface RunSetup {
   readonly system: string;
   readonly tools: readonly RunTool[];
   readonly limits: RunLimitsData;
+  readonly quota?: QuotaTokenBudget;
 }
 
 export interface ToolCallData {
@@ -45,11 +46,12 @@ export interface ToolCallData {
 
 export type ChatMessageData =
   | { readonly role: "user"; readonly content: string }
-  | { readonly role: "assistant"; readonly content: string; readonly toolCalls?: readonly ToolCallData[] }
+  | { readonly role: "assistant"; readonly content: string; readonly toolCalls?: readonly ToolCallData[]; readonly citations?: readonly CitationRef[] }
   | { readonly role: "tool"; readonly toolCallId: string; readonly tool: string; readonly output: unknown; readonly isError?: boolean };
 
 export interface UsageData {
   readonly inputTokens: number;
+  readonly cachedInputTokens?: number;
   readonly outputTokens: number;
   readonly totalTokens: number;
 }
@@ -65,7 +67,7 @@ export interface ModelResponseData {
 export type ToolOutcomeData =
   | { readonly ok: true; readonly output: unknown }
   | { readonly ok: true; readonly ref: string; readonly summary: string; readonly size: number }
-  | { readonly ok: false; readonly error: { readonly code: string; readonly message: string } };
+  | { readonly ok: false; readonly error: { readonly code: string; readonly message: string; readonly quota?: QuotaExceededDetail } };
 
 export type ApprovalScope = "call" | "session";
 
@@ -77,6 +79,7 @@ export interface PendingApproval {
   readonly args: Record<string, unknown>;
   readonly scope: ApprovalScope;
   readonly policy: ApprovalPolicy;
+  readonly reason?: "policy" | "local_read" | "untrusted_context";
 }
 
 export type CallStatus = "new" | "waiting" | "approved" | "rejected" | "done";
@@ -98,6 +101,11 @@ export interface TurnState {
   activeMs: number;
   responseSeq: number;
   localRead: boolean;
+  untrustedContextRead?: boolean;
+  /** Transient ambient snippets for the current user turn (never stored in persisted `messages`). */
+  ambientSnippets?: string;
+  /** Transient retrieved context hits for citation resolution within the current turn. */
+  contextHits?: ContextSearchHit[];
   calls: CallState[];
   /** Run usage at turn start: turn usage is the delta (for the `turn.completed` event). */
   usageStart?: UsageData;
@@ -132,6 +140,8 @@ export interface CarriedState {
   /** Harness's current conversation and archive of previous ones (spec `harness`, "Multiple user conversations"). */
   readonly conversation?: { readonly id: string; readonly updatedMs: number };
   readonly archive?: readonly ArchivedConversation[];
+  /** True when the last harness turn stopped due to quota exhaustion (forces refresh on next turn). */
+  readonly quotaBlocked?: boolean;
 }
 
 /** Archived harness conversation: transcript is stored externally by reference. */
@@ -168,13 +178,14 @@ export interface AgentRunInput {
   readonly carried?: CarriedState;
 }
 
-export type RunStatus = "completed" | "failed" | "cancelled" | "limit_exceeded" | "timed_out";
+export type RunStatus = "completed" | "failed" | "cancelled" | "limit_exceeded" | "timed_out" | "quota_exceeded";
 
 export interface AgentRunResult {
   readonly status: RunStatus;
   readonly text: string;
   readonly usage: UsageData;
   readonly reason?: string;
+  readonly quota?: QuotaExceededDetail;
 }
 
 export interface ThreadPublishMeta {

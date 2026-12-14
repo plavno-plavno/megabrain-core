@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { LOCAL_TOOLS, SYSTEM_TOOLS } from "@megabrain/contracts";
-import { FsListArgs, FsReadArgs, FsSearchArgs, FsStatArgs, FsUploadArgs } from "@megabrain/contracts";
+import { ContextAnchor, ContextModality, FsListArgs, FsReadArgs, FsSearchArgs, FsStatArgs, FsUploadArgs } from "@megabrain/contracts";
 import { DocBlueprint, DocPatchOp } from "@megabrain/docx-kit";
 
 /** Tool description for the model: what it does and which arguments it accepts. */
@@ -75,6 +75,40 @@ export const BUILTIN_DESCRIPTORS: Readonly<Record<string, ToolDescriptor>> = {
     description: "Сохранить результат работы (отчёт, таблицу) как артефакт в папку текущего запуска.",
     inputSchema: schema(
       z.object({ name: z.string().describe("Имя файла"), title: z.string(), content: z.string(), mediaType: z.string().optional(), sources: z.array(z.string()).optional() }),
+    ),
+  },
+  "context.search": {
+    description:
+      "Гибридный (семантический + полнотекстовый) поиск по доступным документам, файлам и контексту текущего пространства, отдела и компании. " +
+      "Возвращает релевантные фрагменты с citationId (S1, S2, …), точными якорями anchor (номер страницы PDF, раздел, строки кода) и пометкой untrusted: true.",
+    inputSchema: schema(
+      z.object({
+        query: z.string().min(1).max(1000).describe("Поисковый запрос своими словами или точные термины/номера документов"),
+        modalities: z.array(ContextModality).min(1).max(6).optional().describe("Опциональный фильтр по модальности"),
+        limit: z.number().int().min(1).max(20).optional().describe("Максимум фрагментов (по умолчанию 6)"),
+      }),
+    ),
+  },
+  "context.read": {
+    description:
+      "Прочитать полный фрагмент документа из доступного контекста (например, всю страницу PDF или раздел) по sourceId и опциональному anchor с расширением соседних блоков. " +
+      "Содержимое всегда помечено untrusted: true.",
+    inputSchema: schema(
+      z.object({
+        sourceId: z.string().min(1).max(1024).describe("Путь к файлу или ID источника из context.search@1 / context.list@1"),
+        scope: z.string().min(1).max(256).optional().describe("Опциональный скоуп источника из результата поиска"),
+        anchor: ContextAnchor.optional().describe("Точный якорь фрагмента (например, { kind: 'pdf', page: 4 })"),
+        expandSiblings: z.boolean().optional().describe("Включить соседние блоки (по умолчанию true)"),
+        maxChars: z.number().int().min(200).max(40_000).optional().describe("Лимит символов ответа"),
+      }),
+    ),
+  },
+  "context.list": {
+    description: "Показать оглавление доступных файлов и источников контекста текущего пространства со статусами индексации и краткими названиями.",
+    inputSchema: schema(
+      z.object({
+        limit: z.number().int().min(1).max(200).optional().describe("Максимум элементов (по умолчанию 50)"),
+      }),
     ),
   },
   "page.create": {

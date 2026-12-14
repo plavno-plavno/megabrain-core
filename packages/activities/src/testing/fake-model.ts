@@ -1,11 +1,34 @@
 import type { LanguageModelV4, LanguageModelV4CallOptions, LanguageModelV4StreamPart } from "@ai-sdk/provider";
 
+export interface FakeUsage {
+  readonly inputTokens?: number;
+  readonly cachedInputTokens?: number;
+  readonly outputTokens?: number;
+}
+
 /** Fake model step: chunked text and/or tool calls, or an error. */
 export type FakeStep =
-  | { readonly text?: readonly string[]; readonly toolCalls?: readonly { id: string; name: string; input: unknown }[]; readonly delayMs?: number }
+  | {
+      readonly text?: readonly string[];
+      readonly toolCalls?: readonly { id: string; name: string; input: unknown }[];
+      readonly delayMs?: number;
+      readonly usage?: FakeUsage;
+    }
   | { readonly error: unknown };
 
-const usage = { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 5, text: 5, reasoning: 0 } };
+const defaultUsage = { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 5, text: 5, reasoning: 0 } };
+
+function buildFakeUsage(u?: FakeUsage) {
+  if (!u) return defaultUsage;
+  const totalIn = u.inputTokens ?? 10;
+  const cacheRead = u.cachedInputTokens ?? 0;
+  const noCache = Math.max(0, totalIn - cacheRead);
+  const totalOut = u.outputTokens ?? 5;
+  return {
+    inputTokens: { total: totalIn, noCache, cacheRead, cacheWrite: 0 },
+    outputTokens: { total: totalOut, text: totalOut, reasoning: 0 },
+  };
+}
 
 /**
  * Fake AI SDK model for `ModelPort` tests: each call pops the next step from the list.
@@ -17,6 +40,7 @@ export interface ScriptedReply {
   readonly toolCalls?: readonly { id: string; name: string; input: unknown }[];
   /** Delay before each stream chunk, ms. */
   readonly delayMs?: number;
+  readonly usage?: FakeUsage;
 }
 
 /**
@@ -70,7 +94,7 @@ export class FakeLanguageModel implements LanguageModelV4 {
     }
     parts.push({
       type: "finish",
-      usage,
+      usage: buildFakeUsage(step.usage),
       finishReason: { unified: step.toolCalls?.length ? "tool-calls" : "stop", raw: undefined },
     });
     const delayMs = step.delayMs ?? 0;

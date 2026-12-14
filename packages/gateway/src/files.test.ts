@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ServerMessage } from "@megabrain/contracts";
 import type { SessionTokenClaims } from "@megabrain/contracts/cortex";
+import { MemorySpaceActivityBus } from "@megabrain/stream";
 import { ClientConnection, type ConnectionDeps } from "./connection.js";
 import { FilesError, SpaceFiles, safeFileName, type FilesPort } from "./space-files.js";
 
@@ -102,6 +103,12 @@ describe("client-gateway: Файлы пространства в клиенте"
 describe("SpaceFiles", () => {
   const token = async () => "harness-token";
   const ok = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+  it("передаёт исходный тред файла из Space клиенту", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(ok({ entries: [{ ...file, originThreadId: "th_1" }] }));
+    const sf = new SpaceFiles("http://space", token, { spaceToken: token });
+    expect(await sf.list("acme", "user:2", "inbox/", "spc_1")).toMatchObject([{ originThreadId: "th_1" }]);
+  });
 
   it("загрузка идёт в inbox/ под именем без пути, с токеном harness'а и ключом повтора от requestId", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(ok({ uploadId: "u1", url: "http://s3/put", expiresAt: "x", maxBytes: 10 }));
@@ -357,9 +364,108 @@ describe("SpaceFiles", () => {
     });
 
     // Verify list and confirmUpload propagate sha256 too
-    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(ok({ entries: [{ ...file, sha256: newSha }] }));
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(ok({ entries: [{ ...file, sha256: newSha, indexStatus: "ready" }] }));
     const listed = await sf.list("acme", "user:2");
     expect(listed[0]?.sha256).toBe(newSha);
+    expect(listed[0]?.indexStatus).toBe("ready");
+
+    await conn.dispose();
+  });
+
+  it("space-context-stage-1: пробрасывает originThreadId, обрабатывает context.blocks и пушит context.indexing через SpaceActivityBus", async () => {
+    const spaceCalls: Array<{ url: string; body: unknown }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      spaceCalls.push({ url, body });
+      if (url.endsWith("/v1/uploads")) {
+        return ok({ uploadId: "u-ctx", url: "http://s3/put", expiresAt: "2026-12-13T10:10:00.000Z", maxBytes: 1000 });
+      }
+      if (url.endsWith("/v1/context/blocks")) {
+        return ok({
+          path: "inbox/contract.pdf",
+          mediaType: "application/pdf",
+          totalPages: 2,
+          blocks: [
+            { blockIndex: 0, parentId: "page:1", sectionPath: "Стр. 1", text: "Страница 1", anchor: { kind: "pdf", page: 1 } },
+            { blockIndex: 1, parentId: "page:2", sectionPath: "Стр. 2", text: "Скидка 7%", anchor: { kind: "pdf", page: 2 } },
+          ],
+        });
+      }
+      return ok({ ...file, indexStatus: "queued" });
+    });
+
+    const sf = new SpaceFiles("http://space", async () => "htok", { spaceToken: async () => "stok" });
+    const spaceActivity = new MemorySpaceActivityBus();
+    const sent: ServerMessage[] = [];
+    const conn = new ClientConnection(
+      { send: (m) => sent.push(m), close: () => undefined },
+      claims,
+      {
+        runtime: { sendUserMessage: vi.fn(async () => true) },
+        gatewayId: "gw",
+        files: sf,
+        spaceActivity,
+        listUserSpaces: async () => ["spc_1"],
+        spaceAccess: {
+          getMember: async () => ({ role: "editor", spaceToken: "stok" }),
+          invalidateSpace: () => undefined,
+          invalidateUser: () => undefined,
+        },
+      } as unknown as ConnectionDeps,
+    );
+
+    // Trigger space activity subscriptions via client.hello
+    await conn.onMessage(JSON.stringify({ type: "client.hello", protocol: 1, deviceId: "dev-1", capabilities: [], roots: [] }));
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Upload with originThreadId
+    await conn.onMessage(
+      JSON.stringify({
+        type: "files.upload",
+        requestId: "r-up-ctx",
+        spaceId: "spc_1",
+        originThreadId: "pricing",
+        name: "contract.pdf",
+        size: 120,
+      }),
+    );
+    expect(spaceCalls.find((c) => c.url.endsWith("/v1/uploads"))?.body).toMatchObject({
+      targetPath: "inbox/contract.pdf",
+      originThreadId: "pricing",
+    });
+
+    // context.blocks RPC
+    await conn.onMessage(
+      JSON.stringify({
+        type: "context.blocks",
+        requestId: "r-blocks-1",
+        spaceId: "spc_1",
+        path: "inbox/contract.pdf",
+      }),
+    );
+    expect(sent).toContainEqual(
+      expect.objectContaining({
+        type: "context.blocks.result",
+        requestId: "r-blocks-1",
+        path: "inbox/contract.pdf",
+        totalPages: 2,
+      }),
+    );
+
+    // context.indexing push via SpaceActivityBus
+    await spaceActivity.publish("acme", "spc_1", {
+      type: "context.indexing",
+      spaceId: "spc_1",
+      path: "inbox/contract.pdf",
+      status: "ready",
+    });
+    expect(sent).toContainEqual({
+      type: "context.indexing",
+      spaceId: "spc_1",
+      path: "inbox/contract.pdf",
+      status: "ready",
+    });
 
     await conn.dispose();
   });

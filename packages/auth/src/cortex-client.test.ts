@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startStub, type RunningStub } from "@megabrain/cortex-stub";
-import { CortexClient } from "./cortex-client.js";
+import { CortexClient, CortexRefusedError } from "./cortex-client.js";
 
 describe("CortexClient.listUserSpaces", () => {
   let stub: RunningStub;
@@ -35,5 +35,73 @@ describe("CortexClient.listUserSpaces", () => {
         }),
       ]),
     );
+  });
+});
+
+describe("CortexClient: reportUsage и разбор 429 quota_exceeded", () => {
+  it("сохраняет QuotaExceededDetail на CortexRefusedError и поддерживает идемпотентный reportUsage", async () => {
+    let clock = 1_800_000_000;
+    const stub = await startStub(
+      (cfg) => {
+        cfg.quotas = {
+          sessionWindowHours: 5,
+          timezone: "UTC",
+          weights: { input: 0.25, cachedInput: 0.05, output: 1 },
+          modelMultipliers: { "deepseek/deepseek-chat": 1 },
+          defaultSessionLimit: 10_000,
+          defaultWeeklyLimit: 50_000,
+          tenantSessionLimit: null,
+          tenantWeeklyLimit: null,
+          departments: {},
+          users: {},
+        };
+      },
+      () => clock,
+    );
+    try {
+      const client = new CortexClient(stub.clientOptions);
+      await client.authorizeRun({ runId: "run-q-1", userId: "user:42", agentId: "harness", version: 1 });
+      const first = await client.reportUsage("run-q-1", {
+        stepId: "turn-1:0",
+        model: { provider: "deepseek", id: "deepseek-chat" },
+        inputTokens: 40_000,
+        cachedInputTokens: 0,
+        outputTokens: 500,
+      });
+      expect(first.unitsCharged).toBe(10_500);
+      expect(first.exhausted).toBe(true);
+      expect(first.exceeded).toMatchObject({ scope: "user", window: "session", limit: 10_000, used: 10_500, remaining: 0 });
+
+      // Idempotent retry with same stepId does not double-charge.
+      const dup = await client.reportUsage("run-q-1", {
+        stepId: "turn-1:0",
+        model: { provider: "deepseek", id: "deepseek-chat" },
+        inputTokens: 40_000,
+        cachedInputTokens: 0,
+        outputTokens: 500,
+      });
+      expect(dup.unitsCharged).toBe(10_500);
+      expect(dup.exceeded?.used).toBe(10_500);
+
+      // Subsequent run authorization fails with 429 quota_exceeded and structured detail.
+      let caught: unknown;
+      try {
+        await client.authorizeRun({ runId: "run-q-2", userId: "user:42", agentId: "harness", version: 1 });
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toBeInstanceOf(CortexRefusedError);
+      const err = caught as CortexRefusedError;
+      expect(err.status).toBe(429);
+      expect(err.code).toBe("quota_exceeded");
+      expect(err.quota).toMatchObject({ scope: "user", window: "session", remaining: 0 });
+
+      // After 5h session window expires, authorization succeeds again.
+      clock += 5 * 3600 + 1;
+      const resumed = await client.authorizeRun({ runId: "run-q-3", userId: "user:42", agentId: "harness", version: 1 });
+      expect(resumed.token).toBeTruthy();
+    } finally {
+      await stub.close();
+    }
   });
 });

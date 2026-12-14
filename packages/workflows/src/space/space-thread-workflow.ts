@@ -6,6 +6,8 @@
  * Mentioning `@agent` authorizes and starts a child `AgentWorkflow` on the farm queue streaming to the thread.
  */
 import {
+  ActivityFailure,
+  ApplicationFailure,
   allHandlersFinished,
   CancellationScope,
   condition,
@@ -21,7 +23,7 @@ import {
   workflowInfo,
 } from "@temporalio/workflow";
 import { defineSearchAttributeKey, SearchAttributeType } from "@temporalio/common";
-import { withAttachments, type AuthorAttribution, type ShownMessage } from "@megabrain/contracts";
+import { withAttachments, type AuthorAttribution, type QuotaExceededDetail, type ShownMessage } from "@megabrain/contracts";
 import { QUEUE_ACTIVITY_OPTIONS, toolTaskQueue } from "../agent/dispatch.js";
 import { cancelSignal, taskResultSignal, wakeSignal, type TaskResult } from "../agent/messages.js";
 import type { StreamPublish } from "../agent/types.js";
@@ -110,6 +112,51 @@ const SA_SPACE_KEY = defineSearchAttributeKey("space", SearchAttributeType.KEYWO
 const SA_STATUS_KEY = defineSearchAttributeKey("status", SearchAttributeType.KEYWORD);
 const INLINE_TRANSCRIPT_BYTES = 256 * 1024;
 const SEARCH_INDEX_PATCH = "search-index-v1";
+const TOKEN_QUOTAS_PATCH = "token-quotas-v1";
+
+function extractSpaceQuotaExceeded(e: unknown): QuotaExceededDetail | undefined {
+  if (!(e instanceof ActivityFailure) || !(e.cause instanceof ApplicationFailure) || e.cause.type !== "QuotaExceededError") {
+    return undefined;
+  }
+  const detail = e.cause.details?.[0] as Partial<QuotaExceededDetail> | undefined;
+  if (
+    detail &&
+    typeof detail === "object" &&
+    (detail.scope === "user" || detail.scope === "department" || detail.scope === "tenant") &&
+    (detail.window === "session" || detail.window === "weekly") &&
+    typeof detail.resetsAt === "string"
+  ) {
+    return {
+      scope: detail.scope,
+      window: detail.window,
+      limit: typeof detail.limit === "number" ? detail.limit : 0,
+      used: typeof detail.used === "number" ? detail.used : 0,
+      remaining: 0,
+      resetsAt: detail.resetsAt,
+      ...(typeof detail.departmentName === "string" ? { departmentName: detail.departmentName } : {}),
+    };
+  }
+  return {
+    scope: "user",
+    window: "session",
+    limit: 0,
+    used: 0,
+    remaining: 0,
+    resetsAt: new Date(Date.now()).toISOString(),
+  };
+}
+
+function formatSpaceQuotaMessage(quota: QuotaExceededDetail): string {
+  const scopeText =
+    quota.scope === "department"
+      ? `Исчерпан бюджет токенов отдела${quota.departmentName ? ` «${quota.departmentName}»` : ""}`
+      : quota.scope === "tenant"
+        ? "Исчерпана квота токенов организации"
+        : quota.window === "weekly"
+          ? "Исчерпана недельная квота токенов"
+          : "Исчерпана сессионная квота токенов";
+  return `${scopeText}. Сброс: ${quota.resetsAt}`;
+}
 
 /** Typed Temporal search attributes for starting `spaceThreadWorkflow`. */
 export function spaceThreadSearchAttributes(tenant: string, spaceId: string, owner: string) {
@@ -317,6 +364,22 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
           });
         } catch (e) {
           if (isCancellation(e)) throw e;
+          const qe = extractSpaceQuotaExceeded(e);
+          if (qe && patched(TOKEN_QUOTAS_PATCH)) {
+            await activities.publishStream({
+              streamKey: workflowId,
+              events: [
+                {
+                  type: "quota.exceeded",
+                  spaceId: input.spaceId,
+                  threadId: input.threadId,
+                  quota: qe,
+                  message: formatSpaceQuotaMessage(qe),
+                },
+              ],
+            });
+            continue;
+          }
           const errText = `Не удалось запустить агента ${agentId}: ${e instanceof Error ? e.message : String(e)}`;
           const errAuthor: AuthorAttribution = { kind: "agent", id: agentId, name: agentId };
           const errSeq = ++nextSeq;
@@ -366,7 +429,10 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
         name: runInfo?.agentTitle ?? r.agentId,
         ...(runInfo ? { agentVersion: runInfo.agentVersion } : {}),
       };
-      const text = r.text || (r.status === "cancelled" ? "Запуск отменён." : r.status === "failed" ? "Не удалось получить ответ модели." : "");
+      const text =
+        r.status === "quota_exceeded"
+          ? ""
+          : r.text || (r.status === "cancelled" ? "Запуск отменён." : r.status === "failed" ? "Не удалось получить ответ модели." : "");
       if (text) {
         const seq = ++nextSeq;
         const ts = new Date(Date.now()).toISOString();
@@ -375,6 +441,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
           role: "assistant",
           id: r.taskId,
           text,
+          ...(r.citations?.length ? { citations: [...r.citations] } : {}),
           spaceId: input.spaceId,
           threadId: input.threadId,
           runId: r.taskId,
@@ -393,6 +460,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
               runId: r.taskId,
               author,
               text,
+              ...(r.citations?.length ? { citations: [...r.citations] } : {}),
               seq,
               ts,
             },

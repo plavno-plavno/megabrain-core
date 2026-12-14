@@ -3,6 +3,11 @@ import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import type pg from "pg";
 import {
   ConfirmUploadRequest,
+  ContextBlocksDocument,
+  ContextBlocksRequest,
+  ContextListRequest,
+  ContextReadRequest,
+  ContextSearchRequest,
   CreateGrantRequest,
   CreateSpaceRequest,
   CreateUploadRequest,
@@ -19,10 +24,19 @@ import {
   WriteFileRequest,
   type FileEncoding,
   type FileEntry,
+  type IndexStatus,
+  type SpaceEvent,
   type SpaceRole,
 } from "@megabrain/contracts";
 import type { TokenVerifier } from "@megabrain/auth";
 import type { WorkspaceSearchStore } from "@megabrain/stream";
+import { extractDocumentBlocks } from "./block-extract.js";
+import {
+  buildEffectiveContextPlan,
+  isSharedOrOrgScope,
+  type ContextStore,
+} from "./context-store.js";
+import { insertSpaceOutbox } from "./outbox.js";
 import { toSpaceId, type ObjectStore, type SpaceDb } from "./store.js";
 import { extractSearchText, MAX_INDEX_TEXT_BYTES, truncateUtf8Bytes } from "./text-extract.js";
 
@@ -36,6 +50,17 @@ export interface Caller {
   readonly runId?: string;
   readonly agentId?: string;
   readonly harness: boolean;
+  readonly deptAncestors?: readonly number[];
+  readonly iatSec?: number;
+}
+
+export interface ContextIndexingNotification {
+  readonly tenant: string;
+  readonly scope: string;
+  readonly spaceId?: string;
+  readonly path: string;
+  readonly status: IndexStatus;
+  readonly error?: string;
 }
 
 export interface SpaceServerOptions {
@@ -47,6 +72,16 @@ export interface SpaceServerOptions {
   readonly downloadTtlSec?: number;
   readonly now?: () => Date;
   readonly search?: WorkspaceSearchStore;
+  readonly context?: ContextStore;
+  readonly embedQuery?: (query: string) => Promise<{ embedding: number[]; generation: number; dims: number } | null>;
+  readonly onContextIndexing?: (ev: ContextIndexingNotification) => Promise<void> | void;
+  readonly onSpaceEvent?: (ev: SpaceEvent) => Promise<void> | void;
+  readonly isSpaceAccessRevoked?: (params: {
+    readonly tenant: string;
+    readonly spaceId: string;
+    readonly userId: string;
+    readonly iatSec?: number;
+  }) => Promise<boolean> | boolean;
 }
 
 class HttpError extends Error {
@@ -97,9 +132,10 @@ interface FileRow {
   sources: string[];
   created_at: Date;
   current: boolean;
+  origin_thread_id?: string | null;
 }
 
-function toEntry(r: FileRow): FileEntry {
+function toEntry(r: FileRow, indexStatus?: IndexStatus): FileEntry {
   return {
     path: r.path,
     size: Number(r.size),
@@ -109,6 +145,8 @@ function toEntry(r: FileRow): FileEntry {
     createdAt: r.created_at.toISOString(),
     author: { user: r.author_user, ...(r.author_agent ? { agent: r.author_agent } : {}), ...(r.author_run ? { runId: r.author_run } : {}) },
     sources: r.sources ?? [],
+    ...(indexStatus ? { indexStatus } : {}),
+    ...(r.origin_thread_id ? { originThreadId: r.origin_thread_id } : {}),
   };
 }
 
@@ -183,11 +221,12 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
     } catch {
       throw new HttpError(401, "unauthorized", "valid capability or space token required");
     }
+    let resolved: Caller;
     if ("run_id" in claims) {
       const harness = claims.agent.id === HARNESS_AGENT_ID;
       const spaceId = claims.space_id ? toSpaceId(claims.space_id) : toSpaceId(claims.sub);
       const role: SpaceRole = harness ? (claims.space_role ?? "owner") : "agent";
-      return {
+      resolved = {
         tenant: claims.tenant,
         spaceId,
         user: claims.sub,
@@ -196,16 +235,31 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
         runId: claims.run_id,
         agentId: claims.agent.id,
         harness,
+        ...(claims.dept_ancestors?.length ? { deptAncestors: claims.dept_ancestors } : {}),
+        ...(typeof claims.iat === "number" ? { iatSec: claims.iat } : {}),
+      };
+    } else {
+      resolved = {
+        tenant: claims.tenant,
+        spaceId: toSpaceId(claims.space_id),
+        user: claims.sub,
+        owner: claims.sub,
+        role: claims.space_role,
+        harness: false,
+        ...(claims.dept_ancestors?.length ? { deptAncestors: claims.dept_ancestors } : {}),
+        ...(typeof claims.iat === "number" ? { iatSec: claims.iat } : {}),
       };
     }
-    return {
-      tenant: claims.tenant,
-      spaceId: toSpaceId(claims.space_id),
-      user: claims.sub,
-      owner: claims.sub,
-      role: claims.space_role,
-      harness: false,
-    };
+    if (opts.isSpaceAccessRevoked) {
+      const revoked = await opts.isSpaceAccessRevoked({
+        tenant: resolved.tenant,
+        spaceId: resolved.spaceId,
+        userId: resolved.user,
+        ...(resolved.iatSec !== undefined ? { iatSec: resolved.iatSec } : {}),
+      });
+      if (revoked) throw new HttpError(403, "forbidden", "space access has been revoked");
+    }
+    return resolved;
   };
 
   /** Path read permission: Space members (owner/editor/viewer) — everything; agent — run directory or active grant. */
@@ -245,16 +299,79 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
     q: pg.PoolClient,
     c: { tenant: string; spaceId: string; user: string },
     path: string,
-    meta: { versionId: string; size: number; sha256: string; mediaType: string; authorUser: string; authorAgent?: string; authorRun?: string; sources: string[] },
+    meta: {
+      versionId: string;
+      size: number;
+      sha256: string;
+      mediaType: string;
+      authorUser: string;
+      authorAgent?: string;
+      authorRun?: string;
+      sources: string[];
+      originThreadId?: string;
+    },
   ): Promise<FileRow> => {
-    await q.query("UPDATE files SET current = false WHERE path = $1 AND current", [path]);
+    const previous = await q.query<Pick<FileRow, "origin_thread_id">>(
+      "UPDATE files SET current = false WHERE path = $1 AND current RETURNING CASE WHEN deleted_at IS NULL THEN origin_thread_id END AS origin_thread_id",
+      [path],
+    );
     return (
       await q.query<FileRow>(
-        `INSERT INTO files (tenant, space_id, owner, path, version_id, size, sha256, media_type, author_user, author_agent, author_run, sources)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
-        [c.tenant, c.spaceId, c.user, path, meta.versionId, meta.size, meta.sha256, meta.mediaType, meta.authorUser, meta.authorAgent ?? null, meta.authorRun ?? null, JSON.stringify(meta.sources)],
+        `INSERT INTO files (tenant, space_id, owner, path, version_id, size, sha256, media_type, author_user, author_agent, author_run, sources, origin_thread_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+        [
+          c.tenant,
+          c.spaceId,
+          c.user,
+          path,
+          meta.versionId,
+          meta.size,
+          meta.sha256,
+          meta.mediaType,
+          meta.authorUser,
+          meta.authorAgent ?? null,
+          meta.authorRun ?? null,
+          JSON.stringify(meta.sources),
+          meta.originThreadId ?? (path.startsWith("docs/") ? previous.rows[0]?.origin_thread_id : null) ?? null,
+        ],
       )
     ).rows[0] as FileRow;
+  };
+
+  const emitQueuedContext = async (ev: SpaceEvent & { event: "file.upserted" }, title: string): Promise<void> => {
+    if (opts.context) {
+      await indexBestEffort(() =>
+        opts.context!.upsertSourceStatus({
+          tenant: ev.tenant,
+          scope: ev.scope,
+          originThreadId: ev.originThreadId ?? null,
+          sourceKind: "file",
+          sourceId: ev.sourceId,
+          versionId: ev.versionId,
+          sha256: ev.sha256,
+          title,
+          mediaType: ev.mediaType ?? null,
+          status: "queued",
+        }),
+      );
+    }
+    if (opts.onContextIndexing) {
+      const spc = rawSharedSpaceId(ev.scope);
+      await indexBestEffort(async () => {
+        await opts.onContextIndexing!({
+          tenant: ev.tenant,
+          scope: ev.scope,
+          ...(spc ? { spaceId: spc } : {}),
+          path: ev.sourceId,
+          status: "queued",
+        });
+      });
+    }
+    if (opts.onSpaceEvent) {
+      await indexBestEffort(async () => {
+        await opts.onSpaceEvent!(ev);
+      });
+    }
   };
 
   app.get("/healthz", async () => "ok");
@@ -295,10 +412,19 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
   app.get<{ Querystring: { prefix?: string } }>("/v1/files", async (req) => {
     const c = await caller(req);
     const prefix = req.query.prefix ?? "";
+    const statusMap = new Map<string, IndexStatus>();
+    if (opts.context) {
+      await indexBestEffort(async () => {
+        const sources = await opts.context!.listSources(c.tenant, [c.spaceId], 500);
+        for (const s of sources) {
+          if (s.sourceKind === "file") statusMap.set(s.sourceId, s.status);
+        }
+      });
+    }
     return db.as(c.tenant, c.spaceId, async (q) => {
       const rows = (await q.query<FileRow>("SELECT * FROM files WHERE current AND deleted_at IS NULL AND path LIKE $1 ORDER BY path", [`${prefix.replace(/[%_]/g, "\\$&")}%`])).rows;
       const visible: FileEntry[] = [];
-      for (const r of rows) if (await canRead(q, c, r.path)) visible.push(toEntry(r));
+      for (const r of rows) if (await canRead(q, c, r.path)) visible.push(toEntry(r, statusMap.get(r.path)));
       return { entries: visible };
     });
   });
@@ -389,7 +515,32 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
       }
       await checkQuota(q, payload.byteLength);
       const put = await objects.put(objects.key(c.tenant, c.spaceId, b.path), payload, b.mediaType);
-      const row = await storeFile(q, c, b.path, { ...put, mediaType: b.mediaType, authorUser: c.user, authorAgent: c.agentId, authorRun: c.runId, sources: b.sources });
+      const row = await storeFile(q, c, b.path, {
+        ...put,
+        mediaType: b.mediaType,
+        authorUser: c.user,
+        authorAgent: c.agentId,
+        authorRun: c.runId,
+        sources: b.sources,
+        ...(b.originThreadId ? { originThreadId: b.originThreadId } : {}),
+      });
+      let upsertedEvent: (SpaceEvent & { event: "file.upserted" }) | undefined;
+      if (!derivedMatch && isIndexableFilePath(b.path)) {
+        upsertedEvent = {
+          event: "file.upserted",
+          id: randomUUID(),
+          tenant: c.tenant,
+          scope: c.spaceId,
+          at: now().toISOString(),
+          sourceKind: "file",
+          sourceId: b.path,
+          versionId: row.version_id,
+          sha256: row.sha256,
+          mediaType: b.mediaType,
+          ...(row.origin_thread_id ? { originThreadId: row.origin_thread_id } : {}),
+        };
+        await insertSpaceOutbox(q, upsertedEvent);
+      }
       let origForDerived: { row: FileRow; artifactTitle?: string; reportPath?: string } | undefined;
       let reportPath: string | undefined;
       let pairedHtml: { row: FileRow; artifactTitle?: string } | undefined;
@@ -426,8 +577,12 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
         }
       }
 
-      return { entry: toEntry(row), row, origForDerived, reportPath, pairedHtml };
+      return { entry: toEntry(row), row, origForDerived, reportPath, pairedHtml, upsertedEvent };
     });
+
+    if (written.upsertedEvent) {
+      await emitQueuedContext(written.upsertedEvent, fileTitleFromPath(b.path));
+    }
 
     let docxExtracted: Awaited<ReturnType<typeof extractSearchText>> | undefined;
     if (!derivedMatch && isIndexableFilePath(b.path) && isDocxFile(b.path, b.mediaType)) {
@@ -510,13 +665,34 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
     const c = await caller(req);
     if (!canMemberWrite(c)) throw new HttpError(403, "forbidden", "delete requires owner or editor role");
     const path = SpacePath.parse(req.query.path);
+    const deletedEvent: SpaceEvent | undefined = !path.startsWith(".derived/")
+      ? {
+          event: "file.deleted",
+          id: randomUUID(),
+          tenant: c.tenant,
+          scope: c.spaceId,
+          at: now().toISOString(),
+          sourceKind: "file",
+          sourceId: path,
+        }
+      : undefined;
     await db.as(c.tenant, c.spaceId, async (q) => {
       const r = await q.query("UPDATE files SET deleted_at = now() WHERE path = $1 AND current AND deleted_at IS NULL", [path]);
       if (r.rowCount === 0) throw notFound();
+      if (deletedEvent) await insertSpaceOutbox(q, deletedEvent);
     });
     await objects.remove(objects.key(c.tenant, c.spaceId, path)); // versions remain in the bucket
     if (opts.search && !path.startsWith(".derived/")) {
       await indexBestEffort(() => opts.search!.deleteDocument(c.tenant, c.spaceId, "file", path));
+    }
+    if (opts.context && !path.startsWith(".derived/")) {
+      // Fast-path delete (<10ms) so deleted file vanishes from context search immediately.
+      await indexBestEffort(() => opts.context!.deleteSource(c.tenant, c.spaceId, "file", path));
+    }
+    if (deletedEvent && opts.onSpaceEvent) {
+      await indexBestEffort(async () => {
+        await opts.onSpaceEvent!(deletedEvent);
+      });
     }
     return { path, deleted: true as const };
   });
@@ -546,9 +722,10 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
       const id = randomUUID();
       const objectKey = objects.key(c.tenant, c.spaceId, b.targetPath);
       const expiresAt = new Date(now().getTime() + ttl * 1000);
-      await q.query("INSERT INTO uploads (id, tenant, space_id, owner, target_path, object_key, max_bytes, idempotency_key, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)", [
-        id, c.tenant, c.spaceId, c.user, b.targetPath, objectKey, b.maxBytes, b.idempotencyKey, expiresAt,
-      ]);
+      await q.query(
+        "INSERT INTO uploads (id, tenant, space_id, owner, target_path, object_key, max_bytes, idempotency_key, expires_at, origin_thread_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+        [id, c.tenant, c.spaceId, c.user, b.targetPath, objectKey, b.maxBytes, b.idempotencyKey, expiresAt, b.originThreadId ?? null],
+      );
       return { uploadId: id, url: await objects.uploadUrl(objectKey, ttl), expiresAt: expiresAt.toISOString(), maxBytes: b.maxBytes };
     });
   });
@@ -558,11 +735,20 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
     if (!canMemberWrite(c)) throw new HttpError(403, "forbidden", "upload confirmation requires owner or editor role");
     const b = ConfirmUploadRequest.parse(req.body);
     const confirmed = await db.as(c.tenant, c.spaceId, async (q) => {
-      const up = (await q.query<{ id: string; target_path: string; object_key: string; max_bytes: string; file_id: string | null }>("SELECT * FROM uploads WHERE id = $1 FOR UPDATE", [req.params.uploadId])).rows[0];
+      const up = (
+        await q.query<{
+          id: string;
+          target_path: string;
+          object_key: string;
+          max_bytes: string;
+          file_id: string | null;
+          origin_thread_id: string | null;
+        }>("SELECT * FROM uploads WHERE id = $1 FOR UPDATE", [req.params.uploadId])
+      ).rows[0];
       if (!up) throw notFound();
       if (up.file_id) {
         // Repeated confirmation (device response lost, call retried) yields the same catalog entry.
-        return { entry: toEntry((await q.query<FileRow>("SELECT * FROM files WHERE id = $1", [up.file_id])).rows[0] as FileRow), index: undefined };
+        return { entry: toEntry((await q.query<FileRow>("SELECT * FROM files WHERE id = $1", [up.file_id])).rows[0] as FileRow), index: undefined, upsertedEvent: undefined };
       }
       const head = await objects.head(up.object_key);
       if (!head) throw new HttpError(409, "upload_mismatch", "the object was not uploaded");
@@ -571,8 +757,34 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
       if (bytes.byteLength !== b.size || sha !== b.sha256 || bytes.byteLength > Number(up.max_bytes)) {
         throw new HttpError(409, "upload_mismatch", "uploaded object does not match the reported size and hash");
       }
-      const row = await storeFile(q, c, up.target_path, { versionId: head.versionId, size: b.size, sha256: sha, mediaType: head.mediaType, authorUser: c.user, authorRun: c.runId, sources: ["device"] });
+      const row = await storeFile(q, c, up.target_path, {
+        versionId: head.versionId,
+        size: b.size,
+        sha256: sha,
+        mediaType: head.mediaType,
+        authorUser: c.user,
+        authorRun: c.runId,
+        sources: ["device"],
+        ...(up.origin_thread_id ? { originThreadId: up.origin_thread_id } : {}),
+      });
       await q.query("UPDATE uploads SET file_id = $1 WHERE id = $2", [row.id, up.id]);
+      let upsertedEvent: (SpaceEvent & { event: "file.upserted" }) | undefined;
+      if (isIndexableFilePath(up.target_path)) {
+        upsertedEvent = {
+          event: "file.upserted",
+          id: randomUUID(),
+          tenant: c.tenant,
+          scope: c.spaceId,
+          at: now().toISOString(),
+          sourceKind: "file",
+          sourceId: up.target_path,
+          versionId: row.version_id,
+          sha256: row.sha256,
+          mediaType: head.mediaType,
+          ...(up.origin_thread_id ? { originThreadId: up.origin_thread_id } : {}),
+        };
+        await insertSpaceOutbox(q, upsertedEvent);
+      }
       let derivedRow: FileRow | undefined;
       let reportPath: string | undefined;
       if (opts.search && isIndexableFilePath(up.target_path)) {
@@ -583,8 +795,13 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
       return {
         entry: toEntry(row),
         index: { row, bytes, mediaType: head.mediaType, derivedRow, reportPath },
+        upsertedEvent,
       };
     });
+
+    if (confirmed.upsertedEvent) {
+      await emitQueuedContext(confirmed.upsertedEvent, fileTitleFromPath(confirmed.upsertedEvent.sourceId));
+    }
 
     if (opts.search && confirmed.index && isIndexableFilePath(confirmed.index.row.path)) {
       const search = opts.search;
@@ -633,7 +850,29 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
     const saved = await db.as(c.tenant, c.spaceId, async (q) => {
       await checkQuota(q, payload.byteLength);
       const put = await objects.put(objects.key(c.tenant, c.spaceId, path), payload, b.mediaType);
-      const file = await storeFile(q, c, path, { ...put, mediaType: b.mediaType, authorUser: c.user, authorAgent: c.agentId, authorRun: c.runId, sources: b.sources });
+      const file = await storeFile(q, c, path, {
+        ...put,
+        mediaType: b.mediaType,
+        authorUser: c.user,
+        authorAgent: c.agentId,
+        authorRun: c.runId,
+        sources: b.sources,
+        ...(b.threadId ? { originThreadId: b.threadId } : {}),
+      });
+      const upsertedEvent: SpaceEvent & { event: "file.upserted" } = {
+        event: "file.upserted",
+        id: randomUUID(),
+        tenant: c.tenant,
+        scope: c.spaceId,
+        at: now().toISOString(),
+        sourceKind: "file",
+        sourceId: path,
+        versionId: file.version_id,
+        sha256: file.sha256,
+        mediaType: b.mediaType,
+        ...(b.threadId ? { originThreadId: b.threadId } : {}),
+      };
+      await insertSpaceOutbox(q, upsertedEvent);
       const tags = b.tags ?? [];
       const a = (
         await q.query<{ id: string; created_at: Date; pinned: boolean; pinned_by: string | null; pinned_at: Date | null; thread_id: string | null; tags: string[] }>(
@@ -673,8 +912,11 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
         createdAt: a.created_at,
         reportPath,
         pairedHtml,
+        upsertedEvent,
       };
     });
+
+    await emitQueuedContext(saved.upsertedEvent, b.title || fileTitleFromPath(path));
 
     let docxExtracted: Awaited<ReturnType<typeof extractSearchText>> | undefined;
     if (isDocxFile(path, b.mediaType)) {
@@ -847,6 +1089,274 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
     });
   });
 
+  // --- Space Context endpoints (`space-context-stage-1`) ----------------------------------------
+
+  app.post("/v1/context/search", async (req) => {
+    const c = await caller(req);
+    const b = ContextSearchRequest.parse(req.body);
+    const plan = buildEffectiveContextPlan({
+      tenant: c.tenant,
+      userId: c.user,
+      spaceId: c.spaceId,
+      ...(b.threadId ? { threadId: b.threadId } : {}),
+      ...(c.deptAncestors ? { deptAncestors: c.deptAncestors } : {}),
+    });
+
+    let queryEmbedding: number[] | null = null;
+    if (opts.embedQuery) {
+      try {
+        const res = await opts.embedQuery(b.query);
+        queryEmbedding = res?.embedding ?? null;
+      } catch {
+        queryEmbedding = null;
+      }
+    }
+
+    if (opts.context) {
+      return opts.context.search({
+        plan,
+        query: b.query,
+        queryEmbedding,
+        ...(b.modalities ? { modalities: b.modalities } : {}),
+        limit: b.limit,
+        ...(c.runId ? { runId: c.runId } : {}),
+        ...(b.turnSeq !== undefined ? { turnSeq: b.turnSeq } : {}),
+        mode: b.mode,
+      });
+    }
+
+    if (opts.search) {
+      const fb = await opts.search.search({
+        tenant: plan.tenant,
+        allowedScopes: plan.allowedScopes,
+        query: b.query,
+        limit: b.limit,
+        offset: 0,
+      });
+      const hits = fb.hits.map((h, idx) => {
+        const scope = h.scope === "space" && h.spaceId ? `shared:${h.spaceId}` : plan.primaryScope;
+        return {
+          chunkId: 0,
+          citationId: `S${idx + 1}`,
+          sourceKind: (h.filePath ? "file" : "thread") as "file" | "thread",
+          sourceId: h.filePath ?? h.messageId ?? h.id,
+          scope,
+          ...(h.spaceId ? { spaceId: h.spaceId } : {}),
+          ...(h.filePath ? { filePath: h.filePath } : {}),
+          modality: "text" as const,
+          title: h.title,
+          sectionPath: "",
+          snippet: h.snippet,
+          anchor: h.filePath
+            ? ({ kind: "doc", quote: h.snippet.slice(0, 180) } as const)
+            : ({
+                kind: "message",
+                messageId: h.messageId ?? h.id,
+                ...(h.threadId ? { threadId: h.threadId } : {}),
+                ...(h.conversationId ? { conversationId: h.conversationId } : {}),
+                ...(h.seq ? { seq: h.seq } : {}),
+              } as const),
+          score: h.score,
+          verified: false,
+          untrusted: true as const,
+        };
+      });
+      return {
+        hits,
+        degraded: true,
+        degradedReason: "context_store_not_configured",
+        containsSharedContext: hits.some((h) => isSharedOrOrgScope(h.scope)),
+      };
+    }
+
+    return { hits: [], degraded: true, degradedReason: "context_store_not_configured", containsSharedContext: false };
+  });
+
+  app.post("/v1/context/read", async (req) => {
+    const c = await caller(req);
+    const b = ContextReadRequest.parse(req.body);
+    const plan = buildEffectiveContextPlan({
+      tenant: c.tenant,
+      userId: c.user,
+      spaceId: c.spaceId,
+      ...(c.deptAncestors ? { deptAncestors: c.deptAncestors } : {}),
+    });
+
+    if (b.scope && !plan.allowedScopes.includes(b.scope)) {
+      throw new HttpError(403, "forbidden", "requested scope is outside caller context plan");
+    }
+
+    if (opts.context) {
+      const chunks = await opts.context.readSourceChunks(c.tenant, plan.allowedScopes, b.sourceId, {
+        ...(b.scope ? { scope: b.scope } : {}),
+        ...(b.anchor ? { anchor: b.anchor } : {}),
+        expandSiblings: b.expandSiblings,
+        limit: 16,
+      });
+      if (chunks.length > 0) {
+        const first = chunks[0]!;
+        let combined = chunks
+          .map((ch) => (ch.sectionPath ? `## ${ch.sectionPath}\n${ch.body}` : ch.body))
+          .join("\n\n");
+        let truncated = false;
+        if (combined.length > b.maxChars) {
+          combined = combined.slice(0, b.maxChars);
+          truncated = true;
+        }
+        return {
+          sourceId: first.sourceId,
+          scope: first.scope,
+          title: first.title || first.sourceId,
+          text: combined,
+          blocks: chunks.map((ch, idx) => ({
+            blockIndex: idx,
+            parentId: ch.parentId,
+            sectionPath: ch.sectionPath,
+            text: ch.body,
+            anchor: ch.anchor,
+          })),
+          anchor: b.anchor ?? first.anchor,
+          truncated,
+          containsSharedContext: isSharedOrOrgScope(first.scope),
+          untrusted: true as const,
+        };
+      }
+    }
+
+    // Fallback: read `.derived/{sourceId}.blocks.json` or raw file text inside caller's primary scope
+    if (isIndexableFilePath(b.sourceId)) {
+      const targetScope = b.scope ?? c.spaceId;
+      if (targetScope === c.spaceId) {
+        const row = await db.as(c.tenant, c.spaceId, async (q) => currentFile(q, b.sourceId));
+        if (row) {
+          const bytes = await objects.get(
+            objects.key(c.tenant, c.spaceId, row.path),
+            row.version_id === "null" ? undefined : row.version_id,
+          );
+          const extracted = await extractDocumentBlocks({
+            path: row.path,
+            mediaType: row.media_type,
+            sha256: row.sha256,
+            bytes,
+          });
+          let text = extracted.derivedText;
+          let truncated = false;
+          if (text.length > b.maxChars) {
+            text = text.slice(0, b.maxChars);
+            truncated = true;
+          }
+          return {
+            sourceId: row.path,
+            scope: c.spaceId,
+            title: extracted.title,
+            text,
+            blocks: extracted.document.blocks.slice(0, 20),
+            ...(b.anchor ? { anchor: b.anchor } : {}),
+            truncated,
+            containsSharedContext: isSharedOrOrgScope(c.spaceId),
+            untrusted: true as const,
+          };
+        }
+      }
+    }
+
+    throw notFound();
+  });
+
+  app.post("/v1/context/list", async (req) => {
+    const c = await caller(req);
+    const b = ContextListRequest.parse(req.body ?? {});
+    const plan = buildEffectiveContextPlan({
+      tenant: c.tenant,
+      userId: c.user,
+      spaceId: c.spaceId,
+      ...(c.deptAncestors ? { deptAncestors: c.deptAncestors } : {}),
+    });
+
+    if (opts.context) {
+      try {
+        const items = await opts.context.listSources(c.tenant, plan.allowedScopes, b.limit);
+        return { items, degraded: false };
+      } catch {
+        // Fall through to degraded catalog listing
+      }
+    }
+
+    const fallbackRows = await db.as(c.tenant, c.spaceId, async (q) =>
+      (
+        await q.query<FileRow>(
+          "SELECT * FROM files WHERE current AND deleted_at IS NULL AND path NOT LIKE '.derived/%' ORDER BY created_at DESC LIMIT $1",
+          [b.limit],
+        )
+      ).rows,
+    );
+    return {
+      items: fallbackRows.map((r) => ({
+        scope: c.spaceId,
+        sourceKind: "file" as const,
+        sourceId: r.path,
+        title: fileTitleFromPath(r.path),
+        status: "queued" as const,
+        chunkCount: 0,
+        ...(r.origin_thread_id ? { originThreadId: r.origin_thread_id } : {}),
+        verified: false,
+        updatedAt: r.created_at.toISOString(),
+      })),
+      degraded: true,
+    };
+  });
+
+  app.post("/v1/context/blocks", async (req) => {
+    const c = await caller(req);
+    const b = ContextBlocksRequest.parse(req.body);
+    const path = SpacePath.parse(b.path);
+    if (path.startsWith(".derived/")) throw new HttpError(400, "invalid_request", "cannot read blocks for .derived/ path");
+
+    const row = await db.as(c.tenant, c.spaceId, async (q) => {
+      const allowed = (await canRead(q, c, path)) || (c.role === "agent" && isIndexableFilePath(path));
+      return allowed ? currentFile(q, path) : undefined;
+    });
+    if (!row) throw notFound();
+
+    const blocksKey = objects.key(c.tenant, c.spaceId, `.derived/${path}.blocks.json`);
+    const cachedHead = await objects.head(blocksKey).catch(() => undefined);
+    if (cachedHead) {
+      try {
+        const raw = await objects.get(blocksKey, cachedHead.versionId === "null" ? undefined : cachedHead.versionId);
+        const parsed = ContextBlocksDocument.safeParse(JSON.parse(Buffer.from(raw).toString("utf8")));
+        if (parsed.success && parsed.data.sha256 === row.sha256) {
+          return {
+            path: row.path,
+            mediaType: parsed.data.mediaType,
+            ...(parsed.data.totalPages ? { totalPages: parsed.data.totalPages } : {}),
+            blocks: parsed.data.blocks,
+          };
+        }
+      } catch {
+        // Re-extract below
+      }
+    }
+
+    const bytes = await objects.get(
+      objects.key(c.tenant, c.spaceId, row.path),
+      row.version_id === "null" ? undefined : row.version_id,
+    );
+    const extracted = await extractDocumentBlocks({
+      path: row.path,
+      mediaType: row.media_type,
+      sha256: row.sha256,
+      bytes,
+    });
+    // Cache `.derived/{path}.blocks.json` best-effort in S3
+    await objects.put(blocksKey, Buffer.from(JSON.stringify(extracted.document), "utf8"), "application/json").catch(() => undefined);
+    return {
+      path: row.path,
+      mediaType: extracted.document.mediaType,
+      ...(extracted.document.totalPages ? { totalPages: extracted.document.totalPages } : {}),
+      blocks: extracted.document.blocks,
+    };
+  });
+
   return app;
 }
 
@@ -862,7 +1372,9 @@ export async function purgeExpiredInbox(
   owner: string,
   now = new Date(),
   search?: WorkspaceSearchStore,
+  context?: ContextStore,
 ): Promise<string[]> {
+  const scope = toSpaceId(owner);
   const removed = await db.as(tenant, owner, async (q) => {
     const s = (await q.query<{ inbox_retention_days: number }>("SELECT inbox_retention_days FROM spaces")).rows[0];
     if (!s) return [];
@@ -871,13 +1383,29 @@ export async function purgeExpiredInbox(
       "UPDATE files SET deleted_at = $1 WHERE path LIKE 'inbox/%' AND current AND deleted_at IS NULL AND created_at < $2 RETURNING path",
       [now, cutoff],
     );
-    return r.rows.map((x) => x.path);
+    const paths = r.rows.map((x) => x.path);
+    for (const p of paths) {
+      if (!p.startsWith(".derived/")) {
+        await insertSpaceOutbox(q, {
+          event: "file.deleted",
+          id: randomUUID(),
+          tenant,
+          scope,
+          at: now.toISOString(),
+          sourceKind: "file",
+          sourceId: p,
+        });
+      }
+    }
+    return paths;
   });
-  const scope = toSpaceId(owner);
   for (const p of removed) {
     await objects.remove(objects.key(tenant, owner, p));
     if (search && !p.startsWith(".derived/")) {
       await indexBestEffort(() => search.deleteDocument(tenant, scope, "file", p));
+    }
+    if (context && !p.startsWith(".derived/")) {
+      await indexBestEffort(() => context.deleteSource(tenant, scope, "file", p));
     }
   }
   return removed;

@@ -1,4 +1,4 @@
-import type { FileEncoding, SpaceFile } from "@megabrain/contracts";
+import type { ContextBlocksResponse, FileEncoding, SpaceFile } from "@megabrain/contracts";
 
 /** File operation error with a protocol code (`not_found`, `forbidden`, …) — sent to the client in `error`. */
 export class FilesError extends Error {
@@ -25,7 +25,11 @@ export interface PinArtifactResult {
  */
 export interface FilesPort {
   list(tenant: string, userId: string, prefix?: string, spaceId?: string): Promise<SpaceFile[]>;
-  beginUpload(tenant: string, userId: string, req: { requestId: string; name: string; size: number; spaceId?: string }): Promise<{ uploadId: string; url: string; targetPath: string; expiresAt: string; maxBytes: number }>;
+  beginUpload(
+    tenant: string,
+    userId: string,
+    req: { requestId: string; name: string; size: number; spaceId?: string; originThreadId?: string },
+  ): Promise<{ uploadId: string; url: string; targetPath: string; expiresAt: string; maxBytes: number }>;
   confirmUpload(tenant: string, userId: string, req: { uploadId: string; size: number; sha256: string; text?: string; spaceId?: string }): Promise<SpaceFile>;
   downloadUrl(tenant: string, userId: string, path: string, spaceId?: string): Promise<{ url: string; expiresAt: string }>;
   /** Delete file along with extracted text; previous versions remain in storage. */
@@ -34,8 +38,10 @@ export interface FilesPort {
   writeFile?(
     tenant: string,
     userId: string,
-    req: { path: string; content: string; encoding?: FileEncoding; mediaType?: string; spaceId?: string; expectedSha256?: string },
+    req: { path: string; content: string; encoding?: FileEncoding; mediaType?: string; spaceId?: string; expectedSha256?: string; originThreadId?: string },
   ): Promise<SpaceFile>;
+  /** Read extracted structural blocks (e.g. per-page PDF text) for anchored inline preview. */
+  readBlocks?(tenant: string, userId: string, req: { path: string; spaceId?: string }): Promise<ContextBlocksResponse>;
   /** Pin or unpin an artifact in the space. */
   pinArtifact?(tenant: string, userId: string, req: { spaceId: string; artifactId: string; pinned: boolean; tags?: string[] }): Promise<PinArtifactResult>;
 }
@@ -115,7 +121,7 @@ export class SpaceFiles implements FilesPort {
       .map(toSpaceFile);
   }
 
-  async beginUpload(tenant: string, userId: string, req: { requestId: string; name: string; size: number; spaceId?: string }) {
+  async beginUpload(tenant: string, userId: string, req: { requestId: string; name: string; size: number; spaceId?: string; originThreadId?: string }) {
     const max = this.opts.maxUploadBytes ?? 100 * 1024 * 1024;
     if (req.size > max) throw new FilesError("conflict", `too_large: file is larger than ${max} bytes`);
     const targetPath = `inbox/${safeFileName(req.name)}`;
@@ -130,6 +136,7 @@ export class SpaceFiles implements FilesPort {
         maxBytes: max,
         // Repeating the same client request returns the same upload.
         idempotencyKey,
+        ...(req.originThreadId ? { originThreadId: req.originThreadId } : {}),
       },
       req.spaceId,
     );
@@ -169,7 +176,7 @@ export class SpaceFiles implements FilesPort {
   async writeFile(
     tenant: string,
     userId: string,
-    req: { path: string; content: string; encoding?: FileEncoding; mediaType?: string; spaceId?: string; expectedSha256?: string },
+    req: { path: string; content: string; encoding?: FileEncoding; mediaType?: string; spaceId?: string; expectedSha256?: string; originThreadId?: string },
   ): Promise<SpaceFile> {
     if (!USER_SECTIONS.some((s) => req.path.startsWith(s))) {
       throw new FilesError("invalid_message", "path must start with inbox/, docs/ or artifacts/");
@@ -185,11 +192,19 @@ export class SpaceFiles implements FilesPort {
         ...(req.encoding ? { encoding: req.encoding } : {}),
         ...(req.mediaType ? { mediaType: req.mediaType } : {}),
         ...(req.expectedSha256 ? { expectedSha256: req.expectedSha256 } : {}),
+        ...(req.originThreadId ? { originThreadId: req.originThreadId } : {}),
         sources: [],
       },
       req.spaceId,
     );
     return toSpaceFile(e);
+  }
+
+  async readBlocks(tenant: string, userId: string, req: { path: string; spaceId?: string }): Promise<ContextBlocksResponse> {
+    if (!USER_SECTIONS.some((s) => req.path.startsWith(s))) {
+      throw new FilesError("not_found", "file not found");
+    }
+    return this.call<ContextBlocksResponse>(tenant, userId, "POST", "/v1/context/blocks", { path: req.path }, req.spaceId);
   }
 
   async pinArtifact(tenant: string, userId: string, req: { spaceId: string; artifactId: string; pinned: boolean; tags?: string[] }): Promise<PinArtifactResult> {
@@ -213,5 +228,7 @@ function toSpaceFile(e: SpaceFile): SpaceFile {
     ...(e.sha256 ? { sha256: e.sha256 } : {}),
     createdAt: e.createdAt,
     author: e.author,
+    ...(e.originThreadId ? { originThreadId: e.originThreadId } : {}),
+    ...(e.indexStatus ? { indexStatus: e.indexStatus } : {}),
   };
 }

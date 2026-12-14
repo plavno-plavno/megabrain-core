@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { defineSearchAttributeKey, SearchAttributeType } from "@temporalio/common";
+import { ApplicationFailure, defineSearchAttributeKey, SearchAttributeType } from "@temporalio/common";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { Worker } from "@temporalio/worker";
-import type { ShownMessage } from "@megabrain/contracts";
+import type { QuotaExceededDetail, ShownMessage } from "@megabrain/contracts";
 import { describe, expect, it } from "vitest";
 import { cancelSignal, taskResultSignal } from "../agent/messages.js";
 import { toolTaskQueue } from "../agent/dispatch.js";
@@ -358,6 +358,61 @@ describe("collaborative-spaces: SpaceThreadWorkflow", () => {
 
       const snap = await handle.query(threadSnapshotQuery);
       expect(snap.messages[0]?.author?.name).toBe("Иван Сотрудник");
+
+      await handle.signal(cancelSignal, { reason: "done" });
+      await handle.result();
+    } finally {
+      await testEnv.teardown();
+    }
+  }, 30_000);
+
+  it("quota-enforcement: публикует долговечное событие quota.exceeded при отказе dispatchSpaceAgentRun по квоте", async () => {
+    const quota: QuotaExceededDetail = {
+      scope: "department",
+      window: "weekly",
+      limit: 50_000,
+      used: 50_000,
+      remaining: 0,
+      resetsAt: "2026-12-14T00:00:00.000Z",
+      departmentName: "Отдел продаж",
+    };
+    const testEnv = await createThreadEnv({
+      dispatchImpl: async () => {
+        throw ApplicationFailure.create({
+          type: "QuotaExceededError",
+          message: "department budget exceeded",
+          nonRetryable: true,
+          details: [quota],
+        });
+      },
+    });
+    try {
+      const workflowId = spaceThreadWorkflowId("acme", "spc_1", "thr_quota");
+      const handle = await testEnv.env.client.workflow.start("spaceThreadWorkflow", {
+        workflowId,
+        taskQueue: testEnv.taskQueue,
+        args: [{ tenant: "acme", spaceId: "spc_1", threadId: "thr_quota", title: "Квота", createdBy: "user:2" }],
+      });
+
+      await handle.signal(threadMessageSignal, {
+        clientMessageId: "mq1",
+        userId: "user:2",
+        userName: "Анна",
+        text: "@sales-report покажи отчёт",
+        mentions: ["agent:sales-report"],
+      });
+
+      await waitUntil(async () => testEnv.published.flatMap((p) => p.events).some((e) => e.type === "quota.exceeded"));
+      const events = testEnv.published.flatMap((p) => p.events);
+      const qe = events.find((e) => e.type === "quota.exceeded");
+      expect(qe).toMatchObject({
+        type: "quota.exceeded",
+        spaceId: "spc_1",
+        threadId: "thr_quota",
+        quota,
+      });
+      // Must NOT emit a plain-text assistant error message for quota_exceeded
+      expect(events.filter((e) => e.type === "assistant.message")).toHaveLength(0);
 
       await handle.signal(cancelSignal, { reason: "done" });
       await handle.result();

@@ -208,6 +208,7 @@ export function docCreateTool(deps: DocToolsOptions): ToolHandler {
       if (input.path) {
         const entry = await deps.space.call<FileEntry>(ctx.runId, "POST", "/v1/files/write", {
           path: input.path,
+          ...(ctx.threadId ? { originThreadId: ctx.threadId } : {}),
           content: b64,
           encoding: "base64",
           mediaType: DOCX_MEDIA_TYPE,

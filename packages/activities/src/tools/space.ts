@@ -97,7 +97,7 @@ export function spaceTools(space: SpaceClient): ToolHandler[] {
           .object({ name: z.string(), title: z.string(), content: z.string(), mediaType: z.string().optional(), sources: z.array(z.string()).optional() })
           .safeParse(input);
         if (!b.success) throw new ToolError("invalid_input", "expected { name, title, content }");
-        return space.call(ctx.runId, "POST", "/v1/artifacts", b.data);
+        return space.call(ctx.runId, "POST", "/v1/artifacts", { ...b.data, ...(ctx.threadId ? { threadId: ctx.threadId } : {}) });
       },
     },
   ];
