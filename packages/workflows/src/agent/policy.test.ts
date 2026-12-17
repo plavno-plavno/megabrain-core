@@ -65,4 +65,18 @@ describe("policy: planApproval & untrustedContextReadInTurn (Task 4.4)", () => {
       }),
     ).toEqual({ kind: "run" });
   });
+
+  it("forces per-call approval for context.share@1 even if approval=never or onceApproved", () => {
+    for (const key of ["context.share@1", "registry:context.share@1"]) {
+      const shareTool = makeTool({ key, approval: "never", risk: "write", source: "registry" });
+      expect(
+        planApproval(shareTool, {
+          onceApproved: new Set([key]),
+          localReadInTurn: false,
+          othersJoinedTurn: false,
+          untrustedContextReadInTurn: false,
+        }),
+      ).toEqual({ kind: "ask", scope: "call", reason: "policy" });
+    }
+  });
 });

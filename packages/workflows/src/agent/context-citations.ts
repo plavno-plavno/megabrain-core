@@ -17,13 +17,25 @@ function formatAnchorTag(anchor: ContextAnchor): string {
         ? `Строки ${anchor.lineStart}–${anchor.lineEnd}`
         : `Строка ${anchor.lineStart}`;
     case "message":
-      return anchor.threadId ? `Тред ${anchor.threadId}` : "Сообщение";
+      return anchor.threadId
+        ? anchor.seq
+          ? `Тред ${anchor.threadId} · #${anchor.seq}`
+          : `Тред ${anchor.threadId}`
+        : "Сообщение";
     case "table":
-      return `Лист ${anchor.sheet}`;
+      return anchor.rowStart !== undefined
+        ? anchor.rowEnd !== undefined && anchor.rowEnd !== anchor.rowStart
+          ? `Лист ${anchor.sheet}, стр. ${anchor.rowStart}–${anchor.rowEnd}`
+          : `Лист ${anchor.sheet}, стр. ${anchor.rowStart}`
+        : `Лист ${anchor.sheet}`;
     case "db":
       return `БД ${anchor.connectionId}.${anchor.table}`;
     case "image":
-      return anchor.page ? `Скан стр. ${anchor.page}` : "Изображение";
+      return anchor.page
+        ? `Скан стр. ${anchor.page}`
+        : anchor.bbox
+          ? "Область на изображении"
+          : "Изображение";
     case "audio":
       return `Аудио ${Math.floor(anchor.startMs / 1000)}с`;
   }
@@ -41,8 +53,20 @@ export function formatAmbientSnippetsBlock(hits: readonly ContextSearchHit[]): s
     if (h.sectionPath) metaParts.push(h.sectionPath);
     const aTag = formatAnchorTag(h.anchor);
     if (aTag && aTag !== h.sectionPath) metaParts.push(aTag);
+    if (h.level === "company" || h.scope.startsWith("company:")) {
+      metaParts.push("Компания");
+    } else if (h.level === "department" || h.scope.startsWith("dept:")) {
+      metaParts.push(h.departmentName ? `Департамент: ${h.departmentName}` : "Департамент");
+    }
+    const statusTags: string[] = [];
+    if (h.expired) {
+      statusTags.push("[Устарело]");
+    } else if (h.verified) {
+      statusTags.push("[Verified]");
+    }
+    const tagPrefix = statusTags.length ? `${statusTags.join(" ")} ` : "";
     const safeSnippet = h.snippet.replace(/<\/context_snippets>/gi, "");
-    lines.push(`[${h.citationId}] (${metaParts.join(" | ")})\n${safeSnippet}`);
+    lines.push(`[${h.citationId}] ${tagPrefix}(${metaParts.join(" | ")})\n${safeSnippet}`);
   }
   lines.push("</context_snippets>");
   return lines.join("\n\n");
@@ -135,9 +159,19 @@ export function buildCitationsFromAnswer(
       sourceId: hit.filePath ?? hit.sourceId,
       scope: hit.scope,
       ...(hit.spaceId ? { spaceId: hit.spaceId } : {}),
+      ...(hit.filePath ? { filePath: hit.filePath } : {}),
+      ...(hit.sectionPath ? { sectionPath: hit.sectionPath } : {}),
       title: hit.title || hit.sourceId,
       anchor: hit.anchor,
       snippet: hit.snippet.slice(0, 400),
+      ...(hit.verified !== undefined ? { verified: hit.verified } : {}),
+      ...(hit.level ? { level: hit.level } : {}),
+      ...(hit.sensitivity ? { sensitivity: hit.sensitivity } : {}),
+      ...(hit.expiresAt ? { expiresAt: hit.expiresAt } : {}),
+      ...(hit.expired !== undefined ? { expired: hit.expired } : {}),
+      ...(hit.departmentName ? { departmentName: hit.departmentName } : {}),
+      ...(hit.versionId ? { versionId: hit.versionId } : {}),
+      ...(hit.contextId ? { contextId: hit.contextId } : {}),
     });
     return idx;
   };

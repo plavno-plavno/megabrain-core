@@ -21,6 +21,13 @@ const events =
         onEmbeddingModelChanged: () => {
           rt.embeddingClient.invalidateCache();
         },
+        onRerankerModelChanged: () => {
+          rt.rerankerClient.invalidateCache();
+        },
+        onUserDepartmentChanged: () => {
+          rt.invalidateDepartmentsCache();
+        },
+        onConnectionCatalogChanged: (ev) => rt.syncDbCatalog(ev),
       })
     : undefined;
 const spaceEvents =

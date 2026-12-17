@@ -186,13 +186,13 @@ export type SpaceError = z.infer<typeof SpaceError>;
 export const SpaceRole = z.enum(["owner", "editor", "viewer", "agent"]);
 export type SpaceRole = z.infer<typeof SpaceRole>;
 
-/** `POST /v1/spaces` (service account) — idempotent creation of a personal or shared space. */
+/** `POST /v1/spaces` (service account) — idempotent creation of a personal, shared, department, or company space. */
 export const CreateSpaceRequest = z
   .object({
     tenant: z.string().min(1),
     user: z.string().min(1).optional(),
     spaceId: z.string().min(1).optional(),
-    kind: z.enum(["personal", "shared"]).optional(),
+    kind: z.enum(["personal", "shared", "department", "company"]).optional(),
     /** Storage quota by user roles (cortex, `user-provisioning`); falls back to the service default if omitted. */
     quotaBytes: z.number().int().positive().optional(),
   })

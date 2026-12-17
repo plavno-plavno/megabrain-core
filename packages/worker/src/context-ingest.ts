@@ -1,25 +1,48 @@
 /**
- * Context ingestion activities & Redpanda `mb.space.events` consumer (`space-context-stage-1`, Tasks 3.4 & 3.5).
+ * Context ingestion activities, VLM/OCR vision extraction, and Redpanda `mb.space.events` consumer
+ * (`space-context-stage-1` + `space-context-stage-2`).
  */
 import { createHash } from "node:crypto";
 import { Consumer, stringDeserializers } from "@platformatic/kafka";
 import type { Client } from "@temporalio/client";
 import {
+  extractVisionDocumentForContext,
+  type ExecFileRunner,
+  type VisionModelsResolver,
+} from "@megabrain/activities";
+import {
+  ContextBlocksDocument,
+  ContextTableSchemaDocument,
+  ContextThreadSummaryDocument,
+  ContextVisionDocument,
+  isRasterImagePath,
+  isTabularPath,
   SPACE_EVENTS_TOPIC,
   SpaceEvent,
   type IndexStatus,
 } from "@megabrain/contracts";
 import {
   chunkBlocksDocument,
+  detectScannedPdfPages,
   extractDocumentBlocks,
+  MAX_INDEX_TEXT_BYTES,
+  mergeHybridPdfBlocks,
+  profileTabularFile,
+  tableSchemaDocumentToBlocks,
+  threadSummaryDocumentToBlocks,
+  truncateUtf8Bytes,
+  visionDocumentToBlocks,
   type ContextStore,
   type ObjectStore,
 } from "@megabrain/space";
-import type { SpaceActivityBus } from "@megabrain/stream";
+import type { SpaceActivityBus, WorkspaceSearchStore } from "@megabrain/stream";
 import {
   ingestSourceWorkflowId,
   type ContextIngestActivities,
+  type ContextVisionActivities,
+  type ExtractedChunkPayload,
   type IngestSourceInput,
+  type ThreadSummarySpaceActivities,
 } from "@megabrain/workflows";
 import { DEPLOYMENTS } from "./deployments.js";
 
@@ -35,10 +58,52 @@ function scopeLabel(scope: string): string {
   return scope;
 }
 
+interface SafeParser<T> {
+  safeParse(input: unknown): { readonly success: true; readonly data: T } | { readonly success: false };
+}
+
+async function readCachedJson<T>(
+  objects: ObjectStore,
+  key: string,
+  schema: SafeParser<T>,
+): Promise<T | undefined> {
+  const head = await objects.head(key).catch(() => undefined);
+  if (!head) return undefined;
+  try {
+    const raw = await objects.get(key, head.versionId === "null" ? undefined : head.versionId);
+    const parsed = schema.safeParse(JSON.parse(Buffer.from(raw).toString("utf8")));
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function mapChunks(chunks: ReturnType<typeof chunkBlocksDocument>): ExtractedChunkPayload[] {
+  return chunks.map((ch) => ({
+    chunkIndex: ch.chunkIndex,
+    parentId: ch.parentId,
+    modality: ch.modality,
+    title: ch.title,
+    sectionPath: ch.sectionPath,
+    body: ch.body,
+    embeddingInput: ch.embeddingInput,
+    anchor: ch.anchor,
+  }));
+}
+
 export interface ContextIngestActivityDeps {
   readonly objects: ObjectStore;
   readonly contextStore?: ContextStore;
   readonly spaceActivity?: SpaceActivityBus;
+}
+
+export interface ContextVisionActivityDeps {
+  readonly objects: ObjectStore;
+  readonly resolveVisionModels?: VisionModelsResolver;
+  readonly workspaceSearch?: WorkspaceSearchStore;
+  readonly execFile?: ExecFileRunner;
+  readonly pdftoppmBin?: string;
+  readonly maxScannedPages?: number;
 }
 
 async function emitIndexing(
@@ -64,6 +129,8 @@ async function emitIndexing(
 
 /**
  * Activities backing `ingestSourceWorkflow` and `reindexContextWorkflow` on the `tools-space` queue.
+ * Reuses cached `.derived/{path}.blocks.json`, `.derived/{path}.vision.json`, and
+ * `.derived/threads/{threadId}.summary.json` so reindexing never repeats VLM/LLM calls.
  */
 export function createContextIngestActivities(deps: ContextIngestActivityDeps): ContextIngestActivities {
   return {
@@ -76,6 +143,51 @@ export function createContextIngestActivities(deps: ContextIngestActivityDeps): 
           versionId: input.versionId ?? "v1",
           title: input.sourceId.split("/").pop() ?? input.sourceId,
           chunks: [],
+        };
+      }
+
+      // Thread summary reindex path (reuses cached `.derived/threads/{threadId}.summary.json` without calling LLM).
+      if (input.sourceKind === "thread") {
+        const threadId = input.sourceId.startsWith("thread:") ? input.sourceId.slice("thread:".length) : input.sourceId;
+        const summaryKey = deps.objects.key(input.tenant, input.scope, `.derived/threads/${threadId}.summary.json`);
+        const cachedSummary = await readCachedJson(deps.objects, summaryKey, ContextThreadSummaryDocument);
+        if (!cachedSummary || cachedSummary.items.length === 0) {
+          return {
+            skipped: true,
+            reason: "thread_summary_missing",
+            sha256: input.sha256 ?? "",
+            versionId: input.versionId ?? "seq-0",
+            title: input.sourceId,
+            ...(input.originThreadId ? { originThreadId: input.originThreadId } : {}),
+            chunks: [],
+          };
+        }
+        const sha256 =
+          input.sha256 ??
+          createHash("sha256").update(JSON.stringify(cachedSummary.items)).digest("hex");
+        const blocks = threadSummaryDocumentToBlocks(cachedSummary);
+        const title = cachedSummary.threadTitle.trim() || `#${threadId}`;
+        const chunks = chunkBlocksDocument(
+          {
+            version: 1,
+            path: input.sourceId,
+            mediaType: "application/json",
+            sha256,
+            blocks,
+          },
+          {
+            title,
+            scopeLabel: scopeLabel(input.scope),
+            modality: "summary",
+          },
+        );
+        return {
+          skipped: false,
+          sha256,
+          versionId: `seq-${cachedSummary.lastSeq}`,
+          title,
+          originThreadId: cachedSummary.threadId,
+          chunks: mapChunks(chunks),
         };
       }
 
@@ -95,6 +207,56 @@ export function createContextIngestActivities(deps: ContextIngestActivityDeps): 
       }
 
       const fallbackTitle = input.sourceId.split("/").pop() ?? input.sourceId;
+      const blocksKey = deps.objects.key(input.tenant, input.scope, `.derived/${input.sourceId}.blocks.json`);
+      const visionKey = deps.objects.key(input.tenant, input.scope, `.derived/${input.sourceId}.vision.json`);
+      const schemaKey = deps.objects.key(input.tenant, input.scope, `.derived/${input.sourceId}.schema.json`);
+      const isTabular = input.sourceKind === "table" || isTabularPath(input.sourceId);
+
+      // Blue/green reindex fast-path: reuse `.derived/{sourceId}.schema.json` (tabular) or `.blocks.json` without re-parsing/VLM.
+      if (input.force && input.sha256) {
+        if (isTabular) {
+          const cachedSchema = await readCachedJson(deps.objects, schemaKey, ContextTableSchemaDocument);
+          if (cachedSchema && cachedSchema.sha256 === input.sha256) {
+            const blocks = tableSchemaDocumentToBlocks(cachedSchema);
+            const blocksDoc = {
+              version: 1 as const,
+              path: input.sourceId,
+              mediaType: input.mediaType ?? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+              sha256: input.sha256,
+              blocks,
+            };
+            const chunks = chunkBlocksDocument(blocksDoc, {
+              title: fallbackTitle,
+              scopeLabel: scopeLabel(input.scope),
+              modality: "table_schema",
+            });
+            return {
+              skipped: false,
+              sha256: input.sha256,
+              versionId: input.versionId ?? "v1",
+              title: fallbackTitle,
+              ...(input.originThreadId ? { originThreadId: input.originThreadId } : {}),
+              chunks: mapChunks(chunks),
+            };
+          }
+        }
+        const cachedBlocks = await readCachedJson(deps.objects, blocksKey, ContextBlocksDocument);
+        if (cachedBlocks && cachedBlocks.sha256 === input.sha256 && cachedBlocks.blocks.length > 0) {
+          const chunks = chunkBlocksDocument(cachedBlocks, {
+            title: fallbackTitle,
+            scopeLabel: scopeLabel(input.scope),
+          });
+          return {
+            skipped: false,
+            sha256: input.sha256,
+            versionId: input.versionId ?? "v1",
+            title: fallbackTitle,
+            ...(input.originThreadId ? { originThreadId: input.originThreadId } : {}),
+            chunks: mapChunks(chunks),
+          };
+        }
+      }
+
       await deps.contextStore.upsertSourceStatus({
         tenant: input.tenant,
         scope: input.scope,
@@ -131,6 +293,96 @@ export function createContextIngestActivities(deps: ContextIngestActivityDeps): 
       const sha256 = input.sha256 ?? createHash("sha256").update(bytes).digest("hex");
       const mediaType = input.mediaType ?? head.mediaType ?? "application/octet-stream";
 
+      // Tabular file path (`.xlsx`/`.csv`/`.tsv`): profile schema ONLY (`.derived/{path}.schema.json`, modality `table_schema`).
+      if (isTabular && !input.sourceId.startsWith("dataset:")) {
+        const cachedSchema = await readCachedJson(deps.objects, schemaKey, ContextTableSchemaDocument);
+        let blocksDoc: ContextBlocksDocument;
+        let derivedText: string;
+        if (cachedSchema && cachedSchema.sha256 === sha256) {
+          const blocks = tableSchemaDocumentToBlocks(cachedSchema);
+          blocksDoc = {
+            version: 1,
+            path: input.sourceId,
+            mediaType,
+            sha256,
+            blocks,
+          };
+          derivedText = truncateUtf8Bytes(blocks.map((b) => b.text).join("\n\n"), MAX_INDEX_TEXT_BYTES).text;
+        } else {
+          const profiled = await profileTabularFile({ path: input.sourceId, bytes, sha256, mediaType });
+          blocksDoc = profiled.blocksDoc;
+          derivedText = profiled.derivedText;
+          await deps.objects
+            .put(schemaKey, Buffer.from(JSON.stringify(profiled.schemaDoc), "utf8"), "application/json")
+            .catch(() => undefined);
+        }
+        await deps.objects
+          .put(blocksKey, Buffer.from(JSON.stringify(blocksDoc), "utf8"), "application/json")
+          .catch(() => undefined);
+        if (derivedText.trim()) {
+          const txtKey = deps.objects.key(input.tenant, input.scope, `.derived/${input.sourceId}.txt`);
+          await deps.objects.put(txtKey, Buffer.from(derivedText, "utf8"), "text/plain").catch(() => undefined);
+        }
+        const chunks = chunkBlocksDocument(blocksDoc, {
+          title: fallbackTitle,
+          scopeLabel: scopeLabel(input.scope),
+          modality: "table_schema",
+        });
+        return {
+          skipped: false,
+          sha256,
+          versionId: resolvedVersionId,
+          title: fallbackTitle,
+          ...(input.originThreadId ? { originThreadId: input.originThreadId } : {}),
+          chunks: mapChunks(chunks),
+        };
+      }
+
+      // Raster image path (`sourceKind === "image"` or raster path/MIME): check `.derived/{path}.vision.json` cache first.
+      if (input.sourceKind === "image" || isRasterImagePath(input.sourceId, mediaType)) {
+        const cachedVision = await readCachedJson(deps.objects, visionKey, ContextVisionDocument);
+        if (cachedVision && cachedVision.sha256 === sha256) {
+          const blocks = visionDocumentToBlocks(cachedVision);
+          const doc = {
+            version: 1 as const,
+            path: input.sourceId,
+            mediaType: cachedVision.mediaType,
+            sha256,
+            blocks,
+          };
+          const derivedText = truncateUtf8Bytes(blocks.map((b) => b.text).join("\n\n"), MAX_INDEX_TEXT_BYTES).text;
+          await deps.objects.put(blocksKey, Buffer.from(JSON.stringify(doc), "utf8"), "application/json").catch(() => undefined);
+          if (derivedText.trim()) {
+            const txtKey = deps.objects.key(input.tenant, input.scope, `.derived/${input.sourceId}.txt`);
+            await deps.objects.put(txtKey, Buffer.from(derivedText, "utf8"), "text/plain").catch(() => undefined);
+          }
+          const chunks = chunkBlocksDocument(doc, {
+            title: fallbackTitle,
+            scopeLabel: scopeLabel(input.scope),
+          });
+          return {
+            skipped: false,
+            sha256,
+            versionId: resolvedVersionId,
+            title: fallbackTitle,
+            ...(input.originThreadId ? { originThreadId: input.originThreadId } : {}),
+            chunks: mapChunks(chunks),
+          };
+        }
+        return {
+          skipped: false,
+          sha256,
+          versionId: resolvedVersionId,
+          title: fallbackTitle,
+          ...(input.originThreadId ? { originThreadId: input.originThreadId } : {}),
+          chunks: [],
+          needsVision: {
+            kind: "image",
+            mediaType,
+          },
+        };
+      }
+
       const extracted = await extractDocumentBlocks({
         path: input.sourceId,
         mediaType,
@@ -138,8 +390,61 @@ export function createContextIngestActivities(deps: ContextIngestActivityDeps): 
         bytes,
       });
 
+      // Hybrid / scanned PDF check
+      const isPdf = mediaType.toLowerCase().includes("pdf") || input.sourceId.toLowerCase().endsWith(".pdf");
+      if (isPdf) {
+        const scannedPages = detectScannedPdfPages(extracted.document);
+        if (scannedPages.length > 0) {
+          const cachedVision = await readCachedJson(deps.objects, visionKey, ContextVisionDocument);
+          if (cachedVision && cachedVision.sha256 === sha256) {
+            const merged = mergeHybridPdfBlocks(extracted.document, cachedVision);
+            await deps.objects.put(blocksKey, Buffer.from(JSON.stringify(merged.document), "utf8"), "application/json").catch(() => undefined);
+            if (merged.derivedText.trim()) {
+              const txtKey = deps.objects.key(input.tenant, input.scope, `.derived/${input.sourceId}.txt`);
+              await deps.objects.put(txtKey, Buffer.from(merged.derivedText, "utf8"), "text/plain").catch(() => undefined);
+            }
+            const chunks = chunkBlocksDocument(merged.document, {
+              title: extracted.title,
+              scopeLabel: scopeLabel(input.scope),
+            });
+            return {
+              skipped: false,
+              sha256,
+              versionId: resolvedVersionId,
+              title: extracted.title,
+              ...(input.originThreadId ? { originThreadId: input.originThreadId } : {}),
+              chunks: mapChunks(chunks),
+            };
+          }
+
+          // Persist native pages as baseline and schedule `extractVisionBlocks` on `tools-docs` for scanned pages.
+          await deps.objects.put(blocksKey, Buffer.from(JSON.stringify(extracted.document), "utf8"), "application/json").catch(() => undefined);
+          if (extracted.derivedText.trim()) {
+            const txtKey = deps.objects.key(input.tenant, input.scope, `.derived/${input.sourceId}.txt`);
+            await deps.objects.put(txtKey, Buffer.from(extracted.derivedText, "utf8"), "text/plain").catch(() => undefined);
+          }
+          const nativeChunks = chunkBlocksDocument(extracted.document, {
+            title: extracted.title,
+            scopeLabel: scopeLabel(input.scope),
+          });
+          return {
+            skipped: false,
+            sha256,
+            versionId: resolvedVersionId,
+            title: extracted.title,
+            ...(input.originThreadId ? { originThreadId: input.originThreadId } : {}),
+            chunks: mapChunks(nativeChunks),
+            needsVision: {
+              kind: "scanned-pdf",
+              mediaType: extracted.document.mediaType,
+              pages: scannedPages,
+              ...(extracted.document.totalPages ? { totalPages: extracted.document.totalPages } : {}),
+            },
+          };
+        }
+      }
+
       // Persist structural blocks + plain derived text in S3 `.derived/`
-      const blocksKey = deps.objects.key(input.tenant, input.scope, `.derived/${input.sourceId}.blocks.json`);
       await deps.objects
         .put(blocksKey, Buffer.from(JSON.stringify(extracted.document), "utf8"), "application/json")
         .catch(() => undefined);
@@ -159,16 +464,7 @@ export function createContextIngestActivities(deps: ContextIngestActivityDeps): 
         versionId: resolvedVersionId,
         title: extracted.title,
         ...(input.originThreadId ? { originThreadId: input.originThreadId } : {}),
-        chunks: chunks.map((ch) => ({
-          chunkIndex: ch.chunkIndex,
-          parentId: ch.parentId,
-          modality: ch.modality,
-          title: ch.title,
-          sectionPath: ch.sectionPath,
-          body: ch.body,
-          embeddingInput: ch.embeddingInput,
-          anchor: ch.anchor,
-        })),
+        chunks: mapChunks(chunks),
       };
     },
 
@@ -214,6 +510,13 @@ export function createContextIngestActivities(deps: ContextIngestActivityDeps): 
     async deleteIndexedSource(input) {
       if (!deps.contextStore) return;
       await deps.contextStore.deleteSource(input.tenant, input.scope, input.sourceKind, input.sourceId);
+      if (input.sourceKind === "file" || input.sourceKind === "image" || input.sourceKind === "table") {
+        for (const other of ["file", "image", "table"] as const) {
+          if (other !== input.sourceKind) {
+            await deps.contextStore.deleteSource(input.tenant, input.scope, other, input.sourceId);
+          }
+        }
+      }
     },
 
     async ensureGenerationIndex(input) {
@@ -241,6 +544,189 @@ export function createContextIngestActivities(deps: ContextIngestActivityDeps): 
         dims: input.dims,
         model: input.model,
       });
+    },
+  };
+}
+
+/**
+ * Heavy VLM/OCR extraction activity executed on the `tools-docs` queue (with heartbeat and `pdftoppm`).
+ * Persists `.derived/{path}.vision.json`, `.derived/{path}.blocks.json`, and `.derived/{path}.txt`.
+ */
+export function createContextVisionActivities(deps: ContextVisionActivityDeps): ContextVisionActivities {
+  return {
+    async extractVisionBlocks(input) {
+      const title = input.sourceId.split("/").pop() ?? input.sourceId;
+      const visionKey = deps.objects.key(input.tenant, input.scope, `.derived/${input.sourceId}.vision.json`);
+      const blocksKey = deps.objects.key(input.tenant, input.scope, `.derived/${input.sourceId}.blocks.json`);
+      const txtKey = deps.objects.key(input.tenant, input.scope, `.derived/${input.sourceId}.txt`);
+
+      const objectKey = deps.objects.key(input.tenant, input.scope, input.sourceId);
+      const head = await deps.objects.head(objectKey);
+      if (!head) {
+        return { status: "skipped", reason: "object_missing", title, chunks: [] };
+      }
+      const bytes = await deps.objects.get(
+        objectKey,
+        input.versionId === "v1" && head.versionId === "null" ? undefined : input.versionId,
+      );
+
+      // Re-check `.derived/{path}.vision.json` cache in case a sibling run already populated it.
+      let visionDoc = await readCachedJson(deps.objects, visionKey, ContextVisionDocument);
+      if (!visionDoc || visionDoc.sha256 !== input.sha256) {
+        const res = await extractVisionDocumentForContext(
+          {
+            kind: input.kind,
+            path: input.sourceId,
+            mediaType: input.mediaType,
+            sha256: input.sha256,
+            bytes,
+            ...(input.pages ? { pages: input.pages } : {}),
+            ...(input.totalPages !== undefined ? { totalPages: input.totalPages } : {}),
+          },
+          {
+            ...(deps.resolveVisionModels ? { resolveVisionModels: deps.resolveVisionModels } : {}),
+            ...(deps.execFile ? { execFile: deps.execFile } : {}),
+            ...(deps.pdftoppmBin ? { pdftoppmBin: deps.pdftoppmBin } : {}),
+            ...(deps.maxScannedPages !== undefined ? { maxScannedPages: deps.maxScannedPages } : {}),
+          },
+        );
+        if (res.status === "skipped") {
+          return { status: "skipped", reason: res.reason, title, chunks: [] };
+        }
+        visionDoc = res.document;
+        await deps.objects
+          .put(visionKey, Buffer.from(JSON.stringify(visionDoc), "utf8"), "application/json")
+          .catch(() => undefined);
+      }
+
+      let blocksDoc;
+      let derivedText: string;
+      if (input.kind === "scanned-pdf") {
+        const native = await extractDocumentBlocks({
+          path: input.sourceId,
+          mediaType: input.mediaType,
+          sha256: input.sha256,
+          bytes,
+        });
+        const merged = mergeHybridPdfBlocks(native.document, visionDoc);
+        blocksDoc = merged.document;
+        derivedText = merged.derivedText;
+      } else {
+        const blocks = visionDocumentToBlocks(visionDoc);
+        blocksDoc = {
+          version: 1 as const,
+          path: input.sourceId,
+          mediaType: visionDoc.mediaType,
+          sha256: input.sha256,
+          blocks,
+        };
+        derivedText = truncateUtf8Bytes(blocks.map((b) => b.text).join("\n\n"), MAX_INDEX_TEXT_BYTES).text;
+      }
+
+      await deps.objects.put(blocksKey, Buffer.from(JSON.stringify(blocksDoc), "utf8"), "application/json").catch(() => undefined);
+      if (derivedText.trim()) {
+        await deps.objects.put(txtKey, Buffer.from(derivedText, "utf8"), "text/plain").catch(() => undefined);
+        if (deps.workspaceSearch) {
+          const spId = rawSpaceId(input.scope);
+          await deps.workspaceSearch
+            .upsert({
+              tenant: input.tenant,
+              scope: input.scope,
+              entityType: "file",
+              entityId: input.sourceId,
+              ...(spId ? { spaceId: spId } : {}),
+              filePath: input.sourceId,
+              mediaType: blocksDoc.mediaType,
+              title,
+              body: derivedText,
+              updatedAt: new Date(),
+            })
+            .catch(() => undefined);
+        }
+      }
+
+      const chunks = chunkBlocksDocument(blocksDoc, {
+        title,
+        scopeLabel: scopeLabel(input.scope),
+      });
+      return {
+        status: "ok",
+        title,
+        chunks: mapChunks(chunks),
+      };
+    },
+  };
+}
+
+const MAX_STORED_THREAD_SUMMARY_ITEMS = 50;
+
+/**
+ * Space-queue activity backing `summarizeThreadWorkflow`: merges distilled thread items into
+ * `.derived/threads/{threadId}.summary.json` (so blue/green reindexing never repeats LLM calls)
+ * and builds summary chunks with Contextual Chunk Headers.
+ */
+export function createThreadSummarySpaceActivities(deps: {
+  readonly objects: ObjectStore;
+  readonly contextStore?: ContextStore;
+}): ThreadSummarySpaceActivities {
+  return {
+    async mergeAndChunkThreadSummary(input) {
+      if (!deps.contextStore) {
+        return {
+          skipped: true,
+          reason: "context_store_not_configured",
+          sha256: "",
+          versionId: `seq-${input.lastSeq}`,
+          title: input.threadTitle || `#${input.threadId}`,
+          totalItems: 0,
+          chunks: [],
+        };
+      }
+      const scope = `shared:${input.spaceId}`;
+      const summaryKey = deps.objects.key(input.tenant, scope, `.derived/threads/${input.threadId}.summary.json`);
+      const existing = await readCachedJson(deps.objects, summaryKey, ContextThreadSummaryDocument);
+
+      // Deduplicate by windowId so retries replace their own window while keeping prior windows' decisions.
+      const priorItems = (existing?.items ?? []).filter((it) => it.windowId !== input.windowId);
+      const mergedItems = [...priorItems, ...input.newItems].slice(-MAX_STORED_THREAD_SUMMARY_ITEMS);
+      const title = input.threadTitle.trim() || existing?.threadTitle || `#${input.threadId}`;
+      const doc = {
+        version: 1 as const,
+        spaceId: input.spaceId,
+        threadId: input.threadId,
+        threadTitle: title,
+        lastSeq: Math.max(existing?.lastSeq ?? 0, input.lastSeq),
+        updatedAt: new Date().toISOString(),
+        items: mergedItems,
+      };
+      await deps.objects
+        .put(summaryKey, Buffer.from(JSON.stringify(doc), "utf8"), "application/json")
+        .catch(() => undefined);
+
+      const sha256 = createHash("sha256").update(JSON.stringify(mergedItems)).digest("hex");
+      const blocks = threadSummaryDocumentToBlocks(doc);
+      const chunks = chunkBlocksDocument(
+        {
+          version: 1,
+          path: `thread:${input.threadId}`,
+          mediaType: "application/json",
+          sha256,
+          blocks,
+        },
+        {
+          title,
+          scopeLabel: scopeLabel(scope),
+          modality: "summary",
+        },
+      );
+      return {
+        skipped: false,
+        sha256,
+        versionId: `seq-${doc.lastSeq}`,
+        title,
+        totalItems: mergedItems.length,
+        chunks: mapChunks(chunks),
+      };
     },
   };
 }

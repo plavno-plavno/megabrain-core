@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import {
   CONTEXT_LIST_TOOL_KEY,
   CONTEXT_READ_TOOL_KEY,
+  CONTEXT_SAVE_TOOL_KEY,
   CONTEXT_SEARCH_TOOL_KEY,
+  CONTEXT_SHARE_TOOL_KEY,
   PLATFORM_CONTEXT_TOOL_KEYS,
 } from "@megabrain/contracts";
 import { createRunActivities } from "../run/activities.js";
@@ -25,8 +27,8 @@ const toolCtx: ToolContext = {
 };
 
 describe("context-retrieval: context.*@1 tools & prepareRun auto-attach (Task 4.2)", () => {
-  it("registers BUILTIN_DESCRIPTORS for context.search, context.read, and context.list", () => {
-    for (const name of ["context.search", "context.read", "context.list"]) {
+  it("registers BUILTIN_DESCRIPTORS for all 5 context.* tools", () => {
+    for (const name of ["context.search", "context.read", "context.list", "context.save", "context.share"]) {
       const desc = BUILTIN_DESCRIPTORS[name];
       expect(desc, name).toBeDefined();
       expect(desc!.description.length).toBeGreaterThan(20);
@@ -104,6 +106,80 @@ describe("context-retrieval: context.*@1 tools & prepareRun auto-attach (Task 4.
           { status: 200 },
         );
       }
+      if (path === "/v1/contexts") {
+        return new Response(
+          JSON.stringify({
+            context: {
+              id: "ctx_tender",
+              level: "space",
+              scopeId: "shared:spc_1",
+              name: "Тендер Ромашка",
+              description: "",
+              isDefault: false,
+              verified: false,
+              memberCount: 1,
+              shareCount: 0,
+              createdBy: "user:42",
+              updatedAt: "2026-12-15T00:00:00Z",
+              members: [
+                {
+                  refType: "file",
+                  refScope: "shared:spc_1",
+                  refId: "inbox/contract.pdf",
+                  addedBy: "user:42",
+                  addedAt: "2026-12-15T00:00:00Z",
+                },
+              ],
+              shares: [],
+              readOnly: false,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (path === "/v1/contexts/ctx_tender/members") {
+        return new Response(
+          JSON.stringify({
+            contextId: "ctx_tender",
+            members: [
+              {
+                refType: "file",
+                refScope: "shared:spc_1",
+                refId: "inbox/contract.pdf",
+                addedBy: "user:42",
+                addedAt: "2026-12-15T00:00:00Z",
+              },
+              {
+                refType: "thread",
+                refScope: "shared:spc_1",
+                refId: "pricing",
+                addedBy: "user:42",
+                addedAt: "2026-12-15T00:00:00Z",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (path === "/v1/contexts/ctx_tender/shares") {
+        return new Response(
+          JSON.stringify({
+            share: {
+              id: "csh_1",
+              contextId: "ctx_tender",
+              mode: "snapshot",
+              snapshotId: "csn_1",
+              targetType: "space",
+              targetId: "spc_2",
+              permissions: ["search", "read"],
+              canReshare: false,
+              grantedBy: "user:42",
+              createdAt: "2026-12-15T00:00:00Z",
+            },
+          }),
+          { status: 200 },
+        );
+      }
       return new Response("not found", { status: 404 });
     }) as unknown as typeof fetch;
 
@@ -129,6 +205,33 @@ describe("context-retrieval: context.*@1 tools & prepareRun auto-attach (Task 4.
     const listOut = (await handlers.get("context.list")!.execute("context.list@1", { limit: 10 }, toolCtx)) as Record<string, unknown>;
     expect(listOut.untrusted).toBe(true);
     expect((listOut.items as unknown[]).length).toBe(1);
+
+    const saveNew = (await handlers.get("context.save")!.execute(
+      "context.save@1",
+      { name: "Тендер Ромашка", members: [{ refType: "file", refId: "inbox/contract.pdf" }] },
+      toolCtx,
+    )) as Record<string, unknown>;
+    expect(saveNew).toMatchObject({ contextId: "ctx_tender", created: true, memberCount: 1 });
+
+    const saveAppend = (await handlers.get("context.save")!.execute(
+      "context.save@1",
+      { contextId: "ctx_tender", members: [{ refType: "thread", refId: "pricing" }] },
+      toolCtx,
+    )) as Record<string, unknown>;
+    expect(saveAppend).toMatchObject({ contextId: "ctx_tender", created: false, memberCount: 2 });
+
+    const shareOut = (await handlers.get("context.share")!.execute(
+      "context.share@1",
+      { contextId: "ctx_tender", mode: "snapshot", targetType: "space", targetId: "spc_2" },
+      toolCtx,
+    )) as Record<string, unknown>;
+    expect(shareOut).toMatchObject({
+      shareId: "csh_1",
+      contextId: "ctx_tender",
+      mode: "snapshot",
+      snapshotId: "csn_1",
+      canReshare: false,
+    });
 
     // Ambient retrieveContext degrades cleanly on network failure and enforces budget
     const retrieveAct = createContextRetrievalActivity(space);
@@ -179,7 +282,13 @@ describe("context-retrieval: context.*@1 tools & prepareRun auto-attach (Task 4.
     });
 
     expect(prepared.tools.map((t) => t.key)).toEqual(
-      expect.arrayContaining([CONTEXT_SEARCH_TOOL_KEY, CONTEXT_READ_TOOL_KEY, CONTEXT_LIST_TOOL_KEY]),
+      expect.arrayContaining([
+        CONTEXT_SEARCH_TOOL_KEY,
+        CONTEXT_READ_TOOL_KEY,
+        CONTEXT_LIST_TOOL_KEY,
+        CONTEXT_SAVE_TOOL_KEY,
+        CONTEXT_SHARE_TOOL_KEY,
+      ]),
     );
     expect(prepared.system).toContain("context.search@1");
     expect(prepared.system).toContain("untrusted: true");

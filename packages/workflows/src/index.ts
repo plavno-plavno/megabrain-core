@@ -58,9 +58,19 @@ export {
   reindexContextWorkflowId,
   type ContextEmbedActivities,
   type ContextIngestActivities,
+  type ContextVisionActivities,
   type ExtractedChunkPayload,
   type IngestSourceInput,
   type IngestSourceResult,
+  type NeedsVisionExtraction,
   type ReindexContextInput,
   type ReindexContextResult,
 } from "./context/ingest-workflow.js";
+export {
+  summarizeThreadWorkflowId,
+  type SummarizeThreadInput,
+  type SummarizeThreadResult,
+  type ThreadSummaryLlmActivities,
+  type ThreadSummaryMessagePayload,
+  type ThreadSummarySpaceActivities,
+} from "./context/summarize-thread-workflow.js";

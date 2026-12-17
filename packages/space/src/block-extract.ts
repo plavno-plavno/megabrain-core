@@ -7,8 +7,21 @@
  */
 import mammoth from "mammoth";
 import { extractText as extractPdfText } from "unpdf";
-import type { ContextAnchor, ContextBlock, ContextBlocksDocument } from "@megabrain/contracts";
+import type {
+  ContextAnchor,
+  ContextBlock,
+  ContextBlocksDocument,
+  ContextThreadSummaryDocument,
+  ContextVisionDocument,
+  NormalizedBbox,
+} from "@megabrain/contracts";
 import { htmlToText, MAX_BINARY_EXTRACT_BYTES, MAX_INDEX_TEXT_BYTES, truncateUtf8Bytes } from "./text-extract.js";
+import { detectTabularFormat, profileTabularFile } from "./tabular.js";
+
+/** Minimum non-whitespace native characters on a PDF page before it is treated as scanned (`space-context-stage-2`). */
+export const MIN_NATIVE_PDF_PAGE_CHARS = 20;
+/** Maximum scanned PDF pages sent to VLM/OCR per document (`space-context-stage-2`). */
+export const MAX_SCANNED_PDF_PAGES = 12;
 
 const PDF_MAGIC = [0x25, 0x50, 0x44, 0x46, 0x2d] as const; // %PDF-
 const ZIP_MAGIC = [0x50, 0x4b, 0x03, 0x04] as const;
@@ -276,7 +289,30 @@ export async function extractDocumentBlocks(input: ExtractBlocksInput): Promise<
     };
   }
 
-  // 3. HTML
+  // 3. Tabular files (.xlsx / .csv / .tsv) — profile schema instead of slicing cells into vector chunks
+  if (detectTabularFormat(input.path, input.mediaType)) {
+    try {
+      const profiled = await profileTabularFile({
+        path: input.path,
+        bytes: input.bytes,
+        sha256: input.sha256,
+        ...(input.mediaType ? { mediaType: input.mediaType } : {}),
+      });
+      return {
+        title: profiled.title,
+        document: profiled.blocksDoc,
+        derivedText: profiled.derivedText,
+      };
+    } catch {
+      return {
+        title: fallbackTitle,
+        document: { version: 1, path: input.path, mediaType: input.mediaType ?? "application/octet-stream", sha256: input.sha256, blocks: [] },
+        derivedText: "",
+      };
+    }
+  }
+
+  // 4. HTML
   if (ext === ".html" || ext === ".htm" || media.startsWith("text/html")) {
     const raw = new TextDecoder("utf-8", { fatal: false }).decode(input.bytes);
     const parsed = extractHtmlStructuredBlocks(raw);
@@ -342,4 +378,169 @@ export async function extractDocumentBlocks(input: ExtractBlocksInput): Promise<
     document: { version: 1, path: input.path, mediaType: input.mediaType ?? "text/plain", sha256: input.sha256, blocks },
     derivedText,
   };
+}
+
+/**
+ * Validates and normalizes a raw VLM bounding box `[x1, y1, x2, y2]` into `[0, 1]`.
+ * Automatically rescales `0..1000` coordinate grids (e.g. Qwen-VL) and rejects degenerate boxes.
+ */
+export function sanitizeNormalizedBbox(raw: unknown): NormalizedBbox | undefined {
+  if (!Array.isArray(raw) || raw.length !== 4) return undefined;
+  const nums = raw.map((n) => (typeof n === "number" ? n : Number(n)));
+  if (nums.some((n) => !Number.isFinite(n))) return undefined;
+  const maxVal = Math.max(...nums);
+  const minVal = Math.min(...nums);
+  if (minVal < -10) return undefined;
+  const scale = maxVal > 1 && maxVal <= 1000 ? 1000 : 1;
+  if (maxVal > 1000) return undefined;
+  const clamp = (v: number) => Math.max(0, Math.min(1, Math.round((v / scale) * 10000) / 10000));
+  const [x1, y1, x2, y2] = [clamp(nums[0]!), clamp(nums[1]!), clamp(nums[2]!), clamp(nums[3]!)];
+  if (x2 - x1 < 0.005 || y2 - y1 < 0.005) return undefined;
+  return [x1, y1, x2, y2];
+}
+
+/**
+ * Detects 1-based PDF page numbers whose native extracted text is empty or below `MIN_NATIVE_PDF_PAGE_CHARS`.
+ */
+export function detectScannedPdfPages(doc: ContextBlocksDocument, maxPages = MAX_SCANNED_PDF_PAGES): number[] {
+  const total = doc.totalPages ?? 0;
+  if (total <= 0) return [];
+  const charsByPage = new Map<number, number>();
+  for (const b of doc.blocks) {
+    if (b.anchor.kind === "pdf") {
+      const len = b.text.replace(/\s+/g, "").length;
+      charsByPage.set(b.anchor.page, (charsByPage.get(b.anchor.page) ?? 0) + len);
+    }
+  }
+  const scanned: number[] = [];
+  const cap = Math.max(1, maxPages);
+  for (let p = 1; p <= total; p += 1) {
+    if ((charsByPage.get(p) ?? 0) < MIN_NATIVE_PDF_PAGE_CHARS) {
+      scanned.push(p);
+      if (scanned.length >= cap) break;
+    }
+  }
+  return scanned;
+}
+
+/** Converts a cached `ContextVisionDocument` into structured `ContextBlock[]` with `modality` and `image` anchors. */
+export function visionDocumentToBlocks(vision: ContextVisionDocument): ContextBlock[] {
+  const blocks: ContextBlock[] = [];
+  const summaryText = vision.summary.trim();
+  if (summaryText) {
+    blocks.push({
+      blockIndex: blocks.length,
+      parentId: "img:summary",
+      sectionPath: "Описание изображения",
+      text: summaryText,
+      modality: "vision",
+      anchor: {
+        kind: "image",
+        quote: makeQuote(summaryText),
+      },
+    });
+  }
+  for (let i = 0; i < vision.regions.length; i += 1) {
+    const r = vision.regions[i]!;
+    const text = r.text.trim();
+    if (!text) continue;
+    const bbox = r.bbox ? sanitizeNormalizedBbox(r.bbox) : undefined;
+    const pagePrefix = r.page ? `Стр. ${r.page}` : "";
+    const label = r.label?.trim() ?? "";
+    const sectionPath = pagePrefix && label ? `${pagePrefix} · ${label}` : label || pagePrefix || `Область ${i + 1}`;
+    const parentId = r.page ? `page:${r.page}` : `img:r${i}`;
+    blocks.push({
+      blockIndex: blocks.length,
+      parentId,
+      sectionPath: sectionPath.slice(0, 500),
+      text,
+      modality: r.modality ?? "ocr",
+      anchor: {
+        kind: "image",
+        ...(r.page ? { page: r.page } : {}),
+        ...(bbox ? { bbox } : {}),
+        quote: makeQuote(text),
+      },
+    });
+  }
+  return blocks;
+}
+
+/** Merges native PDF text blocks with VLM/OCR blocks recognized on scanned pages, ordered by page number. */
+export function mergeHybridPdfBlocks(
+  nativeDoc: ContextBlocksDocument,
+  vision: ContextVisionDocument,
+): { readonly document: ContextBlocksDocument; readonly derivedText: string } {
+  const visionBlocks = visionDocumentToBlocks(vision);
+  const scannedPagesCovered = new Set<number>();
+  for (const vb of visionBlocks) {
+    if (vb.anchor.kind === "image" && vb.anchor.page) {
+      scannedPagesCovered.add(vb.anchor.page);
+    }
+  }
+  const keptNative = nativeDoc.blocks.filter((b) => {
+    if (b.anchor.kind !== "pdf") return true;
+    const nonWs = b.text.replace(/\s+/g, "").length;
+    return !scannedPagesCovered.has(b.anchor.page) || nonWs >= MIN_NATIVE_PDF_PAGE_CHARS;
+  });
+
+  const blockPage = (b: ContextBlock): number => {
+    if (b.anchor.kind === "pdf") return b.anchor.page;
+    if (b.anchor.kind === "image" && b.anchor.page) return b.anchor.page;
+    return 0;
+  };
+
+  const merged = [...keptNative, ...visionBlocks]
+    .sort((a, b) => blockPage(a) - blockPage(b))
+    .map((b, idx) => ({ ...b, blockIndex: idx }));
+
+  const totalPages = Math.max(nativeDoc.totalPages ?? 0, vision.pageCount ?? 0, ...merged.map(blockPage)) || undefined;
+  const derivedText = truncateUtf8Bytes(
+    merged.map((b) => (b.sectionPath ? `--- ${b.sectionPath} ---\n${b.text}` : b.text)).join("\n\n"),
+    MAX_INDEX_TEXT_BYTES,
+  ).text;
+
+  return {
+    document: {
+      version: 1,
+      path: nativeDoc.path,
+      mediaType: nativeDoc.mediaType,
+      sha256: nativeDoc.sha256,
+      ...(totalPages ? { totalPages } : {}),
+      blocks: merged,
+    },
+    derivedText,
+  };
+}
+
+const THREAD_ITEM_KIND_LABEL: Record<string, string> = {
+  decision: "Решение",
+  fact: "Факт",
+  action_item: "Задача",
+  summary: "Итог",
+};
+
+/** Converts a cached `ContextThreadSummaryDocument` into `ContextBlock[]` (`modality: "summary"`, `anchor: message`). */
+export function threadSummaryDocumentToBlocks(doc: ContextThreadSummaryDocument): ContextBlock[] {
+  const prefix = doc.threadTitle.trim() || doc.threadId;
+  const blocks: ContextBlock[] = [];
+  for (const item of doc.items) {
+    const text = `${item.title.trim()}\n${item.body.trim()}`.trim();
+    if (!text) continue;
+    const kindLabel = THREAD_ITEM_KIND_LABEL[item.kind] ?? "Итог";
+    blocks.push({
+      blockIndex: blocks.length,
+      parentId: item.windowId,
+      sectionPath: `${prefix} · ${kindLabel}`.slice(0, 500),
+      text,
+      modality: "summary",
+      anchor: {
+        kind: "message",
+        threadId: doc.threadId,
+        messageId: item.messageId,
+        seq: item.seq,
+      },
+    });
+  }
+  return blocks;
 }

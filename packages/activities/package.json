@@ -35,6 +35,7 @@
     "@megabrain/contracts": "workspace:*",
     "@megabrain/docx-kit": "workspace:*",
     "@megabrain/page-skills": "workspace:*",
+    "@megabrain/space": "workspace:*",
     "@megabrain/stream": "workspace:*",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@temporalio/activity": "1.27.0",

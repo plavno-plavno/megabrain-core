@@ -40,6 +40,7 @@ async function createThreadEnv(opts?: {
 
   const published: StreamPublish[] = [];
   const dispatchCalls: Parameters<SpaceThreadActivities["dispatchSpaceAgentRun"]>[0][] = [];
+  const summaryCalls: Parameters<NonNullable<SpaceThreadActivities["scheduleThreadSummary"]>>[0][] = [];
   const transcripts = new Map<string, ShownMessage[]>();
   const storeCalls: string[] = [];
   const loadCalls: string[] = [];
@@ -70,6 +71,9 @@ async function createThreadEnv(opts?: {
       loadCalls.push(ref);
       return transcripts.get(ref) ?? [];
     },
+    async scheduleThreadSummary(input) {
+      summaryCalls.push(input);
+    },
   };
 
   const taskQueue = `space-thread-test-${randomUUID().slice(0, 8)}`;
@@ -84,6 +88,7 @@ async function createThreadEnv(opts?: {
     taskQueue,
     published,
     dispatchCalls,
+    summaryCalls,
     storeCalls,
     loadCalls,
     async teardown() {
@@ -416,6 +421,59 @@ describe("collaborative-spaces: SpaceThreadWorkflow", () => {
 
       await handle.signal(cancelSignal, { reason: "done" });
       await handle.result();
+    } finally {
+      await testEnv.teardown();
+    }
+  }, 30_000);
+
+  it("triggers background scheduleThreadSummary at 12 messages and on archive without blocking thread chat", async () => {
+    const testEnv = await createThreadEnv();
+    try {
+      const workflowId = spaceThreadWorkflowId("acme", "spc_1", "thr_summary");
+      const handle = await testEnv.env.client.workflow.start("spaceThreadWorkflow", {
+        workflowId,
+        taskQueue: testEnv.taskQueue,
+        args: [{ tenant: "acme", spaceId: "spc_1", threadId: "thr_summary", title: "#pricing", createdBy: "user:1" }],
+      });
+
+      for (let i = 1; i <= 12; i += 1) {
+        await handle.signal(threadMessageSignal, {
+          clientMessageId: `ms-${i}`,
+          userId: "user:1",
+          userName: "Елена",
+          text: `Сообщение ${i}: обсуждаем условия скидки 7%`,
+        });
+      }
+
+      await waitUntil(async () => testEnv.summaryCalls.length >= 1);
+      expect(testEnv.summaryCalls[0]).toMatchObject({
+        tenant: "acme",
+        spaceId: "spc_1",
+        threadId: "thr_summary",
+        threadTitle: "#pricing",
+        fromSeq: 1,
+        toSeq: 12,
+      });
+      expect(testEnv.summaryCalls[0]?.messages).toHaveLength(12);
+
+      // Send 3 more messages and archive -> triggers a second summary for seq 13..15
+      for (let i = 13; i <= 15; i += 1) {
+        await handle.signal(threadMessageSignal, {
+          clientMessageId: `ms-${i}`,
+          userId: "user:2",
+          userName: "CFO",
+          text: `Финальное согласование #${i}`,
+        });
+      }
+      await waitUntil(async () => (await handle.query(threadSnapshotQuery)).messageCount === 15);
+      await handle.signal(cancelSignal, { reason: "archived" });
+      await handle.result();
+
+      expect(testEnv.summaryCalls).toHaveLength(2);
+      expect(testEnv.summaryCalls[1]).toMatchObject({
+        fromSeq: 13,
+        toSeq: 15,
+      });
     } finally {
       await testEnv.teardown();
     }

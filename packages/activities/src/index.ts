@@ -10,3 +10,4 @@ export { startTestMcpServer, type TestMcpServer } from "./testing/mcp-server.js"
 export * from "./run/index.js";
 export * from "./watch/index.js";
 export * from "./notify/index.js";
+export * from "./context/index.js";

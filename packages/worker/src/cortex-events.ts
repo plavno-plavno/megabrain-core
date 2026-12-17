@@ -28,6 +28,27 @@ export interface CortexEventDeps {
     readonly dimensions?: number;
     readonly generation: number;
   }) => Promise<void> | void;
+  /** Called immediately when Cortex publishes `llm.reranker_model_changed` (invalidates RerankerClient cache, NO reindex). */
+  readonly onRerankerModelChanged?: (ev: {
+    readonly tenant: string;
+    readonly enabled: boolean;
+    readonly model?: string;
+  }) => Promise<void> | void;
+  /** Called when Cortex publishes `policy.context_updated`. */
+  readonly onContextPolicyUpdated?: (ev: { readonly tenant: string }) => Promise<void> | void;
+  /** Called when Cortex publishes `user.department_changed`. */
+  readonly onUserDepartmentChanged?: (ev: {
+    readonly tenant: string;
+    readonly userIds: readonly string[];
+    readonly departmentId?: number | null;
+  }) => Promise<void> | void;
+  /** Called when Cortex publishes `connection.catalog_changed` (or `connection.closed`) to sync DB catalog metadata. */
+  readonly onConnectionCatalogChanged?: (ev: {
+    readonly tenant: string;
+    readonly connectionId: string;
+    readonly kind: "database";
+    readonly action: "upserted" | "deleted";
+  }) => Promise<void> | void;
   /** Sends the phone verification code and trial notification; without it, such events are ignored. */
   readonly notifications?: {
     sendPhoneCode(tenant: string, userId: string, verificationId: string): Promise<void>;
@@ -88,11 +109,27 @@ export async function handleCortexEvent(raw: unknown, deps: CortexEventDeps): Pr
       return { handled: true, affected: await signalAll(client, `${tenant} AND agent = ${quote(e.agentId)}`, (id) => client.workflow.getHandle(id).signal(cancelSignal, { reason: "agent stopped" })) };
     case "user.roles_changed":
       return { handled: true, affected: await signalAll(client, `${tenant} AND owner = ${quote(e.userId)}`, (id) => client.workflow.getHandle(id).signal(permissionsChangedSignal, { eventId: e.id })) };
-    case "connection.closed":
+    case "connection.closed": {
+      await deps.onConnectionCatalogChanged?.({
+        tenant: e.tenant,
+        connectionId: e.connectionId,
+        kind: "database",
+        action: "deleted",
+      });
       return { handled: true, affected: await signalAll(client, tenant, (id) => client.workflow.getHandle(id).signal(permissionsChangedSignal, { eventId: e.id })) };
+    }
     case "connection.opened":
       // Connection tools are returned to permissions: runs recompute them on renewal.
       return { handled: true, affected: await signalAll(client, tenant, (id) => client.workflow.getHandle(id).signal(permissionsChangedSignal, { eventId: e.id })) };
+    case "connection.catalog_changed": {
+      await deps.onConnectionCatalogChanged?.({
+        tenant: e.tenant,
+        connectionId: e.connectionId,
+        kind: e.kind,
+        action: e.action,
+      });
+      return { handled: true, affected: 0 };
+    }
     case "user.enabled":
     case "agent.resumed":
       // Stopped runs do not resume; new ones will be authorized by cortex when issuing a token.
@@ -192,6 +229,36 @@ export async function handleCortexEvent(raw: unknown, deps: CortexEventDeps): Pr
         }
       }
       return { handled: true, affected: cancelled };
+    }
+    case "llm.reranker_model_changed": {
+      // Reranker change NEVER triggers vector reindexing; only invalidates the reranker config cache.
+      await deps.onRerankerModelChanged?.({
+        tenant: e.tenant,
+        enabled: e.enabled,
+        ...(e.model ? { model: e.model } : {}),
+      });
+      return { handled: true, affected: 0 };
+    }
+    case "policy.context_updated": {
+      await deps.onContextPolicyUpdated?.({ tenant: e.tenant });
+      const affected = await signalAll(client, tenant, (id) =>
+        client.workflow.getHandle(id).signal(permissionsChangedSignal, { eventId: e.id }),
+      );
+      return { handled: true, affected };
+    }
+    case "user.department_changed": {
+      await deps.onUserDepartmentChanged?.({
+        tenant: e.tenant,
+        userIds: e.userIds,
+        ...(e.departmentId !== undefined ? { departmentId: e.departmentId } : {}),
+      });
+      let affected = 0;
+      for (const uid of e.userIds) {
+        affected += await signalAll(client, `${tenant} AND owner = ${quote(uid)}`, (id) =>
+          client.workflow.getHandle(id).signal(permissionsChangedSignal, { eventId: e.id }),
+        );
+      }
+      return { handled: true, affected };
     }
   }
 }

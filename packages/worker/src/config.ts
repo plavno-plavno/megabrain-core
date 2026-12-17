@@ -1,3 +1,4 @@
+import type { ContextIndexProfile } from "@megabrain/space";
 import { isWorkerRole, type WorkerRole } from "./deployments.js";
 
 export interface WorkerConfig {
@@ -53,6 +54,7 @@ export interface ProcessConfig {
   readonly contextDbReadUrl?: string;
   readonly contextDbPoolMax?: number;
   readonly contextSearchTimeoutMs?: number;
+  readonly contextIndexProfile?: ContextIndexProfile;
   readonly technicalToken?: string;
   readonly visionModel?: { readonly provider: string; readonly id: string };
   readonly sandbox?: SandboxProcessConfig;
@@ -79,6 +81,12 @@ export function loadProcessConfig(env: NodeJS.ProcessEnv = process.env): Process
   for (const r of roles) if (r !== "harness" && r !== "farm" && r !== "tools" && r !== "sandbox") throw new ConfigError(`MB_ROLES: unknown role "${r}"`);
   if (roles.length === 0) throw new ConfigError("MB_ROLES must not be empty");
   const brokers = list(env.MB_KAFKA_BROKERS);
+  const contextIndexProfileRaw = env.MB_CONTEXT_INDEX_PROFILE?.trim();
+  if (contextIndexProfileRaw !== undefined && contextIndexProfileRaw !== "" && contextIndexProfileRaw !== "hnsw" && contextIndexProfileRaw !== "diskann") {
+    throw new ConfigError(`MB_CONTEXT_INDEX_PROFILE must be "hnsw" or "diskann", got "${contextIndexProfileRaw}"`);
+  }
+  const contextIndexProfile: ContextIndexProfile =
+    contextIndexProfileRaw === "diskann" ? "diskann" : "hnsw";
   const sandboxModeRaw = env.MB_SANDBOX_MODE;
   if (sandboxModeRaw !== undefined && sandboxModeRaw !== "process" && sandboxModeRaw !== "container") {
     throw new ConfigError(`MB_SANDBOX_MODE must be "process" or "container", got "${sandboxModeRaw}"`);
@@ -120,6 +128,7 @@ export function loadProcessConfig(env: NodeJS.ProcessEnv = process.env): Process
     ...(env.MB_CONTEXT_DB_READ_URL ? { contextDbReadUrl: env.MB_CONTEXT_DB_READ_URL } : {}),
     ...(env.MB_CONTEXT_DB_POOL_MAX ? { contextDbPoolMax: positiveInt("MB_CONTEXT_DB_POOL_MAX", env.MB_CONTEXT_DB_POOL_MAX) } : {}),
     ...(env.MB_CONTEXT_SEARCH_TIMEOUT_MS ? { contextSearchTimeoutMs: positiveInt("MB_CONTEXT_SEARCH_TIMEOUT_MS", env.MB_CONTEXT_SEARCH_TIMEOUT_MS) } : {}),
+    contextIndexProfile,
     ...(env.MB_TECHNICAL_TOKEN ? { technicalToken: env.MB_TECHNICAL_TOKEN } : {}),
     ...(env.MB_VISION_PROVIDER && env.MB_VISION_MODEL ? { visionModel: { provider: env.MB_VISION_PROVIDER, id: env.MB_VISION_MODEL } } : {}),
     ...(sandbox ? { sandbox } : {}),

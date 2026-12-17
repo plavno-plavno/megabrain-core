@@ -3,11 +3,15 @@ import { AgentSpec, ApprovalPolicy } from "@megabrain/contracts";
 import {
   ConnectionInfo,
   CortexSpaceRole,
+  DEFAULT_TENANT_CONTEXT_POLICY,
   HarnessEngines,
+  InternalDepartmentSummary,
   InternalEmbeddingConfig,
+  InternalRerankerConfig,
   LlmConnectionInfo,
   PAGE_SYSTEM_TOOL_KEYS,
   RiskClass,
+  TenantContextPolicy,
 } from "@megabrain/contracts/cortex";
 import { z } from "zod";
 
@@ -70,6 +74,9 @@ export const StubConfig = z.object({
   harnessEngines: HarnessEngines.default({ defaultEngine: "megabrain", overrides: {} }),
   llmConnections: z.array(LlmConnectionInfo).default([]),
   embeddingConfig: InternalEmbeddingConfig.default({ enabled: false, batchSize: 64, generation: 0 }),
+  rerankerConfig: InternalRerankerConfig.default({ enabled: false, topN: 25 }),
+  contextPolicy: TenantContextPolicy.default(DEFAULT_TENANT_CONTEXT_POLICY),
+  departments: z.array(InternalDepartmentSummary).default([]),
   /** Disabled MCP connections: their tools are excluded from permissions. */
   closedConnections: z.array(z.string()).default([]),
   /** Shared spaces and their membership/roster for the internal API and tests. */

@@ -4,6 +4,7 @@ import { ApplicationFailure } from "@temporalio/activity";
 import { CortexRefusedError, type CortexClient, type PermissionCache } from "@megabrain/auth";
 import { QUOTA_EXCEEDED_ERROR_TYPE } from "../tools/execute.js";
 import { SA_AGENT, SA_KIND, SA_OWNER, SA_SPACE, SA_STATUS, SA_TENANT } from "../tools/system.js";
+import type { DistillThreadMessagesInput } from "../context/thread-summary.js";
 
 export interface SpaceThreadActivityDeps {
   readonly client: Client;
@@ -139,6 +140,19 @@ export function createSpaceThreadActivities(deps: SpaceThreadActivityDeps) {
       }
 
       return { runId, agentId: input.agentId, agentVersion: agent.currentVersion, agentTitle };
+    },
+
+    async scheduleThreadSummary(input: DistillThreadMessagesInput): Promise<void> {
+      const workflowId = `thread-summary/${input.tenant}/${input.spaceId}/${input.threadId}@seq-${input.toSeq}`;
+      try {
+        await deps.client.workflow.start("summarizeThreadWorkflow", {
+          taskQueue: deps.farmTaskQueue,
+          workflowId,
+          args: [input],
+        });
+      } catch (e) {
+        if (!(e instanceof WorkflowExecutionAlreadyStartedError)) throw e;
+      }
     },
   };
 }

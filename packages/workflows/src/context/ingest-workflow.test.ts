@@ -10,6 +10,7 @@ import {
   reindexContextWorkflowId,
   type ContextEmbedActivities,
   type ContextIngestActivities,
+  type ContextVisionActivities,
   type IngestSourceResult,
   type ReindexContextResult,
 } from "./ingest-workflow.js";
@@ -37,6 +38,7 @@ describe("context-ingestion: ingestSourceWorkflow & reindexContextWorkflow (Task
     spaceActivities: ContextIngestActivities,
     embedActivities: ContextEmbedActivities,
     fn: (wfQueue: string) => Promise<void>,
+    visionActivities?: ContextVisionActivities,
   ) {
     const wfQueue = `ctx-wf-${randomUUID().slice(0, 8)}`;
     const wfWorker = await Worker.create({
@@ -57,6 +59,18 @@ describe("context-ingestion: ingestSourceWorkflow & reindexContextWorkflow (Task
       taskQueue: toolTaskQueue("embed"),
       activities: embedActivities,
     });
+    if (visionActivities) {
+      const docsWorker = await Worker.create({
+        connection: env.nativeConnection,
+        namespace: env.namespace,
+        taskQueue: toolTaskQueue("docs"),
+        activities: visionActivities,
+      });
+      await wfWorker.runUntil(() =>
+        spaceWorker.runUntil(() => embedWorker.runUntil(() => docsWorker.runUntil(() => fn(wfQueue)))),
+      );
+      return;
+    }
     await wfWorker.runUntil(() => spaceWorker.runUntil(() => embedWorker.runUntil(() => fn(wfQueue))));
   }
 
@@ -399,4 +413,124 @@ describe("context-ingestion: ingestSourceWorkflow & reindexContextWorkflow (Task
     });
     expect(leaked.success).toBe(false);
   });
+
+  it("runs extractVisionBlocks on tools-docs under patched('context-vision-v1') and degrades cleanly when vision is skipped", async () => {
+    const committed: Array<{ sourceId: string; sourceKind: string; modalities: string[] }> = [];
+    let visionCalls = 0;
+
+    const spaceActivities: ContextIngestActivities = {
+      async extractAndChunkSource(input) {
+        return {
+          skipped: false,
+          sha256: input.sha256 ?? "d".repeat(64),
+          versionId: input.versionId ?? "v1",
+          title: input.sourceId.split("/").pop() ?? input.sourceId,
+          chunks: [],
+          needsVision: { kind: "image", mediaType: "image/png" },
+        };
+      },
+      async commitIndexedChunks(input) {
+        committed.push({
+          sourceId: input.sourceId,
+          sourceKind: input.sourceKind,
+          modalities: input.chunks.map((c) => c.modality),
+        });
+        return { chunkCount: input.chunks.length };
+      },
+      async markIndexFailed() {},
+      async deleteIndexedSource() {},
+      async ensureGenerationIndex() {},
+      async listTenantSources() {
+        return [];
+      },
+      async activateGeneration() {
+        return { previousGeneration: 0 };
+      },
+    };
+    const embedActivities: ContextEmbedActivities = {
+      async embedTexts(input) {
+        return {
+          enabled: true,
+          embeddings: input.texts.map((_, i) => basisVec(128, i + 1)),
+          model: "bge-m3",
+          dimensions: 128,
+          generation: 1,
+        };
+      },
+    };
+    const visionActivities: ContextVisionActivities = {
+      async extractVisionBlocks(input) {
+        visionCalls += 1;
+        if (input.sourceId === "inbox/no-vlm.png") {
+          return { status: "skipped", reason: "vision_not_configured", title: "no-vlm.png", chunks: [] };
+        }
+        return {
+          status: "ok",
+          title: "addendum-scan.png",
+          chunks: [
+            {
+              chunkIndex: 0,
+              parentId: "img:r0",
+              modality: "ocr",
+              title: "addendum-scan.png",
+              sectionPath: "Пункт 2",
+              body: "Скидка 7% при предоплате",
+              embeddingInput: "[Контекст: Space | Файл: inbox/addendum-scan.png]\nСкидка 7% при предоплате",
+              anchor: { kind: "image", bbox: [0.1, 0.25, 0.85, 0.45], quote: "Скидка 7%" },
+            },
+          ],
+        };
+      },
+    };
+
+    await withWorkers(
+      spaceActivities,
+      embedActivities,
+      async (wfQueue) => {
+        const resOk = (await env.client.workflow.execute("ingestSourceWorkflow", {
+          workflowId: ingestSourceWorkflowId("acme", "shared:spc_1", "inbox/addendum-scan.png", `v1-${randomUUID().slice(0, 6)}`),
+          taskQueue: wfQueue,
+          args: [
+            {
+              event: "file.upserted",
+              tenant: "acme",
+              scope: "shared:spc_1",
+              sourceKind: "image",
+              sourceId: "inbox/addendum-scan.png",
+              versionId: "v1",
+              sha256: "d".repeat(64),
+              mediaType: "image/png",
+            },
+          ],
+        })) as IngestSourceResult;
+        expect(resOk).toEqual({ status: "ready", chunkCount: 1, generation: 1 });
+
+        const resSkip = (await env.client.workflow.execute("ingestSourceWorkflow", {
+          workflowId: ingestSourceWorkflowId("acme", "shared:spc_1", "inbox/no-vlm.png", `v1-${randomUUID().slice(0, 6)}`),
+          taskQueue: wfQueue,
+          args: [
+            {
+              event: "file.upserted",
+              tenant: "acme",
+              scope: "shared:spc_1",
+              sourceKind: "image",
+              sourceId: "inbox/no-vlm.png",
+              versionId: "v1",
+              sha256: "e".repeat(64),
+              mediaType: "image/png",
+            },
+          ],
+        })) as IngestSourceResult;
+        expect(resSkip.status).toBe("ready");
+        expect(resSkip.chunkCount).toBe(0);
+      },
+      visionActivities,
+    );
+
+    expect(visionCalls).toBe(2);
+    expect(committed).toEqual([
+      { sourceId: "inbox/addendum-scan.png", sourceKind: "image", modalities: ["ocr"] },
+      { sourceId: "inbox/no-vlm.png", sourceKind: "image", modalities: [] },
+    ]);
+  }, 60_000);
 });

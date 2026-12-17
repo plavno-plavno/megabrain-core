@@ -70,9 +70,11 @@ describe("PostgresContextStore integration (PG 17 + pgvector 0.8+)", () => {
     await admin.connect();
     try {
       const fks = await admin.query(
-        `SELECT conname FROM pg_constraint c
+        `SELECT c.conname, fn.nspname AS target_schema FROM pg_constraint c
          JOIN pg_namespace n ON n.oid = c.connamespace
-         WHERE n.nspname = 'mb_context' AND c.contype = 'f'`,
+         JOIN pg_class fc ON fc.oid = c.confrelid
+         JOIN pg_namespace fn ON fn.oid = fc.relnamespace
+         WHERE n.nspname = 'mb_context' AND c.contype = 'f' AND fn.nspname <> 'mb_context'`,
       );
       expect(fks.rowCount).toBe(0);
     } finally {
@@ -317,5 +319,439 @@ describe("PostgresContextStore integration (PG 17 + pgvector 0.8+)", () => {
     } finally {
       await brokenStore.close();
     }
+  });
+
+  it("stores, searches, filters by modality (vision/ocr/summary), reads image bbox anchor, and deletes image/thread sources (Stage 2)", async () => {
+    await store.replaceSourceChunks({
+      tenant: tenantA,
+      scope: "shared:spc_q4",
+      originThreadId: "pricing",
+      sourceKind: "image",
+      sourceId: "inbox/addendum-scan.png",
+      versionId: "v1",
+      sha256: "9".repeat(64),
+      title: "addendum-scan.png",
+      embedModel: "lexical",
+      embedDims: 0,
+      embedGeneration: 0,
+      chunks: [
+        {
+          chunkIndex: 0,
+          parentId: "img:summary",
+          modality: "vision",
+          title: "addendum-scan.png",
+          sectionPath: "Описание изображения",
+          body: "Скан дополнительного соглашения ООО Ромашка с печатью",
+          anchor: { kind: "image", quote: "Скан дополнительного соглашения" },
+        },
+        {
+          chunkIndex: 1,
+          parentId: "img:r0",
+          modality: "ocr",
+          title: "addendum-scan.png",
+          sectionPath: "Пункт 2",
+          body: "Спецскидка 7% при полной предоплате до пятницы",
+          anchor: { kind: "image", bbox: [0.1, 0.25, 0.85, 0.45], quote: "Спецскидка 7%" },
+        },
+      ],
+    });
+
+    await store.replaceSourceChunks({
+      tenant: tenantA,
+      scope: "shared:spc_q4",
+      originThreadId: "pricing",
+      sourceKind: "thread",
+      sourceId: "thread:pricing",
+      versionId: "seq-14",
+      sha256: "8".repeat(64),
+      title: "#pricing",
+      embedModel: "lexical",
+      embedDims: 0,
+      embedGeneration: 0,
+      chunks: [
+        {
+          chunkIndex: 0,
+          parentId: "window:1-14",
+          modality: "summary",
+          title: "#pricing",
+          sectionPath: "#pricing · Решение",
+          body: "Утверждена спецскидка 7% и акцепт CFO по Ромашке",
+          anchor: { kind: "message", threadId: "pricing", messageId: "m-14", seq: 14 },
+        },
+      ],
+    });
+
+    const plan = buildEffectiveContextPlan({ tenant: tenantA, userId: "user:1", spaceId: "shared:spc_q4", threadId: "order-prep" });
+    const ocrHits = await store.search({ plan, query: "Спецскидка", modalities: ["ocr"], limit: 5, mode: "tool" });
+    expect(ocrHits.hits).toHaveLength(1);
+    expect(ocrHits.hits[0]).toMatchObject({
+      sourceKind: "image",
+      filePath: "inbox/addendum-scan.png",
+      modality: "ocr",
+      anchor: { kind: "image", bbox: [0.1, 0.25, 0.85, 0.45] },
+    });
+
+    const summaryHits = await store.search({ plan, query: "Спецскидка", modalities: ["summary"], limit: 5, mode: "tool" });
+    expect(summaryHits.hits).toHaveLength(1);
+    expect(summaryHits.hits[0]).toMatchObject({
+      sourceKind: "thread",
+      modality: "summary",
+      anchor: { kind: "message", threadId: "pricing", messageId: "m-14", seq: 14 },
+    });
+
+    const readRegion = await store.readSourceChunks(tenantA, plan.allowedScopes, "inbox/addendum-scan.png", {
+      anchor: { kind: "image", bbox: [0.15, 0.3, 0.6, 0.4] },
+      expandSiblings: false,
+      limit: 5,
+    });
+    expect(readRegion).toHaveLength(1);
+    expect(readRegion[0]?.modality).toBe("ocr");
+
+    await store.deleteSource(tenantA, "shared:spc_q4", "image", "inbox/addendum-scan.png");
+    const afterDelete = await store.search({ plan, query: "Спецскидка", modalities: ["ocr", "vision"], limit: 5, mode: "tool" });
+    expect(afterDelete.hits).toHaveLength(0);
+  });
+
+  it("enforces FORCE RLS, snapshot v1 retention on v2 update, cyclic nesting, and ACID revoke in PostgreSQL (Stage 3)", async () => {
+    await store.replaceSourceChunks({
+      tenant: tenantA,
+      scope: "shared:spc_s3_a",
+      sourceKind: "file",
+      sourceId: "docs/s3-offer.pdf",
+      versionId: "v1",
+      sha256: "1".repeat(64),
+      title: "s3-offer.pdf",
+      embedModel: "lexical",
+      embedDims: 0,
+      embedGeneration: 0,
+      chunks: [
+        {
+          chunkIndex: 0,
+          parentId: "p1",
+          modality: "text",
+          title: "s3-offer.pdf",
+          sectionPath: "Условия",
+          body: "Оферта альфа-версии один на миллион",
+          anchor: { kind: "pdf", page: 1 },
+        },
+      ],
+    });
+
+    const ctx = await store.createContext(tenantA, {
+      scopeId: "shared:spc_s3_a",
+      name: "Тендер S3",
+      createdBy: "user:1",
+      members: [{ refType: "file", refId: "docs/s3-offer.pdf" }],
+    });
+    const shareSnap = await store.shareContext(tenantA, ctx.id, "shared:spc_s3_a", "user:1", {
+      mode: "snapshot",
+      targetType: "space",
+      targetId: "spc_s3_b",
+    });
+    expect(shareSnap?.snapshotId).toMatch(/^csn_/);
+
+    // Update file to v2 -> v1 must stay pinned (`is_current = false`) for snapshot
+    await store.replaceSourceChunks({
+      tenant: tenantA,
+      scope: "shared:spc_s3_a",
+      sourceKind: "file",
+      sourceId: "docs/s3-offer.pdf",
+      versionId: "v2",
+      sha256: "2".repeat(64),
+      title: "s3-offer.pdf",
+      embedModel: "lexical",
+      embedDims: 0,
+      embedGeneration: 0,
+      chunks: [
+        {
+          chunkIndex: 0,
+          parentId: "p1",
+          modality: "text",
+          title: "s3-offer.pdf",
+          sectionPath: "Условия",
+          body: "Оферта бета-версии два на два миллиона",
+          anchor: { kind: "pdf", page: 1 },
+        },
+      ],
+    });
+
+    const planB = buildEffectiveContextPlan({ tenant: tenantA, userId: "user:2", spaceId: "shared:spc_s3_b" });
+    const snapHit = await store.search({ plan: planB, query: "альфа-версии", limit: 5, mode: "tool" });
+    expect(snapHit.hits).toHaveLength(1);
+    expect(snapHit.hits[0]?.versionId).toBe("v1");
+    expect(snapHit.containsSharedContext).toBe(true);
+
+    const v2InSnap = await store.search({ plan: planB, query: "бета-версии", limit: 5, mode: "tool" });
+    expect(v2InSnap.hits).toHaveLength(0);
+
+    // Cross-tenant RLS isolation
+    const otherTenantContexts = await store.listContexts(tenantB, { scopeId: "shared:spc_s3_a", targets: [] });
+    expect(otherTenantContexts).toHaveLength(0);
+
+    // Instant ACID revoke closes access immediately
+    expect(await store.revokeContextShare(tenantA, ctx.id, shareSnap!.id, "shared:spc_s3_a")).toBe(true);
+    const afterRevoke = await store.search({ plan: planB, query: "альфа-версии", limit: 5, mode: "tool" });
+    expect(afterRevoke.hits).toHaveLength(0);
+  });
+
+  it("enforces FORCE RLS on datasets and db_catalog_entries, supports dataset CRUD/query and allowedConnections filtering (Stage 4)", async () => {
+    const planA = buildEffectiveContextPlan({ tenant: tenantA, userId: "user:1", spaceId: "shared:spc_s4_a" });
+    const planOtherTenant = buildEffectiveContextPlan({ tenant: tenantB, userId: "user:1", spaceId: "shared:spc_s4_a" });
+
+    // 1. Editable PG dataset CRUD + append + query + cross-tenant RLS isolation
+    const ds = await store.createDataset(tenantA, {
+      scope: "shared:spc_s4_a",
+      name: "Продажи S4",
+      description: "Отчёт по регионам",
+      columns: [
+        { name: "region", type: "string" },
+        { name: "amount", type: "number" },
+      ],
+      rows: [
+        { region: "North", amount: 120 },
+        { region: "South", amount: 80 },
+      ],
+      createdBy: "user:1",
+    });
+    expect(ds.rowCount).toBe(2);
+
+    const appended = await store.upsertDatasetRows(tenantA, ds.id, "shared:spc_s4_a", {
+      mode: "append",
+      rows: [{ region: "North", amount: 30 }],
+    });
+    expect(appended?.rowCount).toBe(3);
+
+    const qRes = await store.queryDataset(tenantA, {
+      plan: planA,
+      datasetId: ds.id,
+      groupBy: ["region"],
+      aggregates: [{ fn: "sum", column: "amount", as: "total" }],
+      orderBy: [{ column: "total", direction: "desc" }],
+    });
+    expect(qRes?.rows).toEqual([
+      { region: "North", total: 150 },
+      { region: "South", total: 80 },
+    ]);
+
+    // Cross-tenant RLS blocks tenantB from seeing tenantA's dataset
+    expect(await store.listDatasets(tenantB, planOtherTenant)).toHaveLength(0);
+    expect(await store.getDataset(tenantB, ds.id, planOtherTenant)).toBeNull();
+
+    // 2. DB Semantic Catalog + strict Intersection Law filtering
+    await store.replaceDbCatalogForConnection(tenantA, "mcp:pg_s4_sales", [
+      {
+        connectionId: "mcp:pg_s4_sales",
+        scope: "shared:spc_s4_a",
+        engine: "postgres",
+        title: "S4 Sales DB",
+        schemaName: "public",
+        tableName: "orders",
+        columns: [{ name: "revenue_rub", type: "numeric" }],
+        foreignKeys: [],
+        description: "Orders table",
+        sampleQueries: ["SELECT * FROM public.orders LIMIT 20"],
+        allowedTools: ["pg_s4_sales_sql"],
+      },
+    ]);
+    await store.replaceDbCatalogForConnection(tenantA, "mcp:pg_s4_hr", [
+      {
+        connectionId: "mcp:pg_s4_hr",
+        scope: "company:" + tenantA,
+        engine: "postgres",
+        title: "S4 HR DB",
+        schemaName: "hr",
+        tableName: "salaries",
+        columns: [{ name: "revenue_rub", type: "numeric" }],
+        foreignKeys: [],
+        description: "Confidential salaries",
+        sampleQueries: [],
+        allowedTools: ["pg_s4_hr_sql"],
+      },
+    ]);
+
+    const deniedAll = await store.searchDbCatalog(tenantA, { plan: planA, allowedConnections: [], query: "revenue_rub" });
+    expect(deniedAll.matches).toHaveLength(0);
+
+    const onlySales = await store.searchDbCatalog(tenantA, {
+      plan: planA,
+      allowedConnections: ["mcp:pg_s4_sales"],
+      query: "revenue_rub",
+    });
+    expect(onlySales.matches).toHaveLength(1);
+    expect(onlySales.matches[0]?.connectionId).toBe("mcp:pg_s4_sales");
+
+    const tenantBCat = await store.searchDbCatalog(tenantB, {
+      plan: planOtherTenant,
+      allowedConnections: ["mcp:pg_s4_sales"],
+      query: "revenue_rub",
+    });
+    expect(tenantBCat.matches).toHaveLength(0);
+
+    await store.deleteDbCatalogForConnection(tenantA, "mcp:pg_s4_sales");
+    await store.deleteDbCatalogForConnection(tenantA, "mcp:pg_s4_hr");
+    expect(await store.deleteDataset(tenantA, ds.id, "shared:spc_s4_a")).toBe(true);
+  });
+
+  it("supports Stage 5 curation persistence on reindex, +0.20/-0.30 ranking, confidential filtering, org contexts & metadata-only admin ops (Stage 5)", async () => {
+    const deptNames = new Map<number, string>([[77, "Юридический"]]);
+    const futureIso = new Date(Date.now() + 86_400_000 * 60).toISOString();
+    const pastIso = new Date(Date.now() - 86_400_000 * 10).toISOString();
+
+    await store.replaceSourceChunks({
+      tenant: tenantA,
+      scope: `company:${tenantA}`,
+      sourceKind: "file",
+      sourceId: "docs/s5-verified.md",
+      versionId: "v1",
+      title: "Стандарт S5",
+      embedModel: "lexical",
+      embedDims: 0,
+      embedGeneration: 0,
+      chunks: [
+        {
+          chunkIndex: 0,
+          parentId: "p1",
+          modality: "text",
+          title: "Стандарт S5",
+          sectionPath: "1",
+          body: "Корпоративный регламент комплаенса этап пять",
+          anchor: { kind: "doc", heading: "1" },
+        },
+      ],
+    });
+    await store.replaceSourceChunks({
+      tenant: tenantA,
+      scope: "dept:77",
+      sourceKind: "file",
+      sourceId: "docs/s5-expired.md",
+      versionId: "v1",
+      title: "Устаревший регламент S5",
+      embedModel: "lexical",
+      embedDims: 0,
+      embedGeneration: 0,
+      chunks: [
+        {
+          chunkIndex: 0,
+          parentId: "p1",
+          modality: "text",
+          title: "Устаревший регламент S5",
+          sectionPath: "1",
+          body: "Корпоративный регламент комплаенса этап пять",
+          anchor: { kind: "doc", heading: "1" },
+        },
+      ],
+    });
+    await store.replaceSourceChunks({
+      tenant: tenantA,
+      scope: "dept:77",
+      sourceKind: "file",
+      sourceId: "docs/s5-secret.md",
+      versionId: "v1",
+      title: "Секретный комплаенс S5",
+      embedModel: "lexical",
+      embedDims: 0,
+      embedGeneration: 0,
+      chunks: [
+        {
+          chunkIndex: 0,
+          parentId: "p1",
+          modality: "text",
+          title: "Секретный комплаенс S5",
+          sectionPath: "1",
+          body: "Корпоративный регламент комплаенса этап пять секрет",
+          anchor: { kind: "doc", heading: "1" },
+        },
+      ],
+    });
+
+    await store.curateSource(tenantA, {
+      scope: `company:${tenantA}`,
+      sourceKind: "file",
+      sourceId: "docs/s5-verified.md",
+      verified: true,
+      expiresAt: futureIso,
+    });
+    await store.curateSource(tenantA, {
+      scope: "dept:77",
+      sourceKind: "file",
+      sourceId: "docs/s5-expired.md",
+      verified: true,
+      expiresAt: pastIso,
+    });
+    await store.curateSource(tenantA, {
+      scope: "dept:77",
+      sourceKind: "file",
+      sourceId: "docs/s5-secret.md",
+      sensitivity: "confidential",
+    });
+
+    // Reindex preserves curation
+    await store.replaceSourceChunks({
+      tenant: tenantA,
+      scope: `company:${tenantA}`,
+      sourceKind: "file",
+      sourceId: "docs/s5-verified.md",
+      versionId: "v2",
+      title: "Стандарт S5 v2",
+      embedModel: "lexical",
+      embedDims: 0,
+      embedGeneration: 0,
+      chunks: [
+        {
+          chunkIndex: 0,
+          parentId: "p1",
+          modality: "text",
+          title: "Стандарт S5 v2",
+          sectionPath: "1",
+          body: "Корпоративный регламент комплаенса этап пять",
+          anchor: { kind: "doc", heading: "1" },
+        },
+      ],
+    });
+    const status = await store.getSourceStatus(tenantA, `company:${tenantA}`, "file", "docs/s5-verified.md");
+    expect(status?.verified).toBe(true);
+    expect(status?.expiresAt).toBeTruthy();
+
+    const planNormal = buildEffectiveContextPlan({
+      tenant: tenantA,
+      userId: "user:1",
+      spaceId: "shared:spc_s5",
+      deptAncestors: [77],
+    });
+    const resNormal = await store.search({
+      plan: planNormal,
+      query: "регламент комплаенса этап пять",
+      limit: 10,
+      mode: "tool",
+      departmentNames: deptNames,
+    });
+    expect(resNormal.hits[0]?.sourceId).toBe("docs/s5-verified.md");
+    expect(resNormal.hits[0]?.verified).toBe(true);
+    const expHit = resNormal.hits.find((h) => h.sourceId === "docs/s5-expired.md");
+    expect(expHit?.expired).toBe(true);
+    expect(expHit?.verified).toBe(false);
+
+    const planSafe = buildEffectiveContextPlan({
+      tenant: tenantA,
+      userId: "user:1",
+      spaceId: "shared:spc_s5",
+      deptAncestors: [77],
+      excludeConfidential: true,
+    });
+    const resSafe = await store.search({
+      plan: planSafe,
+      query: "комплаенса секрет",
+      limit: 10,
+      mode: "tool",
+    });
+    expect(resSafe.hits.some((h) => h.sourceId === "docs/s5-secret.md")).toBe(false);
+
+    const orgCtx = await store.createOrgContext(
+      tenantA,
+      { level: "department", departmentId: 77, name: "Юрбаза S5", verified: true, createdBy: "curator:1" },
+      deptNames,
+    );
+    expect(orgCtx.departmentName).toBe("Юридический");
+    expect(await store.listTenantContexts(tenantB)).toHaveLength(0);
   });
 });

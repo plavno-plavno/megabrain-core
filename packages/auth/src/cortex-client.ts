@@ -4,16 +4,20 @@ import {
   AvailableAgents,
   CORTEX_INTERNAL_PREFIX,
   CortexError,
+  DEFAULT_TENANT_CONTEXT_POLICY,
   PermissionsResponse,
   ReportUsageResponse,
   TokenResponse,
   UserContacts,
   MailboxToken,
   PhoneVerification,
+  InternalDepartmentsResponse,
   InternalEmbeddingConfig,
+  InternalRerankerConfig,
   InternalSpaceInfo,
   InternalSpaceMember,
   InternalUserSpaces,
+  TenantContextPolicy,
   type AuthorizeRunRequest,
   type CortexErrorCode,
   type QuotaExceededDetail,
@@ -131,6 +135,51 @@ export class CortexClient {
           generation: 0,
           batchSize: 32,
         };
+      }
+      throw e;
+    }
+  }
+
+  /**
+   * Fetches optional reranker model configuration (`GET /internal/v1/llm-connections/reranker`).
+   * Older Cortex installations without the endpoint return 404 → treated as `{ enabled: false }`.
+   */
+  async getRerankerConfig(): Promise<InternalRerankerConfig> {
+    try {
+      return await this.call("GET", "/llm-connections/reranker", InternalRerankerConfig);
+    } catch (e) {
+      if (e instanceof CortexRefusedError && e.status === 404) {
+        return { enabled: false, topN: 25 };
+      }
+      throw e;
+    }
+  }
+
+  /**
+   * Fetches active department metadata (`GET /internal/v1/departments`) for human-readable context chip labels.
+   * Older Cortex installations without the endpoint return 404 → treated as empty list.
+   */
+  async listDepartments(): Promise<InternalDepartmentsResponse> {
+    try {
+      return await this.call("GET", "/departments", InternalDepartmentsResponse);
+    } catch (e) {
+      if (e instanceof CortexRefusedError && e.status === 404) {
+        return { departments: [] };
+      }
+      throw e;
+    }
+  }
+
+  /**
+   * Fetches tenant context governance policy (`GET /internal/v1/policy/context`).
+   * Older Cortex installations without the endpoint return 404 → safe defaults.
+   */
+  async getContextPolicy(): Promise<TenantContextPolicy> {
+    try {
+      return await this.call("GET", "/policy/context", TenantContextPolicy);
+    } catch (e) {
+      if (e instanceof CortexRefusedError && e.status === 404) {
+        return { ...DEFAULT_TENANT_CONTEXT_POLICY };
       }
       throw e;
     }

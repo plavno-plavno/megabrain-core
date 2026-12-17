@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { ArtifactCard } from "@megabrain/contracts";
 import type { PageKind } from "@megabrain/page-skills";
-import ExcelJS from "exceljs";
+import { parseCsvRows, parseXlsxBytes } from "@megabrain/space";
 import { z } from "zod";
 import type { BlobStore } from "../../blob/store.js";
 import type { SpaceClient } from "../space.js";
@@ -156,77 +156,6 @@ function safeDataFilename(raw: string, fallbackIdx: number): string {
     .replace(/^-+|-+$/g, "")
     .slice(0, 60);
   return base || `dataset-${fallbackIdx + 1}`;
-}
-
-function parseCsvRows(text: string): { columns: string[]; rows: Record<string, string>[] } {
-  const lines: string[][] = [];
-  let row: string[] = [];
-  let cell = "";
-  let inQuotes = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i]!;
-    if (inQuotes) {
-      if (ch === '"' && text[i + 1] === '"') {
-        cell += '"';
-        i += 1;
-      } else if (ch === '"') {
-        inQuotes = false;
-      } else {
-        cell += ch;
-      }
-    } else if (ch === '"') {
-      inQuotes = true;
-    } else if (ch === ",") {
-      row.push(cell);
-      cell = "";
-    } else if (ch === "\n" || ch === "\r") {
-      if (ch === "\r" && text[i + 1] === "\n") i += 1;
-      row.push(cell);
-      if (row.some((c) => c.trim().length > 0)) lines.push(row);
-      row = [];
-      cell = "";
-    } else {
-      cell += ch;
-    }
-  }
-  row.push(cell);
-  if (row.some((c) => c.trim().length > 0)) lines.push(row);
-  if (lines.length === 0) return { columns: [], rows: [] };
-  const headers = lines[0]!.map((h, i) => h.trim() || `col_${i + 1}`);
-  const rows = lines.slice(1).map((vals) => {
-    const rec: Record<string, string> = {};
-    headers.forEach((h, idx) => {
-      rec[h] = (vals[idx] ?? "").trim();
-    });
-    return rec;
-  });
-  return { columns: headers, rows };
-}
-
-async function parseXlsxBytes(bytes: Uint8Array): Promise<Record<string, { columns: string[]; rows: Record<string, unknown>[] }>> {
-  const wb = new ExcelJS.Workbook();
-  const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-  await wb.xlsx.load(ab);
-  const sheets: Record<string, { columns: string[]; rows: Record<string, unknown>[] }> = {};
-  wb.eachSheet((ws) => {
-    const columns: string[] = [];
-    const rows: Record<string, unknown>[] = [];
-    ws.eachRow((r, rowNumber) => {
-      const vals = (r.values as unknown[]).slice(1);
-      if (rowNumber === 1) {
-        vals.forEach((v, i) => columns.push(String(v ?? "").trim() || `col_${i + 1}`));
-        return;
-      }
-      const rec: Record<string, unknown> = {};
-      columns.forEach((col, i) => {
-        const cellVal = vals[i];
-        rec[col] = cellVal && typeof cellVal === "object" && "result" in cellVal ? (cellVal as { result: unknown }).result : cellVal ?? null;
-      });
-      rows.push(rec);
-    });
-    sheets[ws.name] = { columns, rows };
-  });
-  return sheets;
 }
 
 function isPngBytes(buf: Uint8Array): boolean {

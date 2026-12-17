@@ -121,6 +121,7 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
     const iat = now();
     const exp = iat + config.capabilityTtlSec;
     const inline = tools.length <= config.toolsHashThreshold;
+    const hasExternalTools = tools.some((t) => t.risk === "external");
     const quotaCheck = quotas.check(run.userId, spec.model);
     const token = await signToken(key, {
       iss: config.issuer,
@@ -133,6 +134,8 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
       run_id: run.runId,
       agent: { id: run.agentId, version: run.version },
       ...(inline ? { tools } : { tools_hash: toolsHash(tools) }),
+      has_external_tools: hasExternalTools,
+      context_policy: config.contextPolicy,
       limits: spec.limits,
       pv: state.pv,
       ...(run.spaceId && spaceRole ? { space_id: `shared:${run.spaceId}`, space_role: spaceRole } : {}),
@@ -251,7 +254,10 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
 
       api.get("/llm-connections/engines", async () => config.harnessEngines);
       api.get("/llm-connections/embedding", async () => config.embeddingConfig);
+      api.get("/llm-connections/reranker", async () => config.rerankerConfig);
       api.get("/llm-connections", async () => ({ connections: config.llmConnections }));
+      api.get("/departments", async () => ({ departments: config.departments }));
+      api.get("/policy/context", async () => ({ contextPolicy: config.contextPolicy }));
 
       api.get<{ Params: { connectionId: string } }>("/connections/:connectionId", async (req, reply) => {
         const c = config.connections[req.params.connectionId];
@@ -295,6 +301,8 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
           space_id: `shared:${req.params.spaceId}`,
           space_role: role,
           pv: state.pv,
+          ...(user.deptAncestors?.length ? { dept_ancestors: user.deptAncestors } : {}),
+          context_policy: config.contextPolicy,
         });
         return { spaceId: req.params.spaceId, userId: req.params.userId, role, spaceToken };
       });
@@ -453,6 +461,7 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
       roles: user.roles,
       pv: state.pv,
       sid: randomUUID(),
+      ...(user.deptAncestors?.length ? { dept_ancestors: user.deptAncestors } : {}),
       ...(body.data.deviceId ? { device_id: body.data.deviceId } : {}),
     });
     return { token, expiresAt: new Date(exp * 1000).toISOString() };
@@ -495,6 +504,9 @@ export function buildStubServer(deps: StubDeps): { app: FastifyInstance; state: 
       case "user.roles_changed":
       case "device.revoked":
       case "space.roster_changed":
+      case "llm.reranker_model_changed":
+      case "policy.context_updated":
+      case "user.department_changed":
         break;
       case "space.member_removed": {
         const sp = config.spaces[event.spaceId];

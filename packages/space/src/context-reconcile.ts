@@ -3,6 +3,7 @@
  * (concept §5.2 — recovers from any missed events or Split-DB outages).
  */
 import type pg from "pg";
+import { sourceKindForSpaceFile } from "@megabrain/contracts";
 import type { ContextStore } from "./context-store.js";
 
 export interface ReconcileFileRow {
@@ -36,8 +37,9 @@ export async function reconcileSpaceContext(tenant: string, deps: ReconcileDeps)
   for (const f of active) {
     if (f.path.startsWith(".derived/")) continue;
     scopes.add(f.scope);
-    activeKeys.add(`${f.scope}\0${f.path}`);
-    const existing = await deps.contextStore.getSourceStatus(tenant, f.scope, "file", f.path);
+    const kind = sourceKindForSpaceFile(f.path, f.mediaType);
+    activeKeys.add(`${f.scope}\0${kind}\0${f.path}`);
+    const existing = await deps.contextStore.getSourceStatus(tenant, f.scope, kind, f.path);
     if (!existing || existing.status === "deleted" || existing.sha256 !== f.sha256) {
       await deps.enqueueIngest(f);
       enqueued += 1;
@@ -47,9 +49,9 @@ export async function reconcileSpaceContext(tenant: string, deps: ReconcileDeps)
   let deletedOrphans = 0;
   const indexed = await deps.contextStore.listReadySourcesForReindex(tenant, 1000, 0);
   for (const src of indexed) {
-    if (src.sourceKind !== "file") continue;
-    if (!activeKeys.has(`${src.scope}\0${src.sourceId}`)) {
-      await deps.contextStore.deleteSource(tenant, src.scope, "file", src.sourceId);
+    if (src.sourceKind !== "file" && src.sourceKind !== "image") continue;
+    if (!activeKeys.has(`${src.scope}\0${src.sourceKind}\0${src.sourceId}`)) {
+      await deps.contextStore.deleteSource(tenant, src.scope, src.sourceKind, src.sourceId);
       deletedOrphans += 1;
     }
   }

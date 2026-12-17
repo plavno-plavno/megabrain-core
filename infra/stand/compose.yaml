@@ -37,6 +37,45 @@ services:
     volumes:
       - context-db-data:/var/lib/postgresql/data
       - ./postgres/context-init.sql:/docker-entrypoint-initdb.d/10-context.sql:ro
+      - ./postgres/context-ro-role.sql:/docker-entrypoint-initdb.d/20-context-ro-role.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U temporal"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+
+  # Optional read-only Context DB endpoint example (`space-context-stage-5`, MB_CONTEXT_DB_READ_URL).
+  # Run: docker compose --env-file .env -f compose.yaml --profile context-db-ro up -d
+  context-db-ro:
+    profiles: ["context-db-ro"]
+    image: ${CONTEXT_DB_IMAGE:-pgvector/pgvector:pg17}
+    environment:
+      POSTGRES_USER: temporal
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports: ["127.0.0.1:${CONTEXT_DB_RO_PORT:-15435}:5432"]
+    volumes:
+      - context-db-ro-data:/var/lib/postgresql/data
+      - ./postgres/context-init.sql:/docker-entrypoint-initdb.d/10-context.sql:ro
+      - ./postgres/context-ro-role.sql:/docker-entrypoint-initdb.d/20-context-ro-role.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U temporal"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+
+  # Optional pgvectorscale (StreamingDiskANN) scale profile (`space-context-stage-5`, MB_CONTEXT_INDEX_PROFILE=diskann).
+  # Run: docker compose --env-file .env -f compose.yaml --profile context-db-scale up -d
+  context-db-scale:
+    profiles: ["context-db-scale"]
+    image: ${CONTEXT_DB_SCALE_IMAGE:-timescale/timescaledb-ha:pg17}
+    environment:
+      POSTGRES_USER: temporal
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports: ["127.0.0.1:${CONTEXT_DB_SCALE_PORT:-15436}:5432"]
+    volumes:
+      - context-db-scale-data:/home/postgres/pgdata/data
+      - ./postgres/context-init.sql:/docker-entrypoint-initdb.d/10-context.sql:ro
+      - ./postgres/context-ro-role.sql:/docker-entrypoint-initdb.d/20-context-ro-role.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U temporal"]
       interval: 3s
@@ -288,6 +327,8 @@ services:
 volumes:
   postgres-data:
   context-db-data:
+  context-db-ro-data:
+  context-db-scale-data:
   directory-data:
   demo-db-data:
   demo-hr-data:

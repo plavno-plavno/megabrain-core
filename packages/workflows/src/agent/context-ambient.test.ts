@@ -90,6 +90,189 @@ describe("context-ambient unit helpers (Tasks 4.2 & 4.3)", () => {
     expect(summarizeToolCall("context.search@1", { query: "условия оплаты" })).toBe("Ищет в документах: «условия оплаты»");
     expect(summarizeToolCall("context.read@1", { sourceId: "inbox/contract.pdf" })).toBe("Читает фрагмент contract.pdf");
     expect(summarizeToolCall("context.list@1", {})).toBe("Просматривает доступные документы");
+    expect(summarizeToolCall("context.query@1", { sourceType: "file", path: "docs/sales.xlsx" })).toBe("Анализирует таблицу sales.xlsx");
+    expect(summarizeToolCall("context.query@1", { sourceType: "db", query: "выручка" })).toBe("Ищет таблицы БД: «выручка»");
+  });
+
+  it("formats image bbox/page and thread summary message anchors and preserves filePath in CitationRef (Stage 2)", () => {
+    const stage2Hits: ContextSearchHit[] = [
+      {
+        chunkId: 201,
+        citationId: "S1",
+        sourceKind: "image",
+        sourceId: "inbox/addendum-scan.png",
+        scope: "shared:spc_q4",
+        spaceId: "spc_q4",
+        filePath: "inbox/addendum-scan.png",
+        modality: "ocr",
+        title: "addendum-scan.png",
+        sectionPath: "Пункт 2",
+        snippet: "Скидка 7% при полной предоплате",
+        anchor: { kind: "image", bbox: [0.1, 0.25, 0.85, 0.45], quote: "Скидка 7%" },
+        score: 0.92,
+        verified: false,
+        untrusted: true,
+      },
+      {
+        chunkId: 202,
+        citationId: "S2",
+        sourceKind: "thread",
+        sourceId: "thread:pricing",
+        scope: "shared:spc_q4",
+        spaceId: "spc_q4",
+        originThreadId: "pricing",
+        modality: "summary",
+        title: "#pricing",
+        sectionPath: "#pricing · Решение",
+        snippet: "CFO утвердил скидку 7% при предоплате до пятницы.",
+        anchor: { kind: "message", threadId: "pricing", messageId: "m-14", seq: 14 },
+        score: 0.89,
+        verified: false,
+        untrusted: true,
+      },
+    ];
+
+    const ambient = formatAmbientSnippetsBlock(stage2Hits);
+    expect(ambient).toContain("Область на изображении");
+    expect(ambient).toContain("Тред pricing · #14");
+    expect(ambient).toContain('<context_snippets untrusted="true">');
+
+    const built = buildCitationsFromAnswer("На скане указана скидка 7% [S1], утверждённая в треде [S2].", stage2Hits);
+    expect(built.text).toBe("На скане указана скидка 7% [1], утверждённая в треде [2].");
+    expect(built.citations[0]).toMatchObject({
+      index: 1,
+      filePath: "inbox/addendum-scan.png",
+      sourceId: "inbox/addendum-scan.png",
+      anchor: { kind: "image", bbox: [0.1, 0.25, 0.85, 0.45], quote: "Скидка 7%" },
+    });
+    expect(built.citations[1]).toMatchObject({
+      index: 2,
+      sourceId: "thread:pricing",
+      spaceId: "spc_q4",
+      anchor: { kind: "message", threadId: "pricing", messageId: "m-14", seq: 14 },
+    });
+  });
+
+  it("formats and preserves Stage 4 table (with rowStart/rowEnd) and db citation anchors", () => {
+    const stage4Hits: ContextSearchHit[] = [
+      {
+        chunkId: 301,
+        citationId: "S1",
+        sourceKind: "table",
+        sourceId: "docs/sales.xlsx",
+        filePath: "docs/sales.xlsx",
+        scope: "shared:spc_q4",
+        spaceId: "spc_q4",
+        modality: "table_schema",
+        title: "sales.xlsx",
+        sectionPath: "Лист «Продажи»",
+        snippet: "Лист «Продажи»: колонки Region, Amount",
+        anchor: { kind: "table", sheet: "Продажи", rowStart: 2, rowEnd: 5, col: "Amount" },
+        score: 0.94,
+        verified: false,
+        untrusted: true,
+      },
+      {
+        chunkId: 302,
+        citationId: "S2",
+        sourceKind: "connection",
+        sourceId: "mcp:pg_sales/public.orders",
+        scope: "shared:spc_q4",
+        spaceId: "spc_q4",
+        modality: "db_catalog",
+        title: "Sales DB — orders",
+        sectionPath: "public.orders",
+        snippet: "Таблица orders (id, revenue_rub)",
+        anchor: { kind: "db", connectionId: "mcp:pg_sales", table: "orders" },
+        score: 0.89,
+        verified: false,
+        untrusted: true,
+      },
+    ];
+    const block = formatAmbientSnippetsBlock(stage4Hits);
+    expect(block).toContain("Лист Продажи, стр. 2–5");
+    expect(block).toContain("БД mcp:pg_sales.orders");
+
+    const built = buildCitationsFromAnswer("Выручка по таблице [S1] совпадает с БД [S2].", stage4Hits);
+    expect(built.text).toBe("Выручка по таблице [1] совпадает с БД [2].");
+    expect(built.citations[0]).toMatchObject({
+      index: 1,
+      filePath: "docs/sales.xlsx",
+      anchor: { kind: "table", sheet: "Продажи", rowStart: 2, rowEnd: 5, col: "Amount" },
+    });
+    expect(built.citations[1]).toMatchObject({
+      index: 2,
+      sourceId: "mcp:pg_sales/public.orders",
+      anchor: { kind: "db", connectionId: "mcp:pg_sales", table: "orders" },
+    });
+  });
+
+  it("includes [Verified]/[Устарело] tags in ambient snippets and propagates Stage 5 metadata to CitationRef", () => {
+    const stage5Hits: ContextSearchHit[] = [
+      {
+        chunkId: 401,
+        citationId: "S1",
+        sourceKind: "file",
+        sourceId: "docs/corp-handbook.pdf",
+        filePath: "docs/corp-handbook.pdf",
+        scope: "company:acme",
+        level: "company",
+        modality: "text",
+        title: "Справочник сотрудника",
+        sectionPath: "Отпуска",
+        snippet: "Ежегодный оплачиваемый отпуск составляет 28 дней.",
+        anchor: { kind: "pdf", page: 3 },
+        score: 0.99,
+        verified: true,
+        sensitivity: "internal",
+        expiresAt: "2028-01-01T00:00:00.000Z",
+        untrusted: true,
+      },
+      {
+        chunkId: 402,
+        citationId: "S2",
+        sourceKind: "file",
+        sourceId: "docs/old-travel.pdf",
+        filePath: "docs/old-travel.pdf",
+        scope: "dept:10",
+        level: "department",
+        departmentName: "Финансы",
+        modality: "text",
+        title: "Архивный регламент 2021",
+        sectionPath: "Суточные",
+        snippet: "Старая норма 700 рублей.",
+        anchor: { kind: "pdf", page: 1 },
+        score: 0.45,
+        verified: false,
+        sensitivity: "confidential",
+        expiresAt: "2022-01-01T00:00:00.000Z",
+        expired: true,
+        untrusted: true,
+      },
+    ];
+    const block = formatAmbientSnippetsBlock(stage5Hits);
+    expect(block).toContain("[S1] [Verified]");
+    expect(block).toContain("Компания");
+    expect(block).toContain("[S2] [Устарело]");
+    expect(block).toContain("Департамент: Финансы");
+
+    const built = buildCitationsFromAnswer("Отпуск 28 дней [S1], а старая норма устарела [S2].", stage5Hits);
+    expect(built.citations[0]).toMatchObject({
+      index: 1,
+      verified: true,
+      level: "company",
+      sensitivity: "internal",
+      expiresAt: "2028-01-01T00:00:00.000Z",
+    });
+    expect(built.citations[1]).toMatchObject({
+      index: 2,
+      verified: false,
+      level: "department",
+      departmentName: "Финансы",
+      sensitivity: "confidential",
+      expired: true,
+      expiresAt: "2022-01-01T00:00:00.000Z",
+    });
   });
 });
 

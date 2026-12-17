@@ -1,6 +1,8 @@
-import { isCancellation, proxyActivities } from "@temporalio/workflow";
+import { isCancellation, patched, proxyActivities } from "@temporalio/workflow";
 import type { ContextAnchor, ContextModality, ContextSourceKind } from "@megabrain/contracts";
 import { QUEUE_ACTIVITY_OPTIONS, toolTaskQueue } from "../agent/dispatch.js";
+
+const CONTEXT_VISION_PATCH = "context-vision-v1";
 
 /** Deterministic workflow ID for single-source ingestion (`space-context-stage-1`, design §3). */
 export function ingestSourceWorkflowId(tenant: string, scope: string, sourceId: string, versionId: string): string {
@@ -61,6 +63,13 @@ export interface ExtractedChunkPayload {
   readonly anchor: ContextAnchor;
 }
 
+export interface NeedsVisionExtraction {
+  readonly kind: "image" | "scanned-pdf";
+  readonly mediaType: string;
+  readonly pages?: readonly number[];
+  readonly totalPages?: number;
+}
+
 export interface ContextIngestActivities {
   extractAndChunkSource(input: {
     tenant: string;
@@ -81,6 +90,7 @@ export interface ContextIngestActivities {
     title: string;
     originThreadId?: string;
     chunks: ExtractedChunkPayload[];
+    needsVision?: NeedsVisionExtraction;
   }>;
 
   commitIndexedChunks(input: {
@@ -158,6 +168,26 @@ export interface ContextEmbedActivities {
   }>;
 }
 
+export interface ContextVisionActivities {
+  extractVisionBlocks(input: {
+    tenant: string;
+    scope: string;
+    sourceKind: ContextSourceKind;
+    sourceId: string;
+    versionId: string;
+    sha256: string;
+    mediaType: string;
+    kind: "image" | "scanned-pdf";
+    pages?: readonly number[];
+    totalPages?: number;
+  }): Promise<{
+    status: "ok" | "skipped";
+    reason?: string;
+    title: string;
+    chunks: ExtractedChunkPayload[];
+  }>;
+}
+
 const spaceIngest = proxyActivities<ContextIngestActivities>({
   ...QUEUE_ACTIVITY_OPTIONS.space,
   startToCloseTimeout: "3 minutes",
@@ -167,6 +197,11 @@ const spaceIngest = proxyActivities<ContextIngestActivities>({
 const embedActs = proxyActivities<ContextEmbedActivities>({
   ...QUEUE_ACTIVITY_OPTIONS.embed,
   taskQueue: toolTaskQueue("embed"),
+});
+
+const docsVision = proxyActivities<ContextVisionActivities>({
+  ...QUEUE_ACTIVITY_OPTIONS.docs,
+  taskQueue: toolTaskQueue("docs"),
 });
 
 /**
@@ -202,9 +237,30 @@ export async function ingestSourceWorkflow(input: IngestSourceInput): Promise<In
       return { status: "skipped", chunkCount: 0 };
     }
 
+    let finalChunks = extracted.chunks;
+    let finalTitle = extracted.title;
+    if (extracted.needsVision && patched(CONTEXT_VISION_PATCH)) {
+      const visionRes = await docsVision.extractVisionBlocks({
+        tenant: input.tenant,
+        scope: input.scope,
+        sourceKind: input.sourceKind,
+        sourceId: input.sourceId,
+        versionId: extracted.versionId,
+        sha256: extracted.sha256,
+        mediaType: extracted.needsVision.mediaType,
+        kind: extracted.needsVision.kind,
+        ...(extracted.needsVision.pages ? { pages: extracted.needsVision.pages } : {}),
+        ...(extracted.needsVision.totalPages !== undefined ? { totalPages: extracted.needsVision.totalPages } : {}),
+      });
+      if (visionRes.status === "ok" && visionRes.chunks.length > 0) {
+        finalChunks = visionRes.chunks;
+        if (visionRes.title) finalTitle = visionRes.title;
+      }
+    }
+
     const embedRes =
-      extracted.chunks.length > 0
-        ? await embedActs.embedTexts({ texts: extracted.chunks.map((c) => c.embeddingInput) })
+      finalChunks.length > 0
+        ? await embedActs.embedTexts({ texts: finalChunks.map((c) => c.embeddingInput) })
         : { enabled: false, embeddings: [] as number[][], model: "lexical", dimensions: 0, generation: input.targetGeneration ?? 0 };
 
     const effectiveGeneration = input.targetGeneration ?? (embedRes.enabled ? Math.max(1, embedRes.generation) : 0);
@@ -223,12 +279,12 @@ export async function ingestSourceWorkflow(input: IngestSourceInput): Promise<In
       sourceId: input.sourceId,
       versionId: extracted.versionId,
       sha256: extracted.sha256,
-      title: extracted.title,
+      title: finalTitle,
       embedModel: effectiveModel,
       embedDims: effectiveDims,
       embedGeneration: effectiveGeneration,
       replaceOtherGenerations: input.replaceOtherGenerations ?? true,
-      chunks: extracted.chunks.map((ch, idx) => ({
+      chunks: finalChunks.map((ch, idx) => ({
         chunkIndex: ch.chunkIndex,
         parentId: ch.parentId,
         modality: ch.modality,

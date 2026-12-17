@@ -136,7 +136,7 @@ export function chunkBlocksDocument(doc: ContextBlocksDocument, opts: ChunkDocum
       chunks.push({
         chunkIndex: chunks.length,
         parentId: block.parentId,
-        modality,
+        modality: block.modality ?? modality,
         title: opts.title,
         sectionPath: block.sectionPath,
         body,

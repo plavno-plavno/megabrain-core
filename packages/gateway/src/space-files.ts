@@ -1,4 +1,18 @@
-import type { ContextBlocksResponse, FileEncoding, SpaceFile } from "@megabrain/contracts";
+import type {
+  ActiveContextsResponse,
+  ContextBlocksResponse,
+  ContextMember,
+  ContextMemberInput,
+  ContextMemberRefType,
+  ContextShareMode,
+  ContextShareRecord,
+  ContextShareTargetType,
+  ContextTablePreviewResponse,
+  FileEncoding,
+  NamedContextDetail,
+  NamedContextSummary,
+  SpaceFile,
+} from "@megabrain/contracts";
 
 /** File operation error with a protocol code (`not_found`, `forbidden`, …) — sent to the client in `error`. */
 export class FilesError extends Error {
@@ -41,9 +55,64 @@ export interface FilesPort {
     req: { path: string; content: string; encoding?: FileEncoding; mediaType?: string; spaceId?: string; expectedSha256?: string; originThreadId?: string },
   ): Promise<SpaceFile>;
   /** Read extracted structural blocks (e.g. per-page PDF text) for anchored inline preview. */
-  readBlocks?(tenant: string, userId: string, req: { path: string; spaceId?: string }): Promise<ContextBlocksResponse>;
+  readBlocks?(
+    tenant: string,
+    userId: string,
+    req: { path: string; spaceId?: string; sourceScope?: string; versionId?: string; threadId?: string; conversationId?: string },
+  ): Promise<ContextBlocksResponse>;
+  /** Read tabular preview (sheets/columns/rows <= 500/sheet) for inline TablePreviewPane (`space-context-stage-4`). */
+  readTable?(
+    tenant: string,
+    userId: string,
+    req: { path: string; spaceId?: string; sourceScope?: string; versionId?: string; threadId?: string; conversationId?: string },
+  ): Promise<ContextTablePreviewResponse>;
   /** Pin or unpin an artifact in the space. */
   pinArtifact?(tenant: string, userId: string, req: { spaceId: string; artifactId: string; pinned: boolean; tags?: string[] }): Promise<PinArtifactResult>;
+  // Stage 3: Named Contexts & Live/Snapshot Sharing
+  listContexts?(tenant: string, userId: string, req: { spaceId?: string; includeShared?: boolean }): Promise<NamedContextSummary[]>;
+  activeContexts?(
+    tenant: string,
+    userId: string,
+    req: { spaceId?: string; threadId?: string; conversationId?: string },
+  ): Promise<ActiveContextsResponse>;
+  getContext?(
+    tenant: string,
+    userId: string,
+    req: { contextId: string; spaceId?: string; threadId?: string; conversationId?: string },
+  ): Promise<NamedContextDetail>;
+  createContext?(
+    tenant: string,
+    userId: string,
+    req: { spaceId?: string; name: string; description?: string; threadId?: string; members?: ContextMemberInput[] },
+  ): Promise<NamedContextDetail>;
+  updateContext?(
+    tenant: string,
+    userId: string,
+    req: { contextId: string; spaceId?: string; name?: string; description?: string; archive?: boolean },
+  ): Promise<NamedContextSummary>;
+  addContextMembers?(
+    tenant: string,
+    userId: string,
+    req: { contextId: string; spaceId?: string; members: ContextMemberInput[] },
+  ): Promise<ContextMember[]>;
+  removeContextMember?(
+    tenant: string,
+    userId: string,
+    req: { contextId: string; spaceId?: string; refType: ContextMemberRefType; refScope: string; refId: string },
+  ): Promise<ContextMember[]>;
+  shareContext?(
+    tenant: string,
+    userId: string,
+    req: {
+      contextId: string;
+      spaceId?: string;
+      mode: ContextShareMode;
+      targetType: ContextShareTargetType;
+      targetId: string;
+      expiresAt?: string;
+    },
+  ): Promise<ContextShareRecord>;
+  revokeContextShare?(tenant: string, userId: string, req: { contextId: string; shareId: string; spaceId?: string }): Promise<void>;
 }
 
 /** Sections visible to the user; `.derived/` is internal. */
@@ -200,11 +269,52 @@ export class SpaceFiles implements FilesPort {
     return toSpaceFile(e);
   }
 
-  async readBlocks(tenant: string, userId: string, req: { path: string; spaceId?: string }): Promise<ContextBlocksResponse> {
+  async readBlocks(
+    tenant: string,
+    userId: string,
+    req: { path: string; spaceId?: string; sourceScope?: string; versionId?: string; threadId?: string; conversationId?: string },
+  ): Promise<ContextBlocksResponse> {
     if (!USER_SECTIONS.some((s) => req.path.startsWith(s))) {
       throw new FilesError("not_found", "file not found");
     }
-    return this.call<ContextBlocksResponse>(tenant, userId, "POST", "/v1/context/blocks", { path: req.path }, req.spaceId);
+    return this.call<ContextBlocksResponse>(
+      tenant,
+      userId,
+      "POST",
+      "/v1/context/blocks",
+      {
+        path: req.path,
+        ...(req.sourceScope ? { sourceScope: req.sourceScope } : {}),
+        ...(req.versionId ? { versionId: req.versionId } : {}),
+        ...(req.threadId ? { threadId: req.threadId } : {}),
+        ...(req.conversationId ? { conversationId: req.conversationId } : {}),
+      },
+      req.spaceId,
+    );
+  }
+
+  async readTable(
+    tenant: string,
+    userId: string,
+    req: { path: string; spaceId?: string; sourceScope?: string; versionId?: string; threadId?: string; conversationId?: string },
+  ): Promise<ContextTablePreviewResponse> {
+    if (!USER_SECTIONS.some((s) => req.path.startsWith(s))) {
+      throw new FilesError("not_found", "file not found");
+    }
+    return this.call<ContextTablePreviewResponse>(
+      tenant,
+      userId,
+      "POST",
+      "/v1/context/table",
+      {
+        path: req.path,
+        ...(req.sourceScope ? { sourceScope: req.sourceScope } : {}),
+        ...(req.versionId ? { versionId: req.versionId } : {}),
+        ...(req.threadId ? { threadId: req.threadId } : {}),
+        ...(req.conversationId ? { conversationId: req.conversationId } : {}),
+      },
+      req.spaceId,
+    );
   }
 
   async pinArtifact(tenant: string, userId: string, req: { spaceId: string; artifactId: string; pinned: boolean; tags?: string[] }): Promise<PinArtifactResult> {
@@ -217,6 +327,156 @@ export class SpaceFiles implements FilesPort {
       req.spaceId,
     );
     return { artifactId: r.id, pinned: r.pinned, pinnedBy: r.pinnedBy, pinnedAt: r.pinnedAt, tags: r.tags };
+  }
+
+  async listContexts(tenant: string, userId: string, req: { spaceId?: string; includeShared?: boolean }): Promise<NamedContextSummary[]> {
+    const qs = req.includeShared === false ? "?includeShared=false" : "";
+    const r = await this.call<{ contexts: NamedContextSummary[] }>(tenant, userId, "GET", `/v1/contexts${qs}`, undefined, req.spaceId);
+    return r.contexts;
+  }
+
+  async activeContexts(
+    tenant: string,
+    userId: string,
+    req: { spaceId?: string; threadId?: string; conversationId?: string },
+  ): Promise<ActiveContextsResponse> {
+    const params = new URLSearchParams();
+    if (req.threadId) params.set("threadId", req.threadId);
+    if (req.conversationId) params.set("conversationId", req.conversationId);
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    return this.call<ActiveContextsResponse>(tenant, userId, "GET", `/v1/contexts/active${qs}`, undefined, req.spaceId);
+  }
+
+  async getContext(
+    tenant: string,
+    userId: string,
+    req: { contextId: string; spaceId?: string; threadId?: string; conversationId?: string },
+  ): Promise<NamedContextDetail> {
+    const params = new URLSearchParams();
+    if (req.threadId) params.set("threadId", req.threadId);
+    if (req.conversationId) params.set("conversationId", req.conversationId);
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    const r = await this.call<{ context: NamedContextDetail }>(
+      tenant,
+      userId,
+      "GET",
+      `/v1/contexts/${encodeURIComponent(req.contextId)}${qs}`,
+      undefined,
+      req.spaceId,
+    );
+    return r.context;
+  }
+
+  async createContext(
+    tenant: string,
+    userId: string,
+    req: { spaceId?: string; name: string; description?: string; threadId?: string; members?: ContextMemberInput[] },
+  ): Promise<NamedContextDetail> {
+    const r = await this.call<{ context: NamedContextDetail }>(
+      tenant,
+      userId,
+      "POST",
+      "/v1/contexts",
+      {
+        name: req.name,
+        ...(req.description !== undefined ? { description: req.description } : {}),
+        ...(req.threadId ? { threadId: req.threadId } : {}),
+        ...(req.members ? { members: req.members } : {}),
+      },
+      req.spaceId,
+    );
+    return r.context;
+  }
+
+  async updateContext(
+    tenant: string,
+    userId: string,
+    req: { contextId: string; spaceId?: string; name?: string; description?: string; archive?: boolean },
+  ): Promise<NamedContextSummary> {
+    const r = await this.call<{ context: NamedContextSummary }>(
+      tenant,
+      userId,
+      "PATCH",
+      `/v1/contexts/${encodeURIComponent(req.contextId)}`,
+      {
+        ...(req.name !== undefined ? { name: req.name } : {}),
+        ...(req.description !== undefined ? { description: req.description } : {}),
+        ...(req.archive !== undefined ? { archive: req.archive } : {}),
+      },
+      req.spaceId,
+    );
+    return r.context;
+  }
+
+  async addContextMembers(
+    tenant: string,
+    userId: string,
+    req: { contextId: string; spaceId?: string; members: ContextMemberInput[] },
+  ): Promise<ContextMember[]> {
+    const r = await this.call<{ contextId: string; members: ContextMember[] }>(
+      tenant,
+      userId,
+      "POST",
+      `/v1/contexts/${encodeURIComponent(req.contextId)}/members`,
+      { members: req.members },
+      req.spaceId,
+    );
+    return r.members;
+  }
+
+  async removeContextMember(
+    tenant: string,
+    userId: string,
+    req: { contextId: string; spaceId?: string; refType: ContextMemberRefType; refScope: string; refId: string },
+  ): Promise<ContextMember[]> {
+    const r = await this.call<{ contextId: string; members: ContextMember[] }>(
+      tenant,
+      userId,
+      "DELETE",
+      `/v1/contexts/${encodeURIComponent(req.contextId)}/members`,
+      { refType: req.refType, refScope: req.refScope, refId: req.refId },
+      req.spaceId,
+    );
+    return r.members;
+  }
+
+  async shareContext(
+    tenant: string,
+    userId: string,
+    req: {
+      contextId: string;
+      spaceId?: string;
+      mode: ContextShareMode;
+      targetType: ContextShareTargetType;
+      targetId: string;
+      expiresAt?: string;
+    },
+  ): Promise<ContextShareRecord> {
+    const r = await this.call<{ share: ContextShareRecord }>(
+      tenant,
+      userId,
+      "POST",
+      `/v1/contexts/${encodeURIComponent(req.contextId)}/shares`,
+      {
+        mode: req.mode,
+        targetType: req.targetType,
+        targetId: req.targetId,
+        ...(req.expiresAt ? { expiresAt: req.expiresAt } : {}),
+      },
+      req.spaceId,
+    );
+    return r.share;
+  }
+
+  async revokeContextShare(tenant: string, userId: string, req: { contextId: string; shareId: string; spaceId?: string }): Promise<void> {
+    await this.call(
+      tenant,
+      userId,
+      "DELETE",
+      `/v1/contexts/${encodeURIComponent(req.contextId)}/shares/${encodeURIComponent(req.shareId)}`,
+      undefined,
+      req.spaceId,
+    );
   }
 }
 

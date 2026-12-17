@@ -76,10 +76,17 @@ export async function migrate(
   }
 }
 
-/** Converts an owner ID (`user:42`) or `spaceId` (`personal:*`/`shared:*`) to the canonical `space_id`. */
+/** Converts an owner ID (`user:42`) or `spaceId` (`personal:*`/`shared:*`/`dept:*`/`company:*`) to the canonical `space_id`. */
 export function toSpaceId(ownerOrSpaceId: string): string {
   if (!ownerOrSpaceId) throw new Error("spaceId is required");
-  if (ownerOrSpaceId.startsWith("personal:") || ownerOrSpaceId.startsWith("shared:")) return ownerOrSpaceId;
+  if (
+    ownerOrSpaceId.startsWith("personal:") ||
+    ownerOrSpaceId.startsWith("shared:") ||
+    ownerOrSpaceId.startsWith("dept:") ||
+    ownerOrSpaceId.startsWith("company:")
+  ) {
+    return ownerOrSpaceId;
+  }
   return `personal:${ownerOrSpaceId}`;
 }
 
@@ -142,6 +149,16 @@ export class ObjectStore {
       const id = spaceId.slice("shared:".length);
       checkPart(id);
       return `space/${tenant}/spaces/${id}/${path}`;
+    }
+    if (spaceId.startsWith("dept:")) {
+      const id = spaceId.slice("dept:".length);
+      checkPart(id);
+      return `space/${tenant}/depts/${id}/${path}`;
+    }
+    if (spaceId.startsWith("company:")) {
+      const id = spaceId.slice("company:".length);
+      checkPart(id);
+      return `space/${tenant}/company/${id}/${path}`;
     }
     const user = spaceId.slice("personal:".length);
     checkPart(user);

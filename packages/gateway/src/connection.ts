@@ -219,6 +219,18 @@ export class ClientConnection {
         return this.onSearchContext(m);
       case "context.blocks":
         return this.onContextBlocks(m);
+      case "context.table":
+        return this.onContextTable(m);
+      case "contexts.list":
+      case "contexts.active":
+      case "contexts.get":
+      case "contexts.create":
+      case "contexts.update":
+      case "contexts.members.add":
+      case "contexts.members.remove":
+      case "contexts.share":
+      case "contexts.share.revoke":
+        return this.onContexts(m);
     }
   }
 
@@ -911,6 +923,10 @@ export class ClientConnection {
       const res = await files.readBlocks(this.tenant, this.userId, {
         path: m.path,
         ...(m.spaceId ? { spaceId: m.spaceId } : {}),
+        ...(m.sourceScope ? { sourceScope: m.sourceScope } : {}),
+        ...(m.versionId ? { versionId: m.versionId } : {}),
+        ...(m.threadId ? { threadId: m.threadId } : {}),
+        ...(m.conversationId ? { conversationId: m.conversationId } : {}),
       });
       this.socket.send({
         type: "context.blocks.result",
@@ -919,7 +935,229 @@ export class ClientConnection {
         mediaType: res.mediaType,
         ...(res.totalPages !== undefined ? { totalPages: res.totalPages } : {}),
         blocks: res.blocks,
+        ...(res.verified !== undefined ? { verified: res.verified } : {}),
+        ...(res.sensitivity !== undefined ? { sensitivity: res.sensitivity } : {}),
+        ...(res.expiresAt !== undefined ? { expiresAt: res.expiresAt } : {}),
       });
+    } catch (e) {
+      if (e instanceof FilesError) this.error(e.code, e.message, m.requestId);
+      else this.error("internal", e instanceof Error ? e.message : "internal error", m.requestId);
+    }
+  }
+
+  private async onContextTable(m: Extract<ClientMessage, { type: "context.table" }>): Promise<void> {
+    const files = this.deps.files;
+    if (!files?.readTable) {
+      this.error("unavailable", "table preview is not configured", m.requestId);
+      return;
+    }
+    if (m.spaceId) {
+      const member = await this.requireSpaceMember(m.spaceId, m.requestId, false);
+      if (!member) return;
+    }
+    try {
+      const res = await files.readTable(this.tenant, this.userId, {
+        path: m.path,
+        ...(m.spaceId ? { spaceId: m.spaceId } : {}),
+        ...(m.sourceScope ? { sourceScope: m.sourceScope } : {}),
+        ...(m.versionId ? { versionId: m.versionId } : {}),
+        ...(m.threadId ? { threadId: m.threadId } : {}),
+        ...(m.conversationId ? { conversationId: m.conversationId } : {}),
+      });
+      this.socket.send({
+        type: "context.table.result",
+        requestId: m.requestId,
+        path: res.path,
+        format: res.format,
+        sheets: res.sheets,
+        ...(res.verified !== undefined ? { verified: res.verified } : {}),
+        ...(res.sensitivity !== undefined ? { sensitivity: res.sensitivity } : {}),
+        ...(res.expiresAt !== undefined ? { expiresAt: res.expiresAt } : {}),
+      });
+    } catch (e) {
+      if (e instanceof FilesError) this.error(e.code, e.message, m.requestId);
+      else this.error("internal", e instanceof Error ? e.message : "internal error", m.requestId);
+    }
+  }
+
+  /** Named Contexts & Live/Snapshot Sharing (`space-context-stage-3`). */
+  private async onContexts(m: Extract<ClientMessage, { type: `contexts.${string}` }>): Promise<void> {
+    const files = this.deps.files;
+    if (!files) {
+      this.error("unavailable", "space service is not configured", m.requestId);
+      return;
+    }
+    const isWrite =
+      m.type === "contexts.create" ||
+      m.type === "contexts.update" ||
+      m.type === "contexts.members.add" ||
+      m.type === "contexts.members.remove" ||
+      m.type === "contexts.share" ||
+      m.type === "contexts.share.revoke";
+    if (m.spaceId) {
+      const member = await this.requireSpaceMember(m.spaceId, m.requestId, isWrite);
+      if (!member) return;
+    }
+
+    // Security check: prevent sharing a context into a foreign Space/thread where the caller is not a member,
+    // and restrict sharing into a department to curator/admin/unit-head roles (Stage 5 governance).
+    if (m.type === "contexts.share") {
+      if (m.targetType === "space") {
+        const targetMember = await this.requireSpaceMember(m.targetId, m.requestId, false);
+        if (!targetMember) return;
+      } else if (m.targetType === "thread") {
+        const targetSpaceId = m.targetId.split("/")[0]?.trim();
+        if (!targetSpaceId) {
+          this.error("invalid_message", "thread targetId must have format spaceId/threadId", m.requestId);
+          return;
+        }
+        const targetMember = await this.requireSpaceMember(targetSpaceId, m.requestId, false);
+        if (!targetMember) return;
+      } else if (m.targetType === "department") {
+        const privilegedRoles = new Set(["superuser", "client-admin", "context-curator", "unit-head"]);
+        const hasPrivilege = (this.claims.roles ?? []).some((r) => privilegedRoles.has(r));
+        if (!hasPrivilege) {
+          this.error("forbidden", "sharing context to a department requires curator or administrator role", m.requestId);
+          return;
+        }
+      }
+    }
+
+    try {
+      switch (m.type) {
+        case "contexts.list": {
+          if (!files.listContexts) {
+            this.error("unavailable", "named contexts are not configured", m.requestId);
+            return;
+          }
+          const contexts = await files.listContexts(this.tenant, this.userId, {
+            ...(m.spaceId ? { spaceId: m.spaceId } : {}),
+            ...(m.includeShared !== undefined ? { includeShared: m.includeShared } : {}),
+          });
+          this.socket.send({ type: "contexts.listing", requestId: m.requestId, contexts });
+          return;
+        }
+        case "contexts.active": {
+          if (!files.activeContexts) {
+            this.error("unavailable", "named contexts are not configured", m.requestId);
+            return;
+          }
+          const res = await files.activeContexts(this.tenant, this.userId, {
+            ...(m.spaceId ? { spaceId: m.spaceId } : {}),
+            ...(m.threadId ? { threadId: m.threadId } : {}),
+            ...(m.conversationId ? { conversationId: m.conversationId } : {}),
+          });
+          this.socket.send({
+            type: "contexts.active.result",
+            requestId: m.requestId,
+            items: res.items,
+            hasDepartmentContext: res.hasDepartmentContext,
+            hasCompanyContext: res.hasCompanyContext,
+          });
+          return;
+        }
+        case "contexts.get": {
+          if (!files.getContext) {
+            this.error("unavailable", "named contexts are not configured", m.requestId);
+            return;
+          }
+          const context = await files.getContext(this.tenant, this.userId, {
+            contextId: m.contextId,
+            ...(m.spaceId ? { spaceId: m.spaceId } : {}),
+            ...(m.threadId ? { threadId: m.threadId } : {}),
+            ...(m.conversationId ? { conversationId: m.conversationId } : {}),
+          });
+          this.socket.send({ type: "contexts.detail", requestId: m.requestId, context });
+          return;
+        }
+        case "contexts.create": {
+          if (!files.createContext) {
+            this.error("unavailable", "named contexts are not configured", m.requestId);
+            return;
+          }
+          const context = await files.createContext(this.tenant, this.userId, {
+            ...(m.spaceId ? { spaceId: m.spaceId } : {}),
+            name: m.name,
+            ...(m.description !== undefined ? { description: m.description } : {}),
+            ...(m.threadId ? { threadId: m.threadId } : {}),
+            ...(m.members ? { members: m.members } : {}),
+          });
+          this.socket.send({ type: "contexts.created", requestId: m.requestId, context });
+          return;
+        }
+        case "contexts.update": {
+          if (!files.updateContext) {
+            this.error("unavailable", "named contexts are not configured", m.requestId);
+            return;
+          }
+          const context = await files.updateContext(this.tenant, this.userId, {
+            contextId: m.contextId,
+            ...(m.spaceId ? { spaceId: m.spaceId } : {}),
+            ...(m.name !== undefined ? { name: m.name } : {}),
+            ...(m.description !== undefined ? { description: m.description } : {}),
+            ...(m.archive !== undefined ? { archive: m.archive } : {}),
+          });
+          this.socket.send({ type: "contexts.updated", requestId: m.requestId, context });
+          return;
+        }
+        case "contexts.members.add": {
+          if (!files.addContextMembers) {
+            this.error("unavailable", "named contexts are not configured", m.requestId);
+            return;
+          }
+          const members = await files.addContextMembers(this.tenant, this.userId, {
+            contextId: m.contextId,
+            ...(m.spaceId ? { spaceId: m.spaceId } : {}),
+            members: m.members,
+          });
+          this.socket.send({ type: "contexts.members.updated", requestId: m.requestId, contextId: m.contextId, members });
+          return;
+        }
+        case "contexts.members.remove": {
+          if (!files.removeContextMember) {
+            this.error("unavailable", "named contexts are not configured", m.requestId);
+            return;
+          }
+          const members = await files.removeContextMember(this.tenant, this.userId, {
+            contextId: m.contextId,
+            ...(m.spaceId ? { spaceId: m.spaceId } : {}),
+            refType: m.refType,
+            refScope: m.refScope,
+            refId: m.refId,
+          });
+          this.socket.send({ type: "contexts.members.updated", requestId: m.requestId, contextId: m.contextId, members });
+          return;
+        }
+        case "contexts.share": {
+          if (!files.shareContext) {
+            this.error("unavailable", "named contexts are not configured", m.requestId);
+            return;
+          }
+          const share = await files.shareContext(this.tenant, this.userId, {
+            contextId: m.contextId,
+            ...(m.spaceId ? { spaceId: m.spaceId } : {}),
+            mode: m.mode,
+            targetType: m.targetType,
+            targetId: m.targetId,
+            ...(m.expiresAt ? { expiresAt: m.expiresAt } : {}),
+          });
+          this.socket.send({ type: "contexts.shared", requestId: m.requestId, share });
+          return;
+        }
+        case "contexts.share.revoke": {
+          if (!files.revokeContextShare) {
+            this.error("unavailable", "named contexts are not configured", m.requestId);
+            return;
+          }
+          await files.revokeContextShare(this.tenant, this.userId, {
+            contextId: m.contextId,
+            shareId: m.shareId,
+            ...(m.spaceId ? { spaceId: m.spaceId } : {}),
+          });
+          this.socket.send({ type: "contexts.share.revoked", requestId: m.requestId, contextId: m.contextId, shareId: m.shareId });
+          return;
+        }
+      }
     } catch (e) {
       if (e instanceof FilesError) this.error(e.code, e.message, m.requestId);
       else this.error("internal", e instanceof Error ? e.message : "internal error", m.requestId);

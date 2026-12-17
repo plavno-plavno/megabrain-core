@@ -12,9 +12,20 @@ export { createRuntime, type Runtime, type RuntimeConfig, type RuntimeOverrides 
 export { DEVICE_REVOKED_CHANNEL, handleCortexEvent, startCortexEventsConsumer, type CortexEventDeps } from "./cortex-events.js";
 export {
   createContextIngestActivities,
+  createContextVisionActivities,
+  createThreadSummarySpaceActivities,
   handleSpaceEvent,
   startSpaceEventsConsumer,
   type ContextIngestActivityDeps,
+  type ContextVisionActivityDeps,
   type SpaceEventsConsumerDeps,
 } from "./context-ingest.js";
+export {
+  parseToolboxTablesOutput,
+  syncDbCatalogForConnection,
+  type DbCatalogSyncDeps,
+  type ParsedCatalogTable,
+  type SyncDbCatalogInput,
+  type SyncDbCatalogResult,
+} from "./db-catalog-ingest.js";
 export { kafkaSender, startAgentEventsRelay, type RelayOptions, type SendEvents } from "./agent-events-relay.js";

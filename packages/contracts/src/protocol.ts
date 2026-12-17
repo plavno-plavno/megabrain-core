@@ -6,7 +6,23 @@
  * used by the client to resume the stream after a disconnect (`stream.resume`).
  */
 import { z } from "zod";
-import { CitationRef, ContextBlock, IndexStatus } from "./context.js";
+import {
+  ActiveContextChip,
+  CitationRef,
+  ContextBlock,
+  ContextMember,
+  ContextMemberInput,
+  ContextMemberRefType,
+  ContextSensitivity,
+  ContextShareMode,
+  ContextShareRecord,
+  ContextShareTargetType,
+  IndexStatus,
+  NamedContextDetail,
+  NamedContextSummary,
+  TablePreviewSheet,
+  TabularFormat,
+} from "./context.js";
 import { QuotaExceededDetail } from "./quotas.js";
 import {
   decodedBase64ByteLength,
@@ -374,6 +390,102 @@ export const ContextBlocksRead = z.object({
   requestId,
   path: z.string().min(1).max(1024),
   spaceId: id.optional(),
+  sourceScope: id.optional(),
+  versionId: id.optional(),
+  threadId: id.optional(),
+  conversationId: id.optional(),
+});
+
+export const ContextTableRead = z.object({
+  type: z.literal("context.table"),
+  requestId,
+  path: z.string().min(1).max(1024),
+  spaceId: id.optional(),
+  sourceScope: id.optional(),
+  versionId: id.optional(),
+  threadId: id.optional(),
+  conversationId: id.optional(),
+});
+
+export const ContextsList = z.object({
+  type: z.literal("contexts.list"),
+  requestId,
+  spaceId: id.optional(),
+  includeShared: z.boolean().optional(),
+});
+
+export const ContextsActive = z.object({
+  type: z.literal("contexts.active"),
+  requestId,
+  spaceId: id.optional(),
+  threadId: id.optional(),
+  conversationId: id.optional(),
+});
+
+export const ContextsGet = z.object({
+  type: z.literal("contexts.get"),
+  requestId,
+  contextId: id,
+  spaceId: id.optional(),
+  threadId: id.optional(),
+  conversationId: id.optional(),
+});
+
+export const ContextsCreate = z.object({
+  type: z.literal("contexts.create"),
+  requestId,
+  spaceId: id.optional(),
+  name: z.string().trim().min(1).max(200),
+  description: z.string().max(2000).optional(),
+  threadId: id.optional(),
+  members: z.array(ContextMemberInput).max(200).optional(),
+});
+
+export const ContextsUpdate = z.object({
+  type: z.literal("contexts.update"),
+  requestId,
+  contextId: id,
+  spaceId: id.optional(),
+  name: z.string().trim().min(1).max(200).optional(),
+  description: z.string().max(2000).optional(),
+  archive: z.boolean().optional(),
+});
+
+export const ContextsMembersAdd = z.object({
+  type: z.literal("contexts.members.add"),
+  requestId,
+  contextId: id,
+  spaceId: id.optional(),
+  members: z.array(ContextMemberInput).min(1).max(200),
+});
+
+export const ContextsMembersRemove = z.object({
+  type: z.literal("contexts.members.remove"),
+  requestId,
+  contextId: id,
+  spaceId: id.optional(),
+  refType: ContextMemberRefType,
+  refScope: id,
+  refId: z.string().min(1).max(1024),
+});
+
+export const ContextsShare = z.object({
+  type: z.literal("contexts.share"),
+  requestId,
+  contextId: id,
+  spaceId: id.optional(),
+  mode: ContextShareMode,
+  targetType: ContextShareTargetType,
+  targetId: z.string().min(1).max(300),
+  expiresAt: z.iso.datetime().optional(),
+});
+
+export const ContextsShareRevoke = z.object({
+  type: z.literal("contexts.share.revoke"),
+  requestId,
+  contextId: id,
+  shareId: id,
+  spaceId: id.optional(),
 });
 
 export const ClientMessage = z.union([
@@ -407,6 +519,16 @@ export const ClientMessage = z.union([
   SearchQuery,
   SearchContext,
   ContextBlocksRead,
+  ContextTableRead,
+  ContextsList,
+  ContextsActive,
+  ContextsGet,
+  ContextsCreate,
+  ContextsUpdate,
+  ContextsMembersAdd,
+  ContextsMembersRemove,
+  ContextsShare,
+  ContextsShareRevoke,
 ]);
 export type ClientMessage = z.infer<typeof ClientMessage>;
 
@@ -441,6 +563,16 @@ export const CLIENT_MESSAGE_TYPES = [
   "search.query",
   "search.context",
   "context.blocks",
+  "context.table",
+  "contexts.list",
+  "contexts.active",
+  "contexts.get",
+  "contexts.create",
+  "contexts.update",
+  "contexts.members.add",
+  "contexts.members.remove",
+  "contexts.share",
+  "contexts.share.revoke",
 ] as const;
 export type ClientMessageType = (typeof CLIENT_MESSAGE_TYPES)[number];
 
@@ -902,6 +1034,72 @@ export const ContextBlocksResult = z.object({
   mediaType: z.string().max(200),
   totalPages: z.number().int().positive().optional(),
   blocks: z.array(ContextBlock),
+  verified: z.boolean().optional(),
+  sensitivity: ContextSensitivity.optional(),
+  expiresAt: z.iso.datetime().optional(),
+});
+
+export const ContextTableResult = z.object({
+  type: z.literal("context.table.result"),
+  requestId,
+  path: z.string().min(1).max(1024),
+  format: TabularFormat,
+  sheets: z.array(TablePreviewSheet).max(50),
+  verified: z.boolean().optional(),
+  sensitivity: ContextSensitivity.optional(),
+  expiresAt: z.iso.datetime().optional(),
+});
+
+export const ContextsListing = z.object({
+  type: z.literal("contexts.listing"),
+  requestId,
+  contexts: z.array(NamedContextSummary),
+});
+
+export const ContextsActiveResult = z.object({
+  type: z.literal("contexts.active.result"),
+  requestId,
+  items: z.array(ActiveContextChip),
+  hasDepartmentContext: z.boolean().default(false),
+  hasCompanyContext: z.boolean().default(false),
+});
+
+export const ContextsDetail = z.object({
+  type: z.literal("contexts.detail"),
+  requestId,
+  context: NamedContextDetail,
+});
+
+export const ContextsCreated = z.object({
+  type: z.literal("contexts.created"),
+  requestId,
+  context: NamedContextDetail,
+});
+
+export const ContextsUpdated = z.object({
+  type: z.literal("contexts.updated"),
+  requestId,
+  context: NamedContextSummary,
+});
+
+export const ContextsMembersUpdated = z.object({
+  type: z.literal("contexts.members.updated"),
+  requestId,
+  contextId: id,
+  members: z.array(ContextMember),
+});
+
+export const ContextsShared = z.object({
+  type: z.literal("contexts.shared"),
+  requestId,
+  share: ContextShareRecord,
+});
+
+export const ContextsShareRevoked = z.object({
+  type: z.literal("contexts.share.revoked"),
+  requestId,
+  contextId: id,
+  shareId: id,
 });
 
 export const ErrorMessage = z.object({
@@ -953,6 +1151,15 @@ export const ServerMessage = z.discriminatedUnion("type", [
   SearchContextResult,
   ContextIndexingEvent,
   ContextBlocksResult,
+  ContextTableResult,
+  ContextsListing,
+  ContextsActiveResult,
+  ContextsDetail,
+  ContextsCreated,
+  ContextsUpdated,
+  ContextsMembersUpdated,
+  ContextsShared,
+  ContextsShareRevoked,
   ErrorMessage,
 ]);
 export type ServerMessage = z.infer<typeof ServerMessage>;
@@ -1026,8 +1233,27 @@ export type SearchHit = z.infer<typeof SearchHit>;
 export type SearchResults = z.infer<typeof SearchResults>;
 export type SearchContextResult = z.infer<typeof SearchContextResult>;
 export type ContextBlocksRead = z.infer<typeof ContextBlocksRead>;
+export type ContextTableRead = z.infer<typeof ContextTableRead>;
 export type ContextIndexingEvent = z.infer<typeof ContextIndexingEvent>;
 export type ContextBlocksResult = z.infer<typeof ContextBlocksResult>;
+export type ContextTableResult = z.infer<typeof ContextTableResult>;
+export type ContextsList = z.infer<typeof ContextsList>;
+export type ContextsActive = z.infer<typeof ContextsActive>;
+export type ContextsGet = z.infer<typeof ContextsGet>;
+export type ContextsCreate = z.infer<typeof ContextsCreate>;
+export type ContextsUpdate = z.infer<typeof ContextsUpdate>;
+export type ContextsMembersAdd = z.infer<typeof ContextsMembersAdd>;
+export type ContextsMembersRemove = z.infer<typeof ContextsMembersRemove>;
+export type ContextsShare = z.infer<typeof ContextsShare>;
+export type ContextsShareRevoke = z.infer<typeof ContextsShareRevoke>;
+export type ContextsListing = z.infer<typeof ContextsListing>;
+export type ContextsActiveResult = z.infer<typeof ContextsActiveResult>;
+export type ContextsDetail = z.infer<typeof ContextsDetail>;
+export type ContextsCreated = z.infer<typeof ContextsCreated>;
+export type ContextsUpdated = z.infer<typeof ContextsUpdated>;
+export type ContextsMembersUpdated = z.infer<typeof ContextsMembersUpdated>;
+export type ContextsShared = z.infer<typeof ContextsShared>;
+export type ContextsShareRevoked = z.infer<typeof ContextsShareRevoked>;
 export type ShownMessage = z.infer<typeof ShownMessage>;
 
 /** Attachments block in the message text for the model; the gateway strips it when displaying the dialog snapshot. */
@@ -1102,6 +1328,16 @@ const CLIENT_SCHEMAS: Record<ClientMessageType, z.ZodType<ClientMessage>> = {
   "search.query": SearchQuery,
   "search.context": SearchContext,
   "context.blocks": ContextBlocksRead,
+  "context.table": ContextTableRead,
+  "contexts.list": ContextsList,
+  "contexts.active": ContextsActive,
+  "contexts.get": ContextsGet,
+  "contexts.create": ContextsCreate,
+  "contexts.update": ContextsUpdate,
+  "contexts.members.add": ContextsMembersAdd,
+  "contexts.members.remove": ContextsMembersRemove,
+  "contexts.share": ContextsShare,
+  "contexts.share.revoke": ContextsShareRevoke,
 };
 
 export type ParseClientMessageResult =

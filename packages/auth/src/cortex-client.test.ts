@@ -105,3 +105,61 @@ describe("CortexClient: reportUsage и разбор 429 quota_exceeded", () => {
     }
   });
 });
+
+describe("CortexClient Stage 5: getRerankerConfig, listDepartments, getContextPolicy", () => {
+  it("читает конфигурацию реранкера, департаменты и политику контекста, и безопасно деградирует при 404", async () => {
+    const okClient = new CortexClient({
+      baseUrl: "http://cortex.test",
+      technicalToken: "tok",
+      fetch: (async (input: string | URL) => {
+        const url = String(input);
+        if (url.endsWith("/llm-connections/reranker")) {
+          return new Response(
+            JSON.stringify({
+              enabled: true,
+              baseUrl: "https://api.cohere.ai/v2/rerank",
+              secretRef: "megabrain/llm/reranker#apiKey",
+              model: "rerank-v3.5",
+              topN: 20,
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/departments")) {
+          return new Response(
+            JSON.stringify({ departments: [{ id: 7, name: "Продажи", parentId: 1, ancestors: [1, 7] }] }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/policy/context")) {
+          return new Response(
+            JSON.stringify({
+              blockConfidentialWithExternalTools: true,
+              defaultSensitivity: "confidential",
+              allowDepartmentPublishByUnitHead: false,
+              defaultExpirationDays: 90,
+              allowExternalShare: false,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ code: "not_found", message: "not found" }), { status: 404 });
+      }) as typeof fetch,
+    });
+
+    expect(await okClient.getRerankerConfig()).toMatchObject({ enabled: true, model: "rerank-v3.5", topN: 20 });
+    expect((await okClient.listDepartments()).departments[0]!.name).toBe("Продажи");
+    expect((await okClient.getContextPolicy()).defaultExpirationDays).toBe(90);
+
+    const legacyClient = new CortexClient({
+      baseUrl: "http://cortex.test",
+      technicalToken: "tok",
+      fetch: (async () =>
+        new Response(JSON.stringify({ code: "not_found", message: "not found" }), { status: 404 })) as typeof fetch,
+    });
+
+    expect(await legacyClient.getRerankerConfig()).toEqual({ enabled: false, topN: 25 });
+    expect(await legacyClient.listDepartments()).toEqual({ departments: [] });
+    expect((await legacyClient.getContextPolicy()).blockConfidentialWithExternalTools).toBe(true);
+  });
+});

@@ -9,9 +9,11 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { ApprovalPolicy } from "./approval.js";
 import { AgentSpec } from "./agent-spec.js";
+import { DEFAULT_TENANT_CONTEXT_POLICY, TenantContextPolicy } from "./context.js";
 import { QuotaExceededDetail, QuotaTokenBudget } from "./quotas.js";
 
 export * from "./quotas.js";
+export { DEFAULT_TENANT_CONTEXT_POLICY, TenantContextPolicy };
 import {
   DOC_CREATE_TOOL_KEY,
   DOC_EDIT_TOOL_KEY,
@@ -23,8 +25,11 @@ import {
 } from "./space.js";
 import {
   CONTEXT_LIST_TOOL_KEY,
+  CONTEXT_QUERY_TOOL_KEY,
   CONTEXT_READ_TOOL_KEY,
+  CONTEXT_SAVE_TOOL_KEY,
   CONTEXT_SEARCH_TOOL_KEY,
+  CONTEXT_SHARE_TOOL_KEY,
   PAGE_SYSTEM_TOOL_KEYS,
   PLATFORM_CONTEXT_TOOL_KEYS,
   TOOL_QUEUES,
@@ -32,8 +37,11 @@ import {
 
 export {
   CONTEXT_LIST_TOOL_KEY,
+  CONTEXT_QUERY_TOOL_KEY,
   CONTEXT_READ_TOOL_KEY,
+  CONTEXT_SAVE_TOOL_KEY,
   CONTEXT_SEARCH_TOOL_KEY,
+  CONTEXT_SHARE_TOOL_KEY,
   DOC_CREATE_TOOL_KEY,
   DOC_EDIT_TOOL_KEY,
   DOC_READ_TOOL_KEY,
@@ -80,6 +88,8 @@ export const SessionTokenClaims = z.object({
   sid: z.string().min(1),
   /** Registered device from which the login occurred (cortex, `device-registry`). */
   device_id: z.string().min(1).optional(),
+  /** User department ancestor IDs from root to current department (`space-context-stage-5`). */
+  dept_ancestors: z.array(z.number().int().positive()).max(64).optional(),
 });
 export type SessionTokenClaims = z.infer<typeof SessionTokenClaims>;
 
@@ -176,6 +186,10 @@ export const CapabilityTokenClaims = z
     quota: QuotaTokenBudget.optional(),
     /** User department ancestor IDs from root to current department (`space-context-stage-1`). */
     dept_ancestors: z.array(z.number().int().positive()).max(64).optional(),
+    /** Tenant context governance policy (`space-context-stage-5`). */
+    context_policy: TenantContextPolicy.optional(),
+    /** True if the run's granted tool set contains any `risk = "external"` tool (needed when `tools_hash` is used). */
+    has_external_tools: z.boolean().optional(),
   })
   .refine((c) => (c.tools === undefined) !== (c.tools_hash === undefined), {
     message: "exactly one of tools or tools_hash is required",
@@ -194,6 +208,8 @@ export const SpaceTokenClaims = z.object({
   pv: z.number().int().nonnegative(),
   /** User department ancestor IDs from root to current department (`space-context-stage-1`). */
   dept_ancestors: z.array(z.number().int().positive()).max(64).optional(),
+  /** Tenant context governance policy (`space-context-stage-5`). */
+  context_policy: TenantContextPolicy.optional(),
 });
 export type SpaceTokenClaims = z.infer<typeof SpaceTokenClaims>;
 
@@ -417,6 +433,40 @@ export const InternalEmbeddingConfig = z.object({
 });
 export type InternalEmbeddingConfig = z.infer<typeof InternalEmbeddingConfig>;
 
+/** Built-in external reranker provider presets configured in cortex `/settings/llm` (`reranker-model-settings`). */
+export const RerankerPresetId = z.enum(["cohere", "jina", "voyage"]);
+export type RerankerPresetId = z.infer<typeof RerankerPresetId>;
+
+export const RerankerModelMode = z.enum(["preset", "local", "connection"]);
+export type RerankerModelMode = z.infer<typeof RerankerModelMode>;
+
+/**
+ * `GET /internal/v1/llm-connections/reranker` — optional system reranker model configuration for runtime.
+ * Contains only a Vault `secretRef` (or `null` for unauthenticated local servers), never the raw API key.
+ */
+export const InternalRerankerConfig = z.object({
+  enabled: z.boolean(),
+  baseUrl: z.url().optional(),
+  secretRef: z.string().regex(/^[^#\s]+#[^#\s]+$/).nullable().optional(),
+  model: z.string().min(1).max(200).optional(),
+  topN: z.number().int().min(1).max(50).default(25),
+});
+export type InternalRerankerConfig = z.infer<typeof InternalRerankerConfig>;
+
+/** `GET /internal/v1/departments` — active department hierarchy metadata for context chip labels (`space-context-stage-5`). */
+export const InternalDepartmentSummary = z.object({
+  id: z.number().int().positive(),
+  name: z.string().min(1).max(200),
+  parentId: z.number().int().positive().nullable(),
+  ancestors: z.array(z.number().int().positive()).max(64),
+});
+export type InternalDepartmentSummary = z.infer<typeof InternalDepartmentSummary>;
+
+export const InternalDepartmentsResponse = z.object({
+  departments: z.array(InternalDepartmentSummary),
+});
+export type InternalDepartmentsResponse = z.infer<typeof InternalDepartmentsResponse>;
+
 /** `GET /internal/v1/users/{userId}/contacts` — contacts for notifications (cortex, `identity-access`). */
 export const UserContacts = z.object({
   /** null — no address (not provided by SSO): without WhatsApp, notifications remain in the client. */
@@ -495,6 +545,24 @@ export const InternalUserSpaces = z.object({
 });
 export type InternalUserSpaces = z.infer<typeof InternalUserSpaces>;
 
+/** Open database connection metadata for semantic catalog introspection (`GET /internal/v1/connections/databases`). */
+export const InternalDatabaseSummary = z.object({
+  id: z.string().min(1),
+  connectionId: z.string().regex(/^mcp:\S+$/),
+  title: z.string(),
+  engine: z.string().min(1),
+  status: z.enum(["open", "closed"]),
+  tablesTool: z.string().min(1).optional(),
+  sqlTool: z.string().min(1).optional(),
+  spaceIds: z.array(z.string().min(1)).default([]),
+});
+export type InternalDatabaseSummary = z.infer<typeof InternalDatabaseSummary>;
+
+export const InternalDatabasesResponse = z.object({
+  databases: z.array(InternalDatabaseSummary),
+});
+export type InternalDatabasesResponse = z.infer<typeof InternalDatabasesResponse>;
+
 // ---------------------------------------------------------------------------------------------
 // mb.cortex.events events
 // ---------------------------------------------------------------------------------------------
@@ -543,6 +611,33 @@ export const CortexEvent = z.discriminatedUnion("type", [
     model: z.string().min(1).max(200).optional(),
     dimensions: z.number().int().min(64).max(4000).optional(),
     generation: z.number().int().nonnegative(),
+  }),
+  /** Database connection metadata or Space bindings changed (`space-context-stage-4`). */
+  z.object({
+    type: z.literal("connection.catalog_changed"),
+    ...eventBase,
+    connectionId: z.string().regex(/^mcp:\S+$/),
+    kind: z.literal("database"),
+    action: z.enum(["upserted", "deleted"]),
+  }),
+  /** Optional reranker model settings updated in cortex `/settings/llm` (`space-context-stage-5`). */
+  z.object({
+    type: z.literal("llm.reranker_model_changed"),
+    ...eventBase,
+    enabled: z.boolean(),
+    model: z.string().min(1).max(200).optional(),
+  }),
+  /** Tenant context governance policy updated in cortex (`space-context-stage-5`). */
+  z.object({
+    type: z.literal("policy.context_updated"),
+    ...eventBase,
+  }),
+  /** User or subtree department membership changed (even if effective roles stayed identical; `space-context-stage-5`). */
+  z.object({
+    type: z.literal("user.department_changed"),
+    ...eventBase,
+    userIds: z.array(z.string().min(1)).max(5000),
+    departmentId: z.number().int().positive().nullable().optional(),
   }),
 ]);
 export type CortexEvent = z.infer<typeof CortexEvent>;

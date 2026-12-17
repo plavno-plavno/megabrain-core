@@ -33,14 +33,20 @@ export const PAGE_SYSTEM_TOOL_KEYS = [
   "page.snapshot@1",
 ] as const;
 
-/** Platform-managed context retrieval tools (`space-context-stage-1`, auto-attached on client-facing runs). */
+/** Platform-managed context tools (`space-context-stage-1..4`, auto-attached on client-facing runs). */
 export const CONTEXT_SEARCH_TOOL_KEY = "context.search@1";
 export const CONTEXT_READ_TOOL_KEY = "context.read@1";
 export const CONTEXT_LIST_TOOL_KEY = "context.list@1";
+export const CONTEXT_QUERY_TOOL_KEY = "context.query@1";
+export const CONTEXT_SAVE_TOOL_KEY = "context.save@1";
+export const CONTEXT_SHARE_TOOL_KEY = "context.share@1";
 export const PLATFORM_CONTEXT_TOOL_KEYS = [
   CONTEXT_SEARCH_TOOL_KEY,
   CONTEXT_READ_TOOL_KEY,
   CONTEXT_LIST_TOOL_KEY,
+  CONTEXT_QUERY_TOOL_KEY,
+  CONTEXT_SAVE_TOOL_KEY,
+  CONTEXT_SHARE_TOOL_KEY,
 ] as const;
 
 const REGISTRY_QUEUES: Readonly<Record<string, ToolQueue>> = {
@@ -55,6 +61,9 @@ const REGISTRY_QUEUES: Readonly<Record<string, ToolQueue>> = {
   "context.search": "space",
   "context.read": "space",
   "context.list": "space",
+  "context.query": "docs",
+  "context.save": "space",
+  "context.share": "space",
   "page.create": "system",
   "page.write_files": "sandbox",
   "page.load_data": "sandbox",

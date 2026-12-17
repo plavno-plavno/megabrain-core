@@ -43,6 +43,18 @@ export {
   type VlmUsageReporter,
 } from "./image-analyze.js";
 export {
+  extractVisionDocumentForContext,
+  normalizeVisionBbox,
+  parseVisionExtractionResponse,
+  renderPdfPagesToPng,
+  VISION_INGEST_SYSTEM_PROMPT,
+  type ExtractVisionInput,
+  type ExtractVisionResult,
+  type RenderedPdfPage,
+  type RenderPdfPagesOptions,
+  type VisionIngestDeps,
+} from "./vision-ingest.js";
+export {
   MemoryPageSessionStore,
   PAGE_SESSION_TTL_SEC,
   publishPageProgress,

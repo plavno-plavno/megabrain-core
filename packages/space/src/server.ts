@@ -1,44 +1,100 @@
 import { createHash, randomUUID } from "node:crypto";
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import type pg from "pg";
+import { z } from "zod";
 import {
+  AddContextMembersRequest,
   ConfirmUploadRequest,
   ContextBlocksDocument,
   ContextBlocksRequest,
+  ContextLevel,
   ContextListRequest,
   ContextReadRequest,
   ContextSearchRequest,
+  ContextSensitivity,
+  ContextTablePreviewRequest,
+  ContextTableSchemaDocument,
+  CreateDatasetRequest,
   CreateGrantRequest,
+  CreateNamedContextRequest,
   CreateSpaceRequest,
   CreateUploadRequest,
+  DEFAULT_TENANT_CONTEXT_POLICY,
   DownloadUrlRequest,
   HARNESS_AGENT_ID,
+  IndexStatus,
+  InternalContextSourcesResponse,
+  InternalContextSourceSummary,
+  InternalCreateOrgContextRequest,
+  InternalCurateContextRequest,
+  InternalCurateSourceRequest,
+  InternalPromoteContextRequest,
+  isTabularPath,
   isValidBase64,
   MAX_BINARY_PAYLOAD_BYTES,
+  NamedContextDetail,
+  NamedContextSummary,
   PinArtifactRequest,
   PinArtifactResponse,
   ReadFileRequest,
+  RemoveContextMemberRequest,
   SaveArtifactRequest,
+  ShareContextRequest,
+  sourceKindForSpaceFile,
   SpacePath,
   SpaceSummaryResponse,
+  TabularAggregate,
+  TabularFilter,
+  TabularOrderBy,
+  UpdateNamedContextRequest,
+  UpsertDatasetRowsRequest,
   WriteFileRequest,
+  type ContextMemberInput,
+  type ContextTablePreviewResponse,
   type FileEncoding,
   type FileEntry,
-  type IndexStatus,
   type SpaceEvent,
   type SpaceRole,
+  type TenantContextPolicy,
 } from "@megabrain/contracts";
 import type { TokenVerifier } from "@megabrain/auth";
 import type { WorkspaceSearchStore } from "@megabrain/stream";
 import { extractDocumentBlocks } from "./block-extract.js";
 import {
   buildEffectiveContextPlan,
+  extractAllowedConnectionsFromTools,
   isSharedOrOrgScope,
+  normalizeConnectionId,
   type ContextStore,
+  type RerankFn,
 } from "./context-store.js";
 import { insertSpaceOutbox } from "./outbox.js";
 import { toSpaceId, type ObjectStore, type SpaceDb } from "./store.js";
+import { buildTablePreview, MAX_TABULAR_PREVIEW_ROWS, TabularParseError } from "./tabular.js";
+import { TabularQueryError } from "./tabular-query.js";
 import { extractSearchText, MAX_INDEX_TEXT_BYTES, truncateUtf8Bytes } from "./text-extract.js";
+
+const DatasetQueryBody = z.object({
+  sql: z.string().max(8000).optional(),
+  select: z.array(z.string().min(1).max(300)).max(100).optional(),
+  filters: z.array(TabularFilter).max(50).optional(),
+  groupBy: z.array(z.string().min(1).max(300)).max(20).optional(),
+  aggregates: z.array(TabularAggregate).max(30).optional(),
+  orderBy: z.array(TabularOrderBy).max(10).optional(),
+  limit: z.number().int().min(1).max(200).default(50),
+  offset: z.number().int().nonnegative().default(0),
+  threadId: z.string().min(1).max(200).optional(),
+  conversationId: z.string().min(1).max(200).optional(),
+});
+
+const DbCatalogQueryBody = z.object({
+  query: z.string().max(1000).optional(),
+  connectionId: z.string().min(1).max(200).optional(),
+  limit: z.number().int().min(1).max(100).default(20),
+  threadId: z.string().min(1).max(200).optional(),
+  conversationId: z.string().min(1).max(200).optional(),
+  allowedConnections: z.array(z.string().min(1).max(200)).max(100).optional(),
+});
 
 /** Caller identity: space, user, role, and (for a run) run and agent IDs. */
 export interface Caller {
@@ -52,6 +108,11 @@ export interface Caller {
   readonly harness: boolean;
   readonly deptAncestors?: readonly number[];
   readonly iatSec?: number;
+  readonly allowedConnections?: readonly string[];
+  readonly hasInlineTools?: boolean;
+  readonly contextPolicy?: TenantContextPolicy;
+  readonly hasExternalTools?: boolean;
+  readonly excludeConfidential?: boolean;
 }
 
 export interface ContextIndexingNotification {
@@ -74,6 +135,10 @@ export interface SpaceServerOptions {
   readonly search?: WorkspaceSearchStore;
   readonly context?: ContextStore;
   readonly embedQuery?: (query: string) => Promise<{ embedding: number[]; generation: number; dims: number } | null>;
+  /** Optional cross-encoder reranker hook (Stage 5 `llm.reranker_model`). */
+  readonly rerank?: RerankFn;
+  /** Optional cached resolver for human-readable department names (`deptId -> name`). */
+  readonly resolveDepartmentNames?: () => Promise<ReadonlyMap<number, string>>;
   readonly onContextIndexing?: (ev: ContextIndexingNotification) => Promise<void> | void;
   readonly onSpaceEvent?: (ev: SpaceEvent) => Promise<void> | void;
   readonly isSpaceAccessRevoked?: (params: {
@@ -82,6 +147,8 @@ export interface SpaceServerOptions {
     readonly userId: string;
     readonly iatSec?: number;
   }) => Promise<boolean> | boolean;
+  /** Optional authoritative resolver for `mcp:<id>` connections when capability tokens carry `tools_hash`. */
+  readonly resolveAllowedConnections?: (token: string, caller: Caller) => Promise<readonly string[]> | readonly string[];
 }
 
 class HttpError extends Error {
@@ -226,6 +293,15 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
       const harness = claims.agent.id === HARNESS_AGENT_ID;
       const spaceId = claims.space_id ? toSpaceId(claims.space_id) : toSpaceId(claims.sub);
       const role: SpaceRole = harness ? (claims.space_role ?? "owner") : "agent";
+      const hasInlineTools = Array.isArray(claims.tools);
+      const allowedConnections = hasInlineTools
+        ? extractAllowedConnectionsFromTools(claims.tools!.map((t) => t.key))
+        : undefined;
+      const contextPolicy = claims.context_policy ?? DEFAULT_TENANT_CONTEXT_POLICY;
+      const hasExternalTools =
+        claims.has_external_tools === true ||
+        (hasInlineTools && claims.tools!.some((t) => t.risk === "external"));
+      const excludeConfidential = Boolean(contextPolicy.blockConfidentialWithExternalTools && hasExternalTools);
       resolved = {
         tenant: claims.tenant,
         spaceId,
@@ -237,8 +313,14 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
         harness,
         ...(claims.dept_ancestors?.length ? { deptAncestors: claims.dept_ancestors } : {}),
         ...(typeof claims.iat === "number" ? { iatSec: claims.iat } : {}),
+        ...(allowedConnections !== undefined ? { allowedConnections } : {}),
+        hasInlineTools,
+        contextPolicy,
+        hasExternalTools,
+        excludeConfidential,
       };
     } else {
+      const contextPolicy = claims.context_policy ?? DEFAULT_TENANT_CONTEXT_POLICY;
       resolved = {
         tenant: claims.tenant,
         spaceId: toSpaceId(claims.space_id),
@@ -248,6 +330,9 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
         harness: false,
         ...(claims.dept_ancestors?.length ? { deptAncestors: claims.dept_ancestors } : {}),
         ...(typeof claims.iat === "number" ? { iatSec: claims.iat } : {}),
+        contextPolicy,
+        hasExternalTools: false,
+        excludeConfidential: false,
       };
     }
     if (opts.isSpaceAccessRevoked) {
@@ -345,7 +430,7 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
           tenant: ev.tenant,
           scope: ev.scope,
           originThreadId: ev.originThreadId ?? null,
-          sourceKind: "file",
+          sourceKind: ev.sourceKind,
           sourceId: ev.sourceId,
           versionId: ev.versionId,
           sha256: ev.sha256,
@@ -380,7 +465,15 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
     technical(req);
     const b = CreateSpaceRequest.parse(req.body);
     const spaceId = toSpaceId(b.spaceId ?? (b.user as string));
-    const kind = b.kind ?? (spaceId.startsWith("shared:") ? "shared" : "personal");
+    const kind =
+      b.kind ??
+      (spaceId.startsWith("shared:")
+        ? "shared"
+        : spaceId.startsWith("dept:")
+          ? "department"
+          : spaceId.startsWith("company:")
+            ? "company"
+            : "personal");
     const ownerUser = b.user ?? (kind === "personal" ? spaceId.slice("personal:".length) : null);
     return db.as(b.tenant, spaceId, async (q) => {
       const r = b.quotaBytes
@@ -532,7 +625,7 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
           tenant: c.tenant,
           scope: c.spaceId,
           at: now().toISOString(),
-          sourceKind: "file",
+          sourceKind: sourceKindForSpaceFile(b.path, b.mediaType),
           sourceId: b.path,
           versionId: row.version_id,
           sha256: row.sha256,
@@ -665,29 +758,37 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
     const c = await caller(req);
     if (!canMemberWrite(c)) throw new HttpError(403, "forbidden", "delete requires owner or editor role");
     const path = SpacePath.parse(req.query.path);
-    const deletedEvent: SpaceEvent | undefined = !path.startsWith(".derived/")
-      ? {
-          event: "file.deleted",
-          id: randomUUID(),
-          tenant: c.tenant,
-          scope: c.spaceId,
-          at: now().toISOString(),
-          sourceKind: "file",
-          sourceId: path,
-        }
-      : undefined;
-    await db.as(c.tenant, c.spaceId, async (q) => {
-      const r = await q.query("UPDATE files SET deleted_at = now() WHERE path = $1 AND current AND deleted_at IS NULL", [path]);
+    const deletedEvent = await db.as(c.tenant, c.spaceId, async (q) => {
+      const r = await q.query<{ media_type: string | null }>(
+        "UPDATE files SET deleted_at = now() WHERE path = $1 AND current AND deleted_at IS NULL RETURNING media_type",
+        [path],
+      );
       if (r.rowCount === 0) throw notFound();
-      if (deletedEvent) await insertSpaceOutbox(q, deletedEvent);
+      const ev: SpaceEvent | undefined = !path.startsWith(".derived/")
+        ? {
+            event: "file.deleted",
+            id: randomUUID(),
+            tenant: c.tenant,
+            scope: c.spaceId,
+            at: now().toISOString(),
+            sourceKind: sourceKindForSpaceFile(path, r.rows[0]?.media_type),
+            sourceId: path,
+          }
+        : undefined;
+      if (ev) await insertSpaceOutbox(q, ev);
+      return ev;
     });
     await objects.remove(objects.key(c.tenant, c.spaceId, path)); // versions remain in the bucket
     if (opts.search && !path.startsWith(".derived/")) {
       await indexBestEffort(() => opts.search!.deleteDocument(c.tenant, c.spaceId, "file", path));
     }
     if (opts.context && !path.startsWith(".derived/")) {
-      // Fast-path delete (<10ms) so deleted file vanishes from context search immediately.
-      await indexBestEffort(() => opts.context!.deleteSource(c.tenant, c.spaceId, "file", path));
+      // Fast-path delete (<10ms) across file/image/table kinds so deleted file vanishes from context search immediately.
+      await indexBestEffort(async () => {
+        await opts.context!.deleteSource(c.tenant, c.spaceId, "file", path);
+        await opts.context!.deleteSource(c.tenant, c.spaceId, "image", path);
+        await opts.context!.deleteSource(c.tenant, c.spaceId, "table", path);
+      });
     }
     if (deletedEvent && opts.onSpaceEvent) {
       await indexBestEffort(async () => {
@@ -776,7 +877,7 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
           tenant: c.tenant,
           scope: c.spaceId,
           at: now().toISOString(),
-          sourceKind: "file",
+          sourceKind: sourceKindForSpaceFile(up.target_path, head.mediaType),
           sourceId: up.target_path,
           versionId: row.version_id,
           sha256: row.sha256,
@@ -865,7 +966,7 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
         tenant: c.tenant,
         scope: c.spaceId,
         at: now().toISOString(),
-        sourceKind: "file",
+        sourceKind: sourceKindForSpaceFile(path, b.mediaType),
         sourceId: path,
         versionId: file.version_id,
         sha256: file.sha256,
@@ -1091,15 +1192,82 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
 
   // --- Space Context endpoints (`space-context-stage-1`) ----------------------------------------
 
-  app.post("/v1/context/search", async (req) => {
-    const c = await caller(req);
-    const b = ContextSearchRequest.parse(req.body);
-    const plan = buildEffectiveContextPlan({
+  const effectiveAllowedConnections = async (
+    req: FastifyRequest,
+    c: Caller,
+    requested?: readonly string[],
+  ): Promise<string[]> => {
+    const reqNorm = requested?.length
+      ? Array.from(new Set(requested.map(normalizeConnectionId).filter(Boolean)))
+      : undefined;
+    if (opts.resolveAllowedConnections) {
+      const resolved = Array.from(
+        new Set((await opts.resolveAllowedConnections(bearer(req), c)).map(normalizeConnectionId).filter(Boolean)),
+      );
+      return reqNorm ? reqNorm.filter((id) => resolved.includes(id)) : resolved;
+    }
+    if (c.hasInlineTools) {
+      const tokenConns = Array.from(
+        new Set((c.allowedConnections ?? []).map(normalizeConnectionId).filter(Boolean)),
+      );
+      return reqNorm ? reqNorm.filter((id) => tokenConns.includes(id)) : tokenConns;
+    }
+    if (c.runId && reqNorm) {
+      return reqNorm;
+    }
+    return [];
+  };
+
+  const callerPlan = (
+    c: Caller,
+    extra?: { threadId?: string; conversationId?: string; contextIds?: readonly string[] },
+  ) =>
+    buildEffectiveContextPlan({
       tenant: c.tenant,
       userId: c.user,
       spaceId: c.spaceId,
-      ...(b.threadId ? { threadId: b.threadId } : {}),
+      ...(extra?.threadId ? { threadId: extra.threadId } : {}),
+      ...(extra?.conversationId ? { conversationId: extra.conversationId } : {}),
       ...(c.deptAncestors ? { deptAncestors: c.deptAncestors } : {}),
+      ...(extra?.contextIds ? { contextIds: extra.contextIds } : {}),
+      ...(c.excludeConfidential ? { excludeConfidential: true } : {}),
+    });
+
+  const resolveDepartmentNamesBestEffort = async (): Promise<ReadonlyMap<number, string> | undefined> => {
+    if (!opts.resolveDepartmentNames) return undefined;
+    try {
+      return await opts.resolveDepartmentNames();
+    } catch {
+      return undefined;
+    }
+  };
+
+  const lookupSourceCurationMeta = async (
+    tenant: string,
+    scope: string,
+    sourceId: string,
+  ): Promise<{ verified: boolean; sensitivity: ContextSensitivity; expiresAt?: string } | null> => {
+    if (!opts.context) return null;
+    for (const kind of ["file", "table", "image", "thread"] as const) {
+      const status = await opts.context.getSourceStatus(tenant, scope, kind, sourceId).catch(() => null);
+      if (status && status.status !== "deleted") {
+        return {
+          verified: status.verified,
+          sensitivity: status.sensitivity,
+          ...(status.expiresAt ? { expiresAt: status.expiresAt } : {}),
+        };
+      }
+    }
+    return null;
+  };
+
+  app.post("/v1/context/search", async (req) => {
+    const c = await caller(req);
+    const b = ContextSearchRequest.parse(req.body);
+    const plan = callerPlan(c, {
+      ...(b.threadId ? { threadId: b.threadId } : {}),
+      ...(b.conversationId ? { conversationId: b.conversationId } : {}),
+      ...(b.contextIds ? { contextIds: b.contextIds } : {}),
     });
 
     let queryEmbedding: number[] | null = null;
@@ -1113,15 +1281,22 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
     }
 
     if (opts.context) {
+      const [allowedConnections, departmentNames] = await Promise.all([
+        effectiveAllowedConnections(req, c, b.allowedConnections),
+        resolveDepartmentNamesBestEffort(),
+      ]);
       return opts.context.search({
         plan,
         query: b.query,
         queryEmbedding,
         ...(b.modalities ? { modalities: b.modalities } : {}),
+        allowedConnections,
         limit: b.limit,
         ...(c.runId ? { runId: c.runId } : {}),
         ...(b.turnSeq !== undefined ? { turnSeq: b.turnSeq } : {}),
         mode: b.mode,
+        ...(opts.rerank ? { rerank: opts.rerank } : {}),
+        ...(departmentNames ? { departmentNames } : {}),
       });
     }
 
@@ -1175,20 +1350,37 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
   app.post("/v1/context/read", async (req) => {
     const c = await caller(req);
     const b = ContextReadRequest.parse(req.body);
-    const plan = buildEffectiveContextPlan({
-      tenant: c.tenant,
-      userId: c.user,
-      spaceId: c.spaceId,
-      ...(c.deptAncestors ? { deptAncestors: c.deptAncestors } : {}),
+    const plan = callerPlan(c, {
+      ...(b.threadId ? { threadId: b.threadId } : {}),
+      ...(b.conversationId ? { conversationId: b.conversationId } : {}),
     });
 
+    let sharedReadGrant: { allowed: boolean; pinnedVersion?: string; shareId?: string; contextId?: string } = { allowed: false };
     if (b.scope && !plan.allowedScopes.includes(b.scope)) {
-      throw new HttpError(403, "forbidden", "requested scope is outside caller context plan");
+      if (opts.context) {
+        sharedReadGrant = await opts.context.hasContextShareForSource(c.tenant, plan, b.scope, b.sourceId, b.versionId);
+      }
+      if (!sharedReadGrant.allowed) {
+        throw new HttpError(403, "forbidden", "requested scope is outside caller context plan");
+      }
+    }
+
+    if (c.excludeConfidential && opts.context) {
+      const scopesToCheck = b.scope ? [b.scope] : plan.allowedScopes;
+      for (const sc of scopesToCheck) {
+        const meta = await lookupSourceCurationMeta(c.tenant, sc, b.sourceId);
+        if (meta?.sensitivity === "confidential") {
+          throw new HttpError(403, "forbidden", "confidential context is blocked when external tools are enabled");
+        }
+      }
     }
 
     if (opts.context) {
+      const effectiveVersion = sharedReadGrant.pinnedVersion ?? b.versionId;
       const chunks = await opts.context.readSourceChunks(c.tenant, plan.allowedScopes, b.sourceId, {
         ...(b.scope ? { scope: b.scope } : {}),
+        ...(effectiveVersion ? { versionId: effectiveVersion } : {}),
+        plan,
         ...(b.anchor ? { anchor: b.anchor } : {}),
         expandSiblings: b.expandSiblings,
         limit: 16,
@@ -1213,11 +1405,12 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
             parentId: ch.parentId,
             sectionPath: ch.sectionPath,
             text: ch.body,
+            modality: ch.modality,
             anchor: ch.anchor,
           })),
           anchor: b.anchor ?? first.anchor,
           truncated,
-          containsSharedContext: isSharedOrOrgScope(first.scope),
+          containsSharedContext: isSharedOrOrgScope(first.scope) || first.scope !== c.spaceId || Boolean(sharedReadGrant.shareId),
           untrusted: true as const,
         };
       }
@@ -1229,6 +1422,37 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
       if (targetScope === c.spaceId) {
         const row = await db.as(c.tenant, c.spaceId, async (q) => currentFile(q, b.sourceId));
         if (row) {
+          const blocksKey = objects.key(c.tenant, c.spaceId, `.derived/${row.path}.blocks.json`);
+          const cachedHead = await objects.head(blocksKey).catch(() => undefined);
+          if (cachedHead) {
+            try {
+              const raw = await objects.get(blocksKey, cachedHead.versionId === "null" ? undefined : cachedHead.versionId);
+              const parsed = ContextBlocksDocument.safeParse(JSON.parse(Buffer.from(raw).toString("utf8")));
+              if (parsed.success && parsed.data.sha256 === row.sha256 && parsed.data.blocks.length > 0) {
+                let text = parsed.data.blocks
+                  .map((blk) => (blk.sectionPath ? `## ${blk.sectionPath}\n${blk.text}` : blk.text))
+                  .join("\n\n");
+                let truncated = false;
+                if (text.length > b.maxChars) {
+                  text = text.slice(0, b.maxChars);
+                  truncated = true;
+                }
+                return {
+                  sourceId: row.path,
+                  scope: c.spaceId,
+                  title: fileTitleFromPath(row.path),
+                  text,
+                  blocks: parsed.data.blocks.slice(0, 20),
+                  ...(b.anchor ? { anchor: b.anchor } : {}),
+                  truncated,
+                  containsSharedContext: isSharedOrOrgScope(c.spaceId),
+                  untrusted: true as const,
+                };
+              }
+            } catch {
+              // Fall through to native extraction
+            }
+          }
           const bytes = await objects.get(
             objects.key(c.tenant, c.spaceId, row.path),
             row.version_id === "null" ? undefined : row.version_id,
@@ -1266,16 +1490,14 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
   app.post("/v1/context/list", async (req) => {
     const c = await caller(req);
     const b = ContextListRequest.parse(req.body ?? {});
-    const plan = buildEffectiveContextPlan({
-      tenant: c.tenant,
-      userId: c.user,
-      spaceId: c.spaceId,
-      ...(c.deptAncestors ? { deptAncestors: c.deptAncestors } : {}),
+    const plan = callerPlan(c, {
+      ...(b.threadId ? { threadId: b.threadId } : {}),
+      ...(b.conversationId ? { conversationId: b.conversationId } : {}),
     });
 
     if (opts.context) {
       try {
-        const items = await opts.context.listSources(c.tenant, plan.allowedScopes, b.limit);
+        const items = await opts.context.listSources(c.tenant, plan.allowedScopes, b.limit, plan);
         return { items, degraded: false };
       } catch {
         // Fall through to degraded catalog listing
@@ -1309,52 +1531,652 @@ export function buildSpaceServer(opts: SpaceServerOptions): FastifyInstance {
   app.post("/v1/context/blocks", async (req) => {
     const c = await caller(req);
     const b = ContextBlocksRequest.parse(req.body);
-    const path = SpacePath.parse(b.path);
-    if (path.startsWith(".derived/")) throw new HttpError(400, "invalid_request", "cannot read blocks for .derived/ path");
-
-    const row = await db.as(c.tenant, c.spaceId, async (q) => {
-      const allowed = (await canRead(q, c, path)) || (c.role === "agent" && isIndexableFilePath(path));
-      return allowed ? currentFile(q, path) : undefined;
-    });
+    const authz = await authorizeContextFile(c, b);
+    const row = authz.row;
     if (!row) throw notFound();
 
-    const blocksKey = objects.key(c.tenant, c.spaceId, `.derived/${path}.blocks.json`);
-    const cachedHead = await objects.head(blocksKey).catch(() => undefined);
-    if (cachedHead) {
-      try {
-        const raw = await objects.get(blocksKey, cachedHead.versionId === "null" ? undefined : cachedHead.versionId);
-        const parsed = ContextBlocksDocument.safeParse(JSON.parse(Buffer.from(raw).toString("utf8")));
-        if (parsed.success && parsed.data.sha256 === row.sha256) {
-          return {
-            path: row.path,
-            mediaType: parsed.data.mediaType,
-            ...(parsed.data.totalPages ? { totalPages: parsed.data.totalPages } : {}),
-            blocks: parsed.data.blocks,
-          };
+    const curationFields = authz.curationMeta
+      ? {
+          ...(authz.curationMeta.verified ? { verified: true } : {}),
+          sensitivity: authz.curationMeta.sensitivity,
+          ...(authz.curationMeta.expiresAt ? { expiresAt: authz.curationMeta.expiresAt } : {}),
         }
-      } catch {
-        // Re-extract below
+      : {};
+
+    const useCurrentDerived = !authz.effectiveVersionId || authz.effectiveVersionId === row.version_id;
+    const blocksKey = objects.key(c.tenant, authz.targetScope, `.derived/${authz.path}.blocks.json`);
+    if (useCurrentDerived) {
+      const cachedHead = await objects.head(blocksKey).catch(() => undefined);
+      if (cachedHead) {
+        try {
+          const raw = await objects.get(blocksKey, cachedHead.versionId === "null" ? undefined : cachedHead.versionId);
+          const parsed = ContextBlocksDocument.safeParse(JSON.parse(Buffer.from(raw).toString("utf8")));
+          if (parsed.success && parsed.data.sha256 === row.sha256) {
+            return {
+              path: row.path,
+              mediaType: parsed.data.mediaType,
+              ...(parsed.data.totalPages ? { totalPages: parsed.data.totalPages } : {}),
+              blocks: parsed.data.blocks,
+              ...curationFields,
+            };
+          }
+        } catch {
+          // Re-extract below
+        }
       }
     }
 
-    const bytes = await objects.get(
-      objects.key(c.tenant, c.spaceId, row.path),
-      row.version_id === "null" ? undefined : row.version_id,
-    );
+    const objectVersion =
+      authz.effectiveVersionId && authz.effectiveVersionId !== "null"
+        ? authz.effectiveVersionId
+        : row.version_id === "null"
+          ? undefined
+          : row.version_id;
+    const bytes = await objects.get(objects.key(c.tenant, authz.targetScope, row.path), objectVersion);
     const extracted = await extractDocumentBlocks({
       path: row.path,
       mediaType: row.media_type,
-      sha256: row.sha256,
+      sha256: createHash("sha256").update(bytes).digest("hex"),
       bytes,
     });
-    // Cache `.derived/{path}.blocks.json` best-effort in S3
-    await objects.put(blocksKey, Buffer.from(JSON.stringify(extracted.document), "utf8"), "application/json").catch(() => undefined);
+    if (useCurrentDerived) {
+      await objects.put(blocksKey, Buffer.from(JSON.stringify(extracted.document), "utf8"), "application/json").catch(() => undefined);
+    }
     return {
       path: row.path,
       mediaType: extracted.document.mediaType,
       ...(extracted.document.totalPages ? { totalPages: extracted.document.totalPages } : {}),
       blocks: extracted.document.blocks,
+      ...curationFields,
     };
+  });
+
+  // --- Stage 3: Named Contexts & Live/Snapshot Sharing (`/v1/contexts/*`) ----------------------
+
+  const requireContextStore = (): ContextStore => {
+    if (!opts.context) throw new HttpError(503, "unavailable", "context store is not configured");
+    return opts.context;
+  };
+  const canMutateContexts = (c: Caller): boolean => canMemberWrite(c) || c.role === "agent";
+
+  const validateMembersOwnership = async (
+    store: ContextStore,
+    c: Caller,
+    members: readonly ContextMemberInput[],
+  ): Promise<ContextMemberInput[]> => {
+    const normalized: ContextMemberInput[] = [];
+    for (const m of members) {
+      const refScope = m.refScope ?? c.spaceId;
+      if (m.refType === "context") {
+        const ok = await store.canReferenceContext(c.tenant, c.spaceId, m.refId);
+        if (!ok) {
+          throw new HttpError(403, "forbidden", `cannot reference context outside caller scope: ${m.refId}`);
+        }
+        normalized.push({ ...m, refScope });
+      } else {
+        if (refScope !== c.spaceId) {
+          throw new HttpError(403, "forbidden", "member refScope must belong to caller space");
+        }
+        normalized.push({ ...m, refScope: c.spaceId });
+      }
+    }
+    return normalized;
+  };
+
+  app.get<{ Querystring: { includeShared?: string; threadId?: string; conversationId?: string } }>("/v1/contexts", async (req) => {
+    const c = await caller(req);
+    const store = requireContextStore();
+    const plan = callerPlan(c, {
+      ...(req.query.threadId ? { threadId: req.query.threadId } : {}),
+      ...(req.query.conversationId ? { conversationId: req.query.conversationId } : {}),
+    });
+    const includeShared = req.query.includeShared !== "false";
+    const departmentNames = await resolveDepartmentNamesBestEffort();
+    const contexts = await store.listContexts(c.tenant, {
+      scopeId: c.spaceId,
+      allowedScopes: plan.allowedScopes,
+      targets: plan.targets,
+      includeShared,
+      ...(departmentNames ? { departmentNames } : {}),
+    });
+    return { contexts };
+  });
+
+  app.get<{ Querystring: { threadId?: string; conversationId?: string; spaceTitle?: string; threadTitle?: string } }>(
+    "/v1/contexts/active",
+    async (req) => {
+      const c = await caller(req);
+      const store = requireContextStore();
+      const plan = callerPlan(c, {
+        ...(req.query.threadId ? { threadId: req.query.threadId } : {}),
+        ...(req.query.conversationId ? { conversationId: req.query.conversationId } : {}),
+      });
+      const departmentNames = await resolveDepartmentNamesBestEffort();
+      return store.listActiveContexts(c.tenant, plan, {
+        ...(req.query.spaceTitle ? { spaceTitle: req.query.spaceTitle } : {}),
+        ...(req.query.threadTitle ? { threadTitle: req.query.threadTitle } : {}),
+        ...(departmentNames ? { departmentNames } : {}),
+      });
+    },
+  );
+
+  app.post("/v1/contexts", async (req) => {
+    const c = await caller(req);
+    if (!canMutateContexts(c)) throw new HttpError(403, "forbidden", "creating contexts requires owner or editor role");
+    const store = requireContextStore();
+    const b = CreateNamedContextRequest.parse(req.body);
+    const members = b.members ? await validateMembersOwnership(store, c, b.members) : [];
+    const created = await store.createContext(c.tenant, {
+      scopeId: c.spaceId,
+      ...(b.threadId ? { threadId: b.threadId } : {}),
+      name: b.name,
+      ...(b.description !== undefined ? { description: b.description } : {}),
+      createdBy: c.user,
+      members,
+    });
+    return { context: created };
+  });
+
+  app.get<{ Params: { contextId: string }; Querystring: { threadId?: string; conversationId?: string } }>(
+    "/v1/contexts/:contextId",
+    async (req) => {
+      const c = await caller(req);
+      const store = requireContextStore();
+      const plan = callerPlan(c, {
+        ...(req.query.threadId ? { threadId: req.query.threadId } : {}),
+        ...(req.query.conversationId ? { conversationId: req.query.conversationId } : {}),
+      });
+      const departmentNames = await resolveDepartmentNamesBestEffort();
+      const detail = await store.getContext(c.tenant, req.params.contextId, {
+        scopeId: c.spaceId,
+        allowedScopes: plan.allowedScopes,
+        targets: plan.targets,
+        ...(departmentNames ? { departmentNames } : {}),
+      });
+      if (!detail) throw notFound();
+      return { context: detail };
+    },
+  );
+
+  app.patch<{ Params: { contextId: string } }>("/v1/contexts/:contextId", async (req) => {
+    const c = await caller(req);
+    if (!canMutateContexts(c)) throw new HttpError(403, "forbidden", "updating contexts requires owner or editor role");
+    const store = requireContextStore();
+    const b = UpdateNamedContextRequest.parse(req.body);
+    const updated = await store.updateContext(c.tenant, req.params.contextId, c.spaceId, {
+      ...(b.name !== undefined ? { name: b.name } : {}),
+      ...(b.description !== undefined ? { description: b.description } : {}),
+      ...(b.archive !== undefined ? { archive: b.archive } : {}),
+    });
+    if (!updated) throw notFound();
+    return { context: updated };
+  });
+
+  app.post<{ Params: { contextId: string } }>("/v1/contexts/:contextId/members", async (req) => {
+    const c = await caller(req);
+    if (!canMutateContexts(c)) throw new HttpError(403, "forbidden", "editing context members requires owner or editor role");
+    const store = requireContextStore();
+    const b = AddContextMembersRequest.parse(req.body);
+    const membersInput = await validateMembersOwnership(store, c, b.members);
+    const members = await store.addContextMembers(c.tenant, req.params.contextId, c.spaceId, c.user, membersInput);
+    if (!members) throw notFound();
+    return { contextId: req.params.contextId, members };
+  });
+
+  app.delete<{ Params: { contextId: string } }>("/v1/contexts/:contextId/members", async (req) => {
+    const c = await caller(req);
+    if (!canMutateContexts(c)) throw new HttpError(403, "forbidden", "editing context members requires owner or editor role");
+    const store = requireContextStore();
+    const b = RemoveContextMemberRequest.parse(req.body);
+    const members = await store.removeContextMember(c.tenant, req.params.contextId, c.spaceId, b);
+    if (!members) throw notFound();
+    return { contextId: req.params.contextId, members };
+  });
+
+  app.post<{ Params: { contextId: string } }>("/v1/contexts/:contextId/shares", async (req) => {
+    const c = await caller(req);
+    if (!canMutateContexts(c)) throw new HttpError(403, "forbidden", "sharing contexts requires owner or editor role");
+    const store = requireContextStore();
+    const b = ShareContextRequest.parse(req.body);
+    const share = await store.shareContext(c.tenant, req.params.contextId, c.spaceId, c.user, b);
+    if (!share) throw notFound();
+    return { share };
+  });
+
+  app.delete<{ Params: { contextId: string; shareId: string } }>("/v1/contexts/:contextId/shares/:shareId", async (req) => {
+    const c = await caller(req);
+    if (!canMutateContexts(c)) throw new HttpError(403, "forbidden", "revoking context shares requires owner or editor role");
+    const store = requireContextStore();
+    const revoked = await store.revokeContextShare(c.tenant, req.params.contextId, req.params.shareId, c.spaceId);
+    if (!revoked) throw notFound();
+    return { contextId: req.params.contextId, shareId: req.params.shareId, revoked: true as const };
+  });
+
+  // --- Stage 4: Tabular File Preview/Download, PG Datasets & DB Semantic Catalog ---------------
+
+  const authorizeContextFile = async (
+    c: Caller,
+    b: { path: string; sourceScope?: string; versionId?: string; threadId?: string; conversationId?: string },
+  ): Promise<{
+    path: string;
+    targetScope: string;
+    effectiveVersionId?: string;
+    row?: FileRow;
+    containsSharedContext: boolean;
+    curationMeta?: { verified: boolean; sensitivity: ContextSensitivity; expiresAt?: string };
+  }> => {
+    const path = SpacePath.parse(b.path);
+    if (path.startsWith(".derived/")) throw new HttpError(400, "invalid_request", "cannot access .derived/ path");
+
+    const targetScope = b.sourceScope ?? c.spaceId;
+    let effectiveVersionId = b.versionId;
+    let shareId: string | undefined;
+
+    if (targetScope !== c.spaceId) {
+      const plan = callerPlan(c, {
+        ...(b.threadId ? { threadId: b.threadId } : {}),
+        ...(b.conversationId ? { conversationId: b.conversationId } : {}),
+      });
+      if (!plan.allowedScopes.includes(targetScope)) {
+        if (!opts.context) throw new HttpError(403, "forbidden", "shared context access requires context store");
+        const grant = await opts.context.hasContextShareForSource(c.tenant, plan, targetScope, path, b.versionId);
+        if (!grant.allowed) {
+          throw new HttpError(403, "forbidden", "shared context access denied");
+        }
+        if (grant.pinnedVersion) effectiveVersionId = grant.pinnedVersion;
+        shareId = grant.shareId;
+      }
+    }
+
+    const curationMeta = await lookupSourceCurationMeta(c.tenant, targetScope, path);
+    if (c.excludeConfidential && curationMeta?.sensitivity === "confidential") {
+      throw new HttpError(403, "forbidden", "confidential context is blocked when external tools are enabled");
+    }
+
+    const row = await db.as(c.tenant, targetScope, async (q) => {
+      if (targetScope === c.spaceId) {
+        const allowed = (await canRead(q, c, path)) || (c.role === "agent" && isIndexableFilePath(path));
+        return allowed ? currentFile(q, path) : undefined;
+      }
+      return currentFile(q, path);
+    });
+
+    return {
+      path,
+      targetScope,
+      ...(effectiveVersionId ? { effectiveVersionId } : {}),
+      ...(row ? { row } : {}),
+      containsSharedContext: isSharedOrOrgScope(targetScope) || targetScope !== c.spaceId || Boolean(shareId),
+      ...(curationMeta ? { curationMeta } : {}),
+    };
+  };
+
+  app.post("/v1/context/table", async (req): Promise<ContextTablePreviewResponse> => {
+    const c = await caller(req);
+    const b = ContextTablePreviewRequest.parse(req.body);
+    if (!isTabularPath(b.path)) {
+      throw new HttpError(400, "invalid_request", "path must be a tabular file (.xlsx, .csv, or .tsv)");
+    }
+    const authz = await authorizeContextFile(c, b);
+    const curationFields = authz.curationMeta
+      ? {
+          ...(authz.curationMeta.verified ? { verified: true } : {}),
+          sensitivity: authz.curationMeta.sensitivity,
+          ...(authz.curationMeta.expiresAt ? { expiresAt: authz.curationMeta.expiresAt } : {}),
+        }
+      : {};
+    const objectVersion =
+      authz.effectiveVersionId && authz.effectiveVersionId !== "null"
+        ? authz.effectiveVersionId
+        : authz.row && authz.row.version_id !== "null"
+          ? authz.row.version_id
+          : undefined;
+
+    if (authz.row || objectVersion) {
+      try {
+        const bytes = await objects.get(objects.key(c.tenant, authz.targetScope, authz.path), objectVersion);
+        const preview = await buildTablePreview(authz.path, bytes, { maxRowsPerSheet: MAX_TABULAR_PREVIEW_ROWS });
+        return { ...preview, ...curationFields };
+      } catch (err) {
+        if (err instanceof TabularParseError) {
+          throw new HttpError(err.code === "too_large" ? 413 : 422, err.code, err.message);
+        }
+        // Snapshot binary may have been pruned; fall back to cached `.derived/{path}.schema.json` sample rows
+      }
+    }
+
+    const schemaKey = objects.key(c.tenant, authz.targetScope, `.derived/${authz.path}.schema.json`);
+    const schemaHead = await objects.head(schemaKey).catch(() => undefined);
+    if (schemaHead) {
+      try {
+        const raw = await objects.get(schemaKey, schemaHead.versionId === "null" ? undefined : schemaHead.versionId);
+        const parsed = ContextTableSchemaDocument.safeParse(JSON.parse(Buffer.from(raw).toString("utf8")));
+        if (parsed.success) {
+          return {
+            path: authz.path,
+            format: parsed.data.format,
+            sheets: parsed.data.sheets.map((s) => ({
+              name: s.name,
+              columns: s.columns.map((col) => col.name),
+              rows: s.sampleRows,
+              totalRows: s.rowCount,
+              truncated: s.rowCount > s.sampleRows.length,
+            })),
+            ...curationFields,
+          };
+        }
+      } catch {
+        // Fall through to 404
+      }
+    }
+    throw notFound();
+  });
+
+  app.post("/v1/context/file-download-url", async (req) => {
+    const c = await caller(req);
+    const b = ContextTablePreviewRequest.parse(req.body);
+    const authz = await authorizeContextFile(c, b);
+    if (!authz.row && !authz.effectiveVersionId) throw notFound();
+    const objectVersion =
+      authz.effectiveVersionId && authz.effectiveVersionId !== "null"
+        ? authz.effectiveVersionId
+        : authz.row && authz.row.version_id !== "null"
+          ? authz.row.version_id
+          : undefined;
+    const ttl = opts.downloadTtlSec ?? 300;
+    const url = await objects.downloadUrl(objects.key(c.tenant, authz.targetScope, authz.path), ttl, objectVersion);
+    return {
+      url,
+      path: authz.path,
+      scope: authz.targetScope,
+      ...(objectVersion ? { versionId: objectVersion } : {}),
+      containsSharedContext: authz.containsSharedContext,
+      expiresAt: new Date(now().getTime() + ttl * 1000).toISOString(),
+    };
+  });
+
+  app.post("/v1/context/db-catalog/query", async (req) => {
+    const c = await caller(req);
+    const store = requireContextStore();
+    const b = DbCatalogQueryBody.parse(req.body ?? {});
+    const plan = buildEffectiveContextPlan({
+      tenant: c.tenant,
+      userId: c.user,
+      spaceId: c.spaceId,
+      ...(b.threadId ? { threadId: b.threadId } : {}),
+      ...(b.conversationId ? { conversationId: b.conversationId } : {}),
+      ...(c.deptAncestors ? { deptAncestors: c.deptAncestors } : {}),
+    });
+    const allowedConnections = await effectiveAllowedConnections(req, c, b.allowedConnections);
+    const res = await store.searchDbCatalog(c.tenant, {
+      plan,
+      allowedConnections,
+      ...(b.connectionId ? { connectionId: b.connectionId } : {}),
+      ...(b.query !== undefined ? { query: b.query } : {}),
+      limit: b.limit,
+    });
+    return {
+      sourceType: "db" as const,
+      engine: "db_catalog" as const,
+      columns: [],
+      rows: [],
+      totalMatched: res.matches.length,
+      truncated: false,
+      dbMatches: res.matches,
+      containsSharedContext: res.containsSharedContext,
+      untrusted: true as const,
+    };
+  });
+
+  app.get<{ Querystring: { limit?: string; threadId?: string; conversationId?: string } }>("/v1/context/datasets", async (req) => {
+    const c = await caller(req);
+    const store = requireContextStore();
+    const plan = buildEffectiveContextPlan({
+      tenant: c.tenant,
+      userId: c.user,
+      spaceId: c.spaceId,
+      ...(req.query.threadId ? { threadId: req.query.threadId } : {}),
+      ...(req.query.conversationId ? { conversationId: req.query.conversationId } : {}),
+      ...(c.deptAncestors ? { deptAncestors: c.deptAncestors } : {}),
+    });
+    const rawLimit = req.query.limit ? Number(req.query.limit) : 50;
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(Math.trunc(rawLimit), 200)) : 50;
+    const datasets = await store.listDatasets(c.tenant, plan, limit);
+    return { datasets };
+  });
+
+  app.post("/v1/context/datasets", async (req) => {
+    const c = await caller(req);
+    if (!canMutateContexts(c)) throw new HttpError(403, "forbidden", "creating datasets requires owner or editor role");
+    const store = requireContextStore();
+    const b = CreateDatasetRequest.parse(req.body);
+    const dataset = await store.createDataset(c.tenant, {
+      scope: c.spaceId,
+      name: b.name,
+      ...(b.description !== undefined ? { description: b.description } : {}),
+      columns: b.columns,
+      ...(b.rows ? { rows: b.rows } : {}),
+      createdBy: c.user,
+    });
+    return { dataset };
+  });
+
+  app.get<{ Params: { datasetId: string }; Querystring: { includeRows?: string; rowLimit?: string; threadId?: string; conversationId?: string } }>(
+    "/v1/context/datasets/:datasetId",
+    async (req) => {
+      const c = await caller(req);
+      const store = requireContextStore();
+      const plan = buildEffectiveContextPlan({
+        tenant: c.tenant,
+        userId: c.user,
+        spaceId: c.spaceId,
+        ...(req.query.threadId ? { threadId: req.query.threadId } : {}),
+        ...(req.query.conversationId ? { conversationId: req.query.conversationId } : {}),
+        ...(c.deptAncestors ? { deptAncestors: c.deptAncestors } : {}),
+      });
+      const includeRows = req.query.includeRows !== "false";
+      const rawRowLimit = req.query.rowLimit ? Number(req.query.rowLimit) : 1000;
+      const rowLimit = Number.isFinite(rawRowLimit) ? Math.max(1, Math.min(Math.trunc(rawRowLimit), 100_000)) : 1000;
+      const found = await store.getDataset(c.tenant, req.params.datasetId, plan, { includeRows, rowLimit });
+      if (!found) throw notFound();
+      return { dataset: found.dataset, readOnly: found.readOnly };
+    },
+  );
+
+  app.put<{ Params: { datasetId: string } }>("/v1/context/datasets/:datasetId", async (req) => {
+    const c = await caller(req);
+    if (!canMutateContexts(c)) throw new HttpError(403, "forbidden", "updating datasets requires owner or editor role");
+    const store = requireContextStore();
+    const b = UpsertDatasetRowsRequest.parse(req.body);
+    const updated = await store.upsertDatasetRows(c.tenant, req.params.datasetId, c.spaceId, {
+      ...(b.columns ? { columns: b.columns } : {}),
+      rows: b.rows,
+      mode: b.mode,
+    });
+    if (!updated) throw notFound();
+    return { dataset: updated };
+  });
+
+  app.delete<{ Params: { datasetId: string } }>("/v1/context/datasets/:datasetId", async (req) => {
+    const c = await caller(req);
+    if (!canMutateContexts(c)) throw new HttpError(403, "forbidden", "deleting datasets requires owner or editor role");
+    const store = requireContextStore();
+    const deleted = await store.deleteDataset(c.tenant, req.params.datasetId, c.spaceId);
+    if (!deleted) throw notFound();
+    return { datasetId: req.params.datasetId, deleted: true as const };
+  });
+
+  app.post<{ Params: { datasetId: string } }>("/v1/context/datasets/:datasetId/query", async (req) => {
+    const c = await caller(req);
+    const store = requireContextStore();
+    const b = DatasetQueryBody.parse(req.body ?? {});
+    const plan = buildEffectiveContextPlan({
+      tenant: c.tenant,
+      userId: c.user,
+      spaceId: c.spaceId,
+      ...(b.threadId ? { threadId: b.threadId } : {}),
+      ...(b.conversationId ? { conversationId: b.conversationId } : {}),
+      ...(c.deptAncestors ? { deptAncestors: c.deptAncestors } : {}),
+    });
+    try {
+      const result = await store.queryDataset(c.tenant, {
+        plan,
+        datasetId: req.params.datasetId,
+        ...(b.sql ? { sql: b.sql } : {}),
+        ...(b.select ? { select: b.select } : {}),
+        ...(b.filters ? { filters: b.filters } : {}),
+        ...(b.groupBy ? { groupBy: b.groupBy } : {}),
+        ...(b.aggregates ? { aggregates: b.aggregates } : {}),
+        ...(b.orderBy ? { orderBy: b.orderBy } : {}),
+        limit: b.limit,
+        offset: b.offset,
+      });
+      if (!result) throw notFound();
+      return result;
+    } catch (err) {
+      if (err instanceof TabularQueryError) {
+        const status =
+          err.code === "forbidden" ? 403 : err.code === "not_found" ? 404 : err.code === "timeout" ? 504 : 400;
+        throw new HttpError(status, err.code, err.message);
+      }
+      throw err;
+    }
+  });
+
+  // --- Stage 5: Metadata-Only Governance API for Cortex Admin Console (`technical(req)`) -------
+
+  app.get<{
+    Params: { tenant: string };
+    Querystring: {
+      level?: string;
+      scopeId?: string;
+      verified?: string;
+      includeArchived?: string;
+      expiringBefore?: string;
+    };
+  }>("/v1/internal/contexts/:tenant", async (req) => {
+    technical(req);
+    const store = requireContextStore();
+    const level = req.query.level ? ContextLevel.parse(req.query.level) : undefined;
+    const verified =
+      req.query.verified === "true" ? true : req.query.verified === "false" ? false : undefined;
+    const includeArchived = req.query.includeArchived === "true";
+    const departmentNames = await resolveDepartmentNamesBestEffort();
+    const contexts = await store.listTenantContexts(req.params.tenant, {
+      ...(level ? { level } : {}),
+      ...(req.query.scopeId ? { scopeId: req.query.scopeId } : {}),
+      ...(verified !== undefined ? { verified } : {}),
+      includeArchived,
+      ...(req.query.expiringBefore ? { expiringBefore: req.query.expiringBefore } : {}),
+      ...(departmentNames ? { departmentNames } : {}),
+    });
+    return { contexts: contexts.map((ctx) => NamedContextSummary.parse(ctx)) };
+  });
+
+  app.post<{ Params: { tenant: string } }>("/v1/internal/contexts/:tenant", async (req) => {
+    technical(req);
+    const store = requireContextStore();
+    const b = InternalCreateOrgContextRequest.parse(req.body);
+    if (b.level === "department" && !b.departmentId) {
+      throw new HttpError(400, "invalid_request", "departmentId is required for department-level context");
+    }
+    const departmentNames = await resolveDepartmentNamesBestEffort();
+    const created = await store.createOrgContext(req.params.tenant, b, departmentNames);
+    return { context: NamedContextDetail.parse(created) };
+  });
+
+  app.get<{ Params: { tenant: string; contextId: string } }>(
+    "/v1/internal/contexts/:tenant/:contextId",
+    async (req) => {
+      technical(req);
+      const store = requireContextStore();
+      const departmentNames = await resolveDepartmentNamesBestEffort();
+      const detail = await store.getTenantContextAdmin(req.params.tenant, req.params.contextId, departmentNames);
+      if (!detail) throw notFound();
+      return { context: NamedContextDetail.parse(detail) };
+    },
+  );
+
+  app.patch<{ Params: { tenant: string; contextId: string } }>(
+    "/v1/internal/contexts/:tenant/:contextId",
+    async (req) => {
+      technical(req);
+      const store = requireContextStore();
+      const b = InternalCurateContextRequest.parse(req.body);
+      const departmentNames = await resolveDepartmentNamesBestEffort();
+      const updated = await store.curateContext(req.params.tenant, req.params.contextId, b, departmentNames);
+      if (!updated) throw notFound();
+      return { context: NamedContextSummary.parse(updated) };
+    },
+  );
+
+  app.post<{ Params: { tenant: string; contextId: string } }>(
+    "/v1/internal/contexts/:tenant/:contextId/promote",
+    async (req) => {
+      technical(req);
+      const store = requireContextStore();
+      const b = InternalPromoteContextRequest.parse(req.body);
+      const departmentNames = await resolveDepartmentNamesBestEffort();
+      const detail = await store.promoteToOrgContext(req.params.tenant, req.params.contextId, b, departmentNames);
+      if (!detail) throw notFound();
+      return { context: NamedContextDetail.parse(detail) };
+    },
+  );
+
+  app.delete<{ Params: { tenant: string; contextId: string; shareId: string } }>(
+    "/v1/internal/contexts/:tenant/:contextId/shares/:shareId",
+    async (req) => {
+      technical(req);
+      const store = requireContextStore();
+      const revoked = await store.revokeContextShareAdmin(
+        req.params.tenant,
+        req.params.contextId,
+        req.params.shareId,
+      );
+      if (!revoked) throw notFound();
+      return { contextId: req.params.contextId, shareId: req.params.shareId, revoked: true as const };
+    },
+  );
+
+  app.get<{
+    Params: { tenant: string };
+    Querystring: {
+      scope?: string;
+      verified?: string;
+      sensitivity?: string;
+      expiringBefore?: string;
+      status?: string;
+      limit?: string;
+    };
+  }>("/v1/internal/context-sources/:tenant", async (req) => {
+    technical(req);
+    const store = requireContextStore();
+    const verified =
+      req.query.verified === "true" ? true : req.query.verified === "false" ? false : undefined;
+    const sensitivity = req.query.sensitivity ? ContextSensitivity.parse(req.query.sensitivity) : undefined;
+    const status = req.query.status
+      ? z.union([IndexStatus, z.literal("deleted")]).parse(req.query.status)
+      : undefined;
+    const rawLimit = req.query.limit ? Number(req.query.limit) : undefined;
+    const limit = rawLimit !== undefined && Number.isFinite(rawLimit) ? Math.trunc(rawLimit) : undefined;
+    const sources = await store.listTenantSources(req.params.tenant, {
+      ...(req.query.scope ? { scope: req.query.scope } : {}),
+      ...(verified !== undefined ? { verified } : {}),
+      ...(sensitivity ? { sensitivity } : {}),
+      ...(req.query.expiringBefore ? { expiringBefore: req.query.expiringBefore } : {}),
+      ...(status ? { status } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return InternalContextSourcesResponse.parse({ sources });
+  });
+
+  app.patch<{ Params: { tenant: string } }>("/v1/internal/context-sources/:tenant", async (req) => {
+    technical(req);
+    const store = requireContextStore();
+    const b = InternalCurateSourceRequest.parse(req.body);
+    const updated = await store.curateSource(req.params.tenant, b);
+    if (!updated) throw notFound();
+    return { source: InternalContextSourceSummary.parse(updated) };
   });
 
   return app;
@@ -1379,25 +2201,25 @@ export async function purgeExpiredInbox(
     const s = (await q.query<{ inbox_retention_days: number }>("SELECT inbox_retention_days FROM spaces")).rows[0];
     if (!s) return [];
     const cutoff = new Date(now.getTime() - s.inbox_retention_days * 86_400_000);
-    const r = await q.query<{ path: string }>(
-      "UPDATE files SET deleted_at = $1 WHERE path LIKE 'inbox/%' AND current AND deleted_at IS NULL AND created_at < $2 RETURNING path",
+    const r = await q.query<{ path: string; media_type: string | null }>(
+      "UPDATE files SET deleted_at = $1 WHERE path LIKE 'inbox/%' AND current AND deleted_at IS NULL AND created_at < $2 RETURNING path, media_type",
       [now, cutoff],
     );
-    const paths = r.rows.map((x) => x.path);
-    for (const p of paths) {
-      if (!p.startsWith(".derived/")) {
+    const rows = r.rows;
+    for (const item of rows) {
+      if (!item.path.startsWith(".derived/")) {
         await insertSpaceOutbox(q, {
           event: "file.deleted",
           id: randomUUID(),
           tenant,
           scope,
           at: now.toISOString(),
-          sourceKind: "file",
-          sourceId: p,
+          sourceKind: sourceKindForSpaceFile(item.path, item.media_type),
+          sourceId: item.path,
         });
       }
     }
-    return paths;
+    return rows.map((x) => x.path);
   });
   for (const p of removed) {
     await objects.remove(objects.key(tenant, owner, p));
@@ -1405,7 +2227,11 @@ export async function purgeExpiredInbox(
       await indexBestEffort(() => search.deleteDocument(tenant, scope, "file", p));
     }
     if (context && !p.startsWith(".derived/")) {
-      await indexBestEffort(() => context.deleteSource(tenant, scope, "file", p));
+      await indexBestEffort(async () => {
+        await context.deleteSource(tenant, scope, "file", p);
+        await context.deleteSource(tenant, scope, "image", p);
+        await context.deleteSource(tenant, scope, "table", p);
+      });
     }
   }
   return removed;

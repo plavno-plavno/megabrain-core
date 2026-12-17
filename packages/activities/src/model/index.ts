@@ -15,3 +15,12 @@ export {
   type EmbedTextsOutput,
   type ResolvedEmbeddingRuntime,
 } from "./embedding-client.js";
+export {
+  loadRerankerEnvFallback,
+  RerankerClient,
+  type RerankDocumentInput,
+  type RerankerClientOptions,
+  type RerankerEnvFallback,
+  type RerankScoreItem,
+  type ResolvedRerankerRuntime,
+} from "./reranker-client.js";

@@ -89,6 +89,9 @@ importers:
       '@megabrain/page-skills':
         specifier: workspace:*
         version: link:../page-skills
+      '@megabrain/space':
+        specifier: workspace:*
+        version: link:../space
       '@megabrain/stream':
         specifier: workspace:*
         version: link:../stream

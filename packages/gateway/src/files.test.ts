@@ -469,4 +469,351 @@ describe("SpaceFiles", () => {
 
     await conn.dispose();
   });
+
+  it("proxies contexts.* WS messages, forwards sourceScope/versionId in context.blocks, and rejects sharing into a foreign Space", async () => {
+    const spaceCalls: Array<{ method: string; url: string; body?: unknown }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      const u = String(url).replace("http://space", "");
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      spaceCalls.push({ method: init?.method ?? "GET", url: u, body });
+      if (u.startsWith("/v1/contexts/active")) {
+        return new Response(
+          JSON.stringify({
+            items: [{ kind: "space", id: "shared:spc_a", label: "Space A" }],
+            hasDepartmentContext: false,
+            hasCompanyContext: false,
+          }),
+          { status: 200 },
+        );
+      }
+      if (u === "/v1/contexts" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            context: {
+              id: "ctx_1",
+              level: "space",
+              scopeId: "shared:spc_a",
+              spaceId: "spc_a",
+              name: "Тендер",
+              description: "",
+              isDefault: false,
+              verified: false,
+              memberCount: 1,
+              shareCount: 0,
+              createdBy: "user:2",
+              updatedAt: "2026-12-15T00:00:00Z",
+              members: [],
+              shares: [],
+              readOnly: false,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (u === "/v1/contexts/ctx_1/shares" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            share: {
+              id: "csh_1",
+              contextId: "ctx_1",
+              mode: "snapshot",
+              snapshotId: "csn_1",
+              targetType: "space",
+              targetId: "spc_b",
+              permissions: ["search", "read"],
+              canReshare: false,
+              grantedBy: "user:2",
+              createdAt: "2026-12-15T00:00:00Z",
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (u === "/v1/contexts/ctx_1/shares/csh_1" && init?.method === "DELETE") {
+        return new Response(JSON.stringify({ contextId: "ctx_1", shareId: "csh_1", revoked: true }), { status: 200 });
+      }
+      if (u === "/v1/context/blocks") {
+        return new Response(JSON.stringify({ path: "docs/offer.pdf", mediaType: "application/pdf", totalPages: 1, blocks: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ contexts: [] }), { status: 200 });
+    });
+
+    const sf = new SpaceFiles("http://space", async () => "harness-tok", { spaceToken: async () => "space-tok" });
+    const sent: ServerMessage[] = [];
+    const membership: Record<string, { role: "owner" | "editor" | "viewer" } | undefined> = {
+      spc_a: { role: "editor" },
+      spc_b: { role: "viewer" },
+      spc_viewer_only: { role: "viewer" },
+    };
+    const deps = {
+      runtime: { sendUserMessage: vi.fn(async () => true) },
+      gatewayId: "gw",
+      files: sf,
+      spaceAccess: {
+        getMember: async (_t: string, spaceId: string) => membership[spaceId],
+      },
+    } as unknown as ConnectionDeps;
+    const conn = new ClientConnection({ send: (m) => sent.push(m), close: () => undefined }, claims, deps);
+
+    await conn.onMessage(JSON.stringify({ type: "contexts.active", requestId: "c-act", spaceId: "spc_a", threadId: "pricing" }));
+    expect(sent).toContainEqual(
+      expect.objectContaining({ type: "contexts.active.result", requestId: "c-act", hasDepartmentContext: false }),
+    );
+
+    await conn.onMessage(JSON.stringify({ type: "contexts.create", requestId: "c-new", spaceId: "spc_a", name: "Тендер" }));
+    expect(sent).toContainEqual(expect.objectContaining({ type: "contexts.created", requestId: "c-new" }));
+
+    // Viewer cannot create a named context in a Space where they are read-only
+    await conn.onMessage(JSON.stringify({ type: "contexts.create", requestId: "c-view", spaceId: "spc_viewer_only", name: "No" }));
+    expect(sent).toContainEqual(expect.objectContaining({ type: "error", code: "forbidden", ref: "c-view" }));
+
+    // Sharing to a foreign Space where the caller is NOT a member is rejected with forbidden BEFORE hitting Space HTTP
+    const callsBeforeForeign = spaceCalls.length;
+    await conn.onMessage(
+      JSON.stringify({
+        type: "contexts.share",
+        requestId: "c-foreign",
+        spaceId: "spc_a",
+        contextId: "ctx_1",
+        mode: "snapshot",
+        targetType: "space",
+        targetId: "spc_foreign",
+      }),
+    );
+    expect(sent).toContainEqual(expect.objectContaining({ type: "error", code: "forbidden", ref: "c-foreign" }));
+    expect(spaceCalls.length).toBe(callsBeforeForeign);
+
+    // Sharing to Space B (where caller IS a member) succeeds
+    await conn.onMessage(
+      JSON.stringify({
+        type: "contexts.share",
+        requestId: "c-ok",
+        spaceId: "spc_a",
+        contextId: "ctx_1",
+        mode: "snapshot",
+        targetType: "space",
+        targetId: "spc_b",
+      }),
+    );
+    expect(sent).toContainEqual(expect.objectContaining({ type: "contexts.shared", requestId: "c-ok" }));
+
+    // Revoking share succeeds
+    await conn.onMessage(
+      JSON.stringify({ type: "contexts.share.revoke", requestId: "c-rev", spaceId: "spc_a", contextId: "ctx_1", shareId: "csh_1" }),
+    );
+    expect(sent).toContainEqual({ type: "contexts.share.revoked", requestId: "c-rev", contextId: "ctx_1", shareId: "csh_1" });
+
+    // context.blocks forwards sourceScope and versionId
+    await conn.onMessage(
+      JSON.stringify({
+        type: "context.blocks",
+        requestId: "c-blk",
+        spaceId: "spc_b",
+        path: "docs/offer.pdf",
+        sourceScope: "shared:spc_a",
+        versionId: "v1",
+      }),
+    );
+    expect(spaceCalls.find((c) => c.url === "/v1/context/blocks")?.body).toMatchObject({
+      path: "docs/offer.pdf",
+      sourceScope: "shared:spc_a",
+      versionId: "v1",
+    });
+
+    await conn.dispose();
+  });
+
+  it("space-context-stage-4: обрабатывает context.table -> context.table.result с проверкой членства в Space", async () => {
+    const spaceCalls: Array<{ url: string; body: unknown }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input)).pathname;
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      spaceCalls.push({ url, body });
+      if (url === "/v1/context/table") {
+        return ok({
+          path: "docs/sales.xlsx",
+          format: "xlsx",
+          sheets: [
+            {
+              name: "Продажи",
+              columns: ["Region", "Amount"],
+              rows: [{ Region: "Север", Amount: 100 }],
+              totalRows: 1,
+              truncated: false,
+            },
+          ],
+        });
+      }
+      return ok({});
+    });
+
+    const sf = new SpaceFiles("http://space", async () => "htok", { spaceToken: async () => "stok" });
+    const sent: ServerMessage[] = [];
+    const conn = new ClientConnection(
+      { send: (m) => sent.push(m), close: () => undefined },
+      claims,
+      {
+        runtime: { sendUserMessage: vi.fn(async () => true) },
+        gatewayId: "gw",
+        files: sf,
+        spaceAccess: {
+          getMember: async (_t: string, spaceId: string) =>
+            spaceId === "spc_b" ? { role: "viewer", spaceToken: "stok" } : null,
+          invalidateSpace: () => undefined,
+          invalidateUser: () => undefined,
+        },
+      } as unknown as ConnectionDeps,
+    );
+
+    // Allowed space member -> context.table.result
+    await conn.onMessage(
+      JSON.stringify({
+        type: "context.table",
+        requestId: "tbl-1",
+        spaceId: "spc_b",
+        path: "docs/sales.xlsx",
+        sourceScope: "shared:spc_a",
+        versionId: "v1",
+      }),
+    );
+    expect(sent).toContainEqual({
+      type: "context.table.result",
+      requestId: "tbl-1",
+      path: "docs/sales.xlsx",
+      format: "xlsx",
+      sheets: [
+        {
+          name: "Продажи",
+          columns: ["Region", "Amount"],
+          rows: [{ Region: "Север", Amount: 100 }],
+          totalRows: 1,
+          truncated: false,
+        },
+      ],
+    });
+    expect(spaceCalls.find((c) => c.url === "/v1/context/table")?.body).toMatchObject({
+      path: "docs/sales.xlsx",
+      sourceScope: "shared:spc_a",
+      versionId: "v1",
+    });
+
+    // Non-member space -> forbidden error before hitting Space API
+    const callsBefore = spaceCalls.length;
+    await conn.onMessage(
+      JSON.stringify({
+        type: "context.table",
+        requestId: "tbl-denied",
+        spaceId: "spc_foreign",
+        path: "docs/sales.xlsx",
+      }),
+    );
+    expect(sent).toContainEqual(expect.objectContaining({ type: "error", code: "forbidden", ref: "tbl-denied" }));
+    expect(spaceCalls.length).toBe(callsBefore);
+
+    await conn.dispose();
+  });
+
+  it("space-context-stage-5: запрещает contexts.share в department обычным ролям, разрешает кураторам и пробрасывает verified/sensitivity/expiresAt", async () => {
+    const spaceCalls: Array<{ url: string; body: unknown }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input)).pathname;
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      spaceCalls.push({ url, body });
+      if (url.endsWith("/shares")) {
+        return ok({
+          share: {
+            id: "csh_1",
+            contextId: "ctx_1",
+            mode: "live",
+            targetType: "department",
+            targetId: "10",
+            permissions: ["search", "read"],
+            canReshare: false,
+            grantedBy: "user:2",
+            createdAt: "2026-12-17T00:00:00.000Z",
+          },
+        });
+      }
+      if (url === "/v1/context/blocks") {
+        return ok({
+          path: "docs/policy.md",
+          mediaType: "text/markdown",
+          blocks: [{ blockIndex: 0, parentId: "p1", sectionPath: "1", text: "Текст", anchor: { kind: "doc", heading: "1" } }],
+          verified: true,
+          sensitivity: "internal",
+          expiresAt: "2027-06-01T00:00:00.000Z",
+        });
+      }
+      return ok({});
+    });
+
+    const sf = new SpaceFiles("http://space", async () => "htok", { spaceToken: async () => "stok" });
+
+    // Regular employee -> forbidden when sharing to department
+    const employeeSent: ServerMessage[] = [];
+    const employeeConn = new ClientConnection(
+      { send: (m) => employeeSent.push(m), close: () => undefined },
+      { ...claims, roles: ["employee"] },
+      {
+        runtime: { sendUserMessage: vi.fn(async () => true) },
+        gatewayId: "gw",
+        files: sf,
+      } as unknown as ConnectionDeps,
+    );
+    await employeeConn.onMessage(
+      JSON.stringify({
+        type: "contexts.share",
+        requestId: "sh-emp-denied",
+        contextId: "ctx_1",
+        mode: "live",
+        targetType: "department",
+        targetId: "10",
+      }),
+    );
+    expect(employeeSent).toContainEqual(expect.objectContaining({ type: "error", code: "forbidden", ref: "sh-emp-denied" }));
+    expect(spaceCalls).toHaveLength(0);
+    await employeeConn.dispose();
+
+    // context-curator -> allowed to share to department + context.blocks forwards verified/sensitivity/expiresAt
+    const curatorSent: ServerMessage[] = [];
+    const curatorConn = new ClientConnection(
+      { send: (m) => curatorSent.push(m), close: () => undefined },
+      { ...claims, roles: ["employee", "context-curator"] },
+      {
+        runtime: { sendUserMessage: vi.fn(async () => true) },
+        gatewayId: "gw",
+        files: sf,
+      } as unknown as ConnectionDeps,
+    );
+    await curatorConn.onMessage(
+      JSON.stringify({
+        type: "contexts.share",
+        requestId: "sh-cur-ok",
+        contextId: "ctx_1",
+        mode: "live",
+        targetType: "department",
+        targetId: "10",
+      }),
+    );
+    expect(curatorSent).toContainEqual(expect.objectContaining({ type: "contexts.shared", requestId: "sh-cur-ok" }));
+
+    await curatorConn.onMessage(
+      JSON.stringify({
+        type: "context.blocks",
+        requestId: "blk-meta",
+        path: "docs/policy.md",
+        sourceScope: "company:acme",
+      }),
+    );
+    expect(curatorSent).toContainEqual(
+      expect.objectContaining({
+        type: "context.blocks.result",
+        requestId: "blk-meta",
+        verified: true,
+        sensitivity: "internal",
+        expiresAt: "2027-06-01T00:00:00.000Z",
+      }),
+    );
+    await curatorConn.dispose();
+  });
 });

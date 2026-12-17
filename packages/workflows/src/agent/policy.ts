@@ -2,6 +2,7 @@
  * Tool call approval decision (spec `agent-workflow`, "Approval policies", "Approval session";
  * spec `device-tools-bridge`, "Approval for external send after reading local files"). Pure function.
  */
+import { CONTEXT_SHARE_TOOL_KEY } from "@megabrain/contracts";
 import type { ApprovalScope, RunTool } from "./types.js";
 
 export type ApprovalReason = "policy" | "local_read" | "untrusted_context";
@@ -23,6 +24,10 @@ export interface ApprovalContext {
 }
 
 export function planApproval(tool: RunTool, ctx: ApprovalContext): ApprovalDecisionPlan {
+  // Sharing a named context expands visibility boundary: ALWAYS require explicit per-call user approval (`space-context-stage-3`).
+  if (tool.key === CONTEXT_SHARE_TOOL_KEY || tool.key === `registry:${CONTEXT_SHARE_TOOL_KEY}`) {
+    return { kind: "ask", scope: "call", reason: "policy" };
+  }
   // Local files were read in this turn: outbound sends require approval under any policy.
   if (ctx.localReadInTurn && tool.risk !== "read" && tool.source !== "local") {
     return { kind: "ask", scope: "call", reason: "local_read" };

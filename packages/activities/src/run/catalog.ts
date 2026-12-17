@@ -1,6 +1,15 @@
 import { z } from "zod";
 import type { LOCAL_TOOLS, SYSTEM_TOOLS } from "@megabrain/contracts";
-import { ContextAnchor, ContextModality, FsListArgs, FsReadArgs, FsSearchArgs, FsStatArgs, FsUploadArgs } from "@megabrain/contracts";
+import {
+  ContextAnchor,
+  ContextModality,
+  ContextQueryRequest,
+  FsListArgs,
+  FsReadArgs,
+  FsSearchArgs,
+  FsStatArgs,
+  FsUploadArgs,
+} from "@megabrain/contracts";
 import { DocBlueprint, DocPatchOp } from "@megabrain/docx-kit";
 
 /** Tool description for the model: what it does and which arguments it accepts. */
@@ -79,12 +88,13 @@ export const BUILTIN_DESCRIPTORS: Readonly<Record<string, ToolDescriptor>> = {
   },
   "context.search": {
     description:
-      "Гибридный (семантический + полнотекстовый) поиск по доступным документам, файлам и контексту текущего пространства, отдела и компании. " +
+      "Гибридный (семантический + полнотекстовый) поиск по доступным документам, файлам, расшаренным контекстам и базе пространства, отдела и компании. " +
       "Возвращает релевантные фрагменты с citationId (S1, S2, …), точными якорями anchor (номер страницы PDF, раздел, строки кода) и пометкой untrusted: true.",
     inputSchema: schema(
       z.object({
         query: z.string().min(1).max(1000).describe("Поисковый запрос своими словами или точные термины/номера документов"),
-        modalities: z.array(ContextModality).min(1).max(6).optional().describe("Опциональный фильтр по модальности"),
+        contextIds: z.array(z.string().min(1).max(200)).min(1).max(20).optional().describe("Опциональный фильтр по ID именованных контекстов"),
+        modalities: z.array(ContextModality).min(1).max(7).optional().describe("Опциональный фильтр по модальности"),
         limit: z.number().int().min(1).max(20).optional().describe("Максимум фрагментов (по умолчанию 6)"),
       }),
     ),
@@ -97,6 +107,7 @@ export const BUILTIN_DESCRIPTORS: Readonly<Record<string, ToolDescriptor>> = {
       z.object({
         sourceId: z.string().min(1).max(1024).describe("Путь к файлу или ID источника из context.search@1 / context.list@1"),
         scope: z.string().min(1).max(256).optional().describe("Опциональный скоуп источника из результата поиска"),
+        versionId: z.string().min(1).max(200).optional().describe("Опциональный ID версии (например, из снимка контекста)"),
         anchor: ContextAnchor.optional().describe("Точный якорь фрагмента (например, { kind: 'pdf', page: 4 })"),
         expandSiblings: z.boolean().optional().describe("Включить соседние блоки (по умолчанию true)"),
         maxChars: z.number().int().min(200).max(40_000).optional().describe("Лимит символов ответа"),
@@ -108,6 +119,49 @@ export const BUILTIN_DESCRIPTORS: Readonly<Record<string, ToolDescriptor>> = {
     inputSchema: schema(
       z.object({
         limit: z.number().int().min(1).max(200).optional().describe("Максимум элементов (по умолчанию 50)"),
+      }),
+    ),
+  },
+  "context.query": {
+    description:
+      "Выполнить точный read-only табличный запрос (фильтры, группировки, агрегации count/sum/avg/min/max или одиночный SELECT) по Excel/CSV/TSV файлу (sourceType: 'file') или редактируемой таблице пространства (sourceType: 'dataset'), либо найти нужные таблицы/колонки/связи в каталоге подключённых БД (sourceType: 'db') перед вызовом MCP SQL-инструмента. " +
+      "Не исполняет живой SQL во внешних БД. Все данные возвращаются с untrusted: true и якорями table/db.",
+    inputSchema: schema(
+      ContextQueryRequest.omit({ allowedConnections: true, threadId: true, conversationId: true }),
+    ),
+  },
+  "context.save": {
+    description:
+      "Создать новый именованный контекст (подборку документов/таблиц/тредов) в текущем пространстве или добавить источники в существующий контекст по contextId. Требует подтверждения пользователя.",
+    inputSchema: schema(
+      z.object({
+        contextId: z.string().min(1).max(200).optional().describe("ID существующего контекста (если нужно добавить источники)"),
+        name: z.string().min(1).max(200).optional().describe("Название нового именованного контекста"),
+        description: z.string().max(2000).optional().describe("Краткое описание контекста"),
+        members: z
+          .array(
+            z.object({
+              refType: z.enum(["file", "prefix", "thread", "dataset", "context"]),
+              refId: z.string().min(1).max(1024).describe("Путь файла, префикс папки, ID треда, ID датасета или ID контекста"),
+              label: z.string().max(300).optional(),
+            }),
+          )
+          .min(1)
+          .max(100)
+          .optional(),
+      }),
+    ),
+  },
+  "context.share": {
+    description:
+      "Поделиться именованным контекстом в другой чат, тред или пространство в режиме live (живая ссылка) или snapshot (замороженный снимок версий). Всегда требует явного подтверждения пользователя.",
+    inputSchema: schema(
+      z.object({
+        contextId: z.string().min(1).max(200).describe("ID именованного контекста для передачи"),
+        mode: z.enum(["live", "snapshot"]).describe("live — живая ссылка; snapshot — замороженный снимок состава и версий"),
+        targetType: z.enum(["space", "thread", "conversation", "user", "department"]),
+        targetId: z.string().min(1).max(300).describe("ID целевого пространства, треда (spaceId/threadId), диалога или пользователя"),
+        expiresAt: z.string().optional().describe("Опциональный ISO-срок действия доступа"),
       }),
     ),
   },

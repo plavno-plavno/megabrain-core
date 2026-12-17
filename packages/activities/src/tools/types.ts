@@ -18,6 +18,8 @@ export interface ToolCallContext {
   readonly threadId?: string;
   /** Parent conversation/thread stream key for publishing durable progress events (e.g. `page.progress`). */
   readonly streamKey?: string;
+  /** Verified `mcp:<id>` connection IDs granted to this run (derived from capability token tools). */
+  readonly allowedConnections?: readonly string[];
   readonly signal: AbortSignal;
   /** Liveness heartbeat for a long-running call. */
   heartbeat(details?: unknown): void;

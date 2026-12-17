@@ -96,6 +96,7 @@ export interface ContextRetrievalActivities {
     runId: string;
     query: string;
     threadId?: string;
+    conversationId?: string;
     turnSeq?: number;
     limit?: number;
   }): Promise<{
@@ -725,13 +726,14 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
             runId: input.runId,
             query: rawQuery.slice(0, 1000),
             ...(input.threadId ? { threadId: input.threadId } : {}),
+            ...(input.kind === "harness" && !input.spaceId ? { conversationId } : {}),
             turnSeq: t.responseSeq,
             limit: 6,
           });
           if (retrieved.hits.length > 0) {
             t.contextHits = retrieved.hits;
             t.ambientSnippets = formatAmbientSnippetsBlock(retrieved.hits);
-            if (retrieved.containsSharedContext) {
+            if (retrieved.containsSharedContext || retrieved.hits.some((h) => h.sensitivity === "confidential")) {
               t.untrustedContextRead = true;
             }
           } else {
@@ -1056,12 +1058,28 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     }
     if (tool.source === "local" && (call.tool === "fs.read" || call.tool === "fs.search")) t.localRead = true;
     const routedName = routeTool(call.tool)?.name;
-    if ((routedName === "context.search" || routedName === "context.read") && out.ok && "output" in out) {
-      const payload = out.output as { containsSharedContext?: boolean; scope?: string; hits?: ContextSearchHit[] } | null;
+    if (
+      (routedName === "context.search" || routedName === "context.read" || routedName === "context.query") &&
+      out.ok &&
+      "output" in out
+    ) {
+      const payload = out.output as {
+        containsSharedContext?: boolean;
+        scope?: string;
+        sensitivity?: string;
+        hits?: ContextSearchHit[];
+      } | null;
       if (
         payload?.containsSharedContext ||
+        payload?.sensitivity === "confidential" ||
         (typeof payload?.scope === "string" && !payload.scope.startsWith("personal:")) ||
-        (Array.isArray(payload?.hits) && payload.hits.some((h) => typeof h?.scope === "string" && !h.scope.startsWith("personal:")))
+        (Array.isArray(payload?.hits) &&
+          payload.hits.some(
+            (h) =>
+              Boolean(h?.shareId) ||
+              h?.sensitivity === "confidential" ||
+              (typeof h?.scope === "string" && !h.scope.startsWith("personal:")),
+          ))
       ) {
         t.untrustedContextRead = true;
       }
@@ -1544,6 +1562,20 @@ export function summarizeToolCall(tool: string, input: unknown): string | undefi
     }
     case "context.list":
       return "Просматривает доступные документы";
+    case "context.query": {
+      const srcType = strField(rec, ["sourceType"]);
+      if (srcType === "db") {
+        return query ? `Ищет таблицы БД: «${shortText(query, 36)}»` : "Ищет таблицы в каталоге БД";
+      }
+      const target = fileBase(strField(rec, ["path", "datasetId"]));
+      return target ? `Анализирует таблицу ${target}` : "Выполняет запрос по таблице";
+    }
+    case "context.save": {
+      const ctxName = strField(rec, ["name"]);
+      return ctxName ? `Сохраняет контекст «${shortText(ctxName, 36)}»` : "Обновляет состав контекста";
+    }
+    case "context.share":
+      return "Делится контекстом";
     case "fs.search":
       return query ? `Ищет в файлах: «${shortText(query, 36)}»` : "Ищет в файлах";
     case "space.save_artifact": {

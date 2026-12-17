@@ -1,6 +1,7 @@
 import { ApplicationFailure, CompleteAsyncError, Context } from "@temporalio/activity";
 import { idempotencyKey, routeTool } from "@megabrain/contracts";
 import { CortexUnavailableError, RunRevokedError, type PermissionCache } from "@megabrain/auth";
+import { extractAllowedConnectionsFromTools } from "@megabrain/space";
 import type { BlobStore } from "../blob/store.js";
 import { redactSecrets } from "./redact.js";
 import { ToolError, type ExecuteToolInput, type ToolHandler, type ToolOutcome } from "./types.js";
@@ -47,11 +48,15 @@ export function createToolActivities(deps: ToolActivityDeps) {
       if (!route || !handler) return { ok: false, error: { code: "tool_unavailable", message: `tool ${input.tool} is not available` } };
 
       // Registry and connection tools are authorized only by the run's authorization token.
+      let allowedConnections: string[] | undefined;
       if (route.source === "registry" || route.source === "mcp") {
         try {
           const grant = await deps.permissions.get(input.runId);
           if (!grant.allows(input.tool)) {
             return { ok: false, error: { code: "denied", message: `tool ${input.tool} is not allowed for this run` } };
+          }
+          if (grant.tools) {
+            allowedConnections = extractAllowedConnectionsFromTools(Array.from(grant.tools.keys()));
           }
         } catch (e) {
           if (e instanceof RunRevokedError) {
@@ -84,6 +89,7 @@ export function createToolActivities(deps: ToolActivityDeps) {
           ...(input.spaceId ? { spaceId: input.spaceId } : {}),
           ...(input.threadId ? { threadId: input.threadId } : {}),
           ...(input.streamKey ? { streamKey: input.streamKey } : {}),
+          ...(allowedConnections !== undefined ? { allowedConnections } : {}),
           signal: ctx.cancellationSignal,
           heartbeat: (d) => ctx.heartbeat(d),
         });

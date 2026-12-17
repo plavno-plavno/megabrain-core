@@ -102,7 +102,7 @@ function createFakeSpaceDb() {
             const p = params[0] as string;
             const matched = files.filter((f) => f.tenant === tenant && f.space_id === scope && f.path === p && f.current && !f.deleted_at);
             for (const f of matched) f.deleted_at = new Date();
-            return { rows: matched.map((f) => ({ id: f.id })), rowCount: matched.length };
+            return { rows: matched.map((f) => ({ id: f.id, media_type: f.media_type })), rowCount: matched.length };
           }
           return { rows: [], rowCount: 0 };
         },
@@ -436,6 +436,140 @@ describe("space server: outbox, fast-path delete, and /v1/context/* retrieval", 
       });
       expect(revoked.statusCode).toBe(403);
     }
+
+    await app.close();
+  });
+
+  it("emits sourceKind=image for raster uploads/deletes and reads cached .derived blocks for images", async () => {
+    const fakeDb = createFakeSpaceDb();
+    const fakeObj = createFakeObjectStore();
+    const contextStore = new InMemoryContextStore();
+    const verifier = makeFakeVerifier({
+      tok_img: {
+        iss: "megabrain-cortex",
+        aud: "megabrain-space",
+        sub: "user:42",
+        tenant: "acme",
+        space_id: "shared:spc_1",
+        space_role: "editor",
+        jti: "jti-img",
+        iat: Math.floor(Date.now() / 1000),
+        exp: Math.floor(Date.now() / 1000) + 300,
+      },
+    });
+
+    const app = buildSpaceServer({
+      db: fakeDb.db,
+      objects: fakeObj.objects,
+      verifier,
+      technicalTokens: ["tech-1"],
+      context: contextStore,
+    });
+
+    const pngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+    const writeRes = await app.inject({
+      method: "POST",
+      url: "/v1/files/write",
+      headers: { authorization: "Bearer tok_img" },
+      payload: {
+        path: "inbox/addendum-scan.png",
+        content: pngHeader.toString("base64"),
+        encoding: "base64",
+        mediaType: "image/png",
+        originThreadId: "pricing",
+      },
+    });
+    expect(writeRes.statusCode).toBe(200);
+    expect(fakeDb.outbox.at(-1)?.payload).toMatchObject({
+      event: "file.upserted",
+      sourceKind: "image",
+      sourceId: "inbox/addendum-scan.png",
+      originThreadId: "pricing",
+    });
+
+    // Simulate cached VLM `.derived/inbox/addendum-scan.png.blocks.json`
+    const sha256 = createHash("sha256").update(pngHeader).digest("hex");
+    await fakeObj.objects.put(
+      fakeObj.objects.key("acme", "shared:spc_1", ".derived/inbox/addendum-scan.png.blocks.json"),
+      Buffer.from(
+        JSON.stringify({
+          version: 1,
+          path: "inbox/addendum-scan.png",
+          mediaType: "image/png",
+          sha256,
+          blocks: [
+            {
+              blockIndex: 0,
+              parentId: "img:r0",
+              sectionPath: "Пункт 2",
+              text: "Скидка 7% при предоплате",
+              modality: "ocr",
+              anchor: { kind: "image", bbox: [0.1, 0.25, 0.85, 0.45], quote: "Скидка 7%" },
+            },
+          ],
+        }),
+        "utf8",
+      ),
+      "application/json",
+    );
+
+    const blocksRes = await app.inject({
+      method: "POST",
+      url: "/v1/context/blocks",
+      headers: { authorization: "Bearer tok_img" },
+      payload: { path: "inbox/addendum-scan.png" },
+    });
+    expect(blocksRes.statusCode).toBe(200);
+    expect(blocksRes.json().blocks[0]).toMatchObject({
+      modality: "ocr",
+      anchor: { kind: "image", bbox: [0.1, 0.25, 0.85, 0.45] },
+    });
+
+    const readFallback = await app.inject({
+      method: "POST",
+      url: "/v1/context/read",
+      headers: { authorization: "Bearer tok_img" },
+      payload: { sourceId: "inbox/addendum-scan.png" },
+    });
+    expect(readFallback.statusCode).toBe(200);
+    expect(readFallback.json().text).toContain("Скидка 7%");
+
+    // Seed an indexed image chunk then DELETE -> fast-path deletes image chunks & emits sourceKind=image
+    await contextStore.replaceSourceChunks({
+      tenant: "acme",
+      scope: "shared:spc_1",
+      sourceKind: "image",
+      sourceId: "inbox/addendum-scan.png",
+      versionId: "v1",
+      title: "addendum-scan.png",
+      embedModel: "lexical",
+      embedDims: 0,
+      embedGeneration: 0,
+      chunks: [
+        {
+          chunkIndex: 0,
+          parentId: "img:r0",
+          modality: "ocr",
+          title: "addendum-scan.png",
+          sectionPath: "Пункт 2",
+          body: "Скидка 7%",
+          anchor: { kind: "image", bbox: [0.1, 0.25, 0.85, 0.45] },
+        },
+      ],
+    });
+    const delRes = await app.inject({
+      method: "DELETE",
+      url: "/v1/files?path=inbox/addendum-scan.png",
+      headers: { authorization: "Bearer tok_img" },
+    });
+    expect(delRes.statusCode).toBe(200);
+    expect(fakeDb.outbox.at(-1)?.payload).toMatchObject({
+      event: "file.deleted",
+      sourceKind: "image",
+      sourceId: "inbox/addendum-scan.png",
+    });
+    const afterDel = await contextStore.getSourceStatus("acme", "shared:spc_1", "image", "inbox/addendum-scan.png");
+    expect(afterDel?.status).toBe("deleted");
 
     await app.close();
   });

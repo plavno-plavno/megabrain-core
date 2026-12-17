@@ -103,4 +103,112 @@ describe("workspace-search: cortex-events публикация user_disabled н�
       }),
     );
   });
+
+  it("вызывает onConnectionCatalogChanged при connection.catalog_changed и при connection.closed", async () => {
+    const { deps } = makeEventDeps();
+    const seen: Array<{ connectionId: string; action: string }> = [];
+    const onConnectionCatalogChanged = (ev: { connectionId: string; action: string }) => {
+      seen.push({ connectionId: ev.connectionId, action: ev.action });
+    };
+
+    const upRes = await handleCortexEvent(
+      {
+        id: "evt-db-cat-1",
+        type: "connection.catalog_changed",
+        time: "2026-12-15T00:00:00.000Z",
+        tenant: "acme",
+        pv: 11,
+        connectionId: "mcp:pg_sales",
+        kind: "database",
+        action: "upserted",
+      },
+      { ...deps, onConnectionCatalogChanged },
+    );
+    expect(upRes).toEqual({ handled: true, affected: 0 });
+
+    const closeRes = await handleCortexEvent(
+      {
+        id: "evt-db-close-1",
+        type: "connection.closed",
+        time: "2026-12-15T00:01:00.000Z",
+        tenant: "acme",
+        pv: 12,
+        connectionId: "mcp:pg_sales",
+      },
+      { ...deps, onConnectionCatalogChanged },
+    );
+    expect(closeRes.handled).toBe(true);
+    expect(seen).toEqual([
+      { connectionId: "mcp:pg_sales", action: "upserted" },
+      { connectionId: "mcp:pg_sales", action: "deleted" },
+    ]);
+  });
+
+  it("Stage 5: llm.reranker_model_changed сбрасывает кэш без переиндексации; policy.context_updated и user.department_changed сигналят воркфлоу", async () => {
+    const { deps, client, signals } = makeEventDeps();
+    const rerankerCalls: Array<{ enabled: boolean; model?: string }> = [];
+    const policyCalls: string[] = [];
+    const deptCalls: Array<{ userIds: readonly string[]; departmentId?: number | null }> = [];
+
+    const rrRes = await handleCortexEvent(
+      {
+        id: "evt-rr-1",
+        type: "llm.reranker_model_changed",
+        time: "2026-12-17T00:00:00.000Z",
+        tenant: "acme",
+        pv: 20,
+        enabled: true,
+        model: "rerank-v3.5",
+      },
+      {
+        ...deps,
+        onRerankerModelChanged: (ev) => {
+          rerankerCalls.push({ enabled: ev.enabled, ...(ev.model ? { model: ev.model } : {}) });
+        },
+      },
+    );
+    expect(rrRes).toEqual({ handled: true, affected: 0 });
+    expect(rerankerCalls).toEqual([{ enabled: true, model: "rerank-v3.5" }]);
+    // Reranker change MUST NOT start reindexContextWorkflow!
+    expect(client.workflow.start).not.toHaveBeenCalled();
+
+    const polRes = await handleCortexEvent(
+      {
+        id: "evt-pol-1",
+        type: "policy.context_updated",
+        time: "2026-12-17T00:01:00.000Z",
+        tenant: "acme",
+        pv: 21,
+      },
+      {
+        ...deps,
+        onContextPolicyUpdated: (ev) => {
+          policyCalls.push(ev.tenant);
+        },
+      },
+    );
+    expect(polRes).toEqual({ handled: true, affected: 1 });
+    expect(policyCalls).toEqual(["acme"]);
+
+    const deptRes = await handleCortexEvent(
+      {
+        id: "evt-dept-1",
+        type: "user.department_changed",
+        time: "2026-12-17T00:02:00.000Z",
+        tenant: "acme",
+        pv: 22,
+        userIds: ["user:7", "user:8"],
+        departmentId: 20,
+      },
+      {
+        ...deps,
+        onUserDepartmentChanged: (ev) => {
+          deptCalls.push({ userIds: ev.userIds, ...(ev.departmentId !== undefined ? { departmentId: ev.departmentId } : {}) });
+        },
+      },
+    );
+    expect(deptRes).toEqual({ handled: true, affected: 2 });
+    expect(deptCalls).toEqual([{ userIds: ["user:7", "user:8"], departmentId: 20 }]);
+    expect(signals.length).toBeGreaterThanOrEqual(2);
+  });
 });

@@ -12,4 +12,5 @@ export {
   type RetrieveContextInput,
   type RetrieveContextOutput,
 } from "./context.js";
+export { contextQueryTool, type ContextQueryToolOptions } from "./context-query.js";
 export { uploadFlow } from "./upload.js";

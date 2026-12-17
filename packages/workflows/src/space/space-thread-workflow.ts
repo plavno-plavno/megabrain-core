@@ -27,6 +27,7 @@ import { withAttachments, type AuthorAttribution, type QuotaExceededDetail, type
 import { QUEUE_ACTIVITY_OPTIONS, toolTaskQueue } from "../agent/dispatch.js";
 import { cancelSignal, taskResultSignal, wakeSignal, type TaskResult } from "../agent/messages.js";
 import type { StreamPublish } from "../agent/types.js";
+import type { SummarizeThreadInput, ThreadSummaryMessagePayload } from "../context/summarize-thread-workflow.js";
 
 export interface ThreadMessageInput {
   readonly clientMessageId: string;
@@ -56,6 +57,7 @@ export interface SpaceThreadCarried {
   readonly seenMessageIds: readonly string[];
   readonly activeRuns: readonly ActiveSpaceRun[];
   readonly archived?: boolean;
+  readonly lastSummarizedSeq?: number;
 }
 
 export interface SpaceThreadInput {
@@ -100,6 +102,7 @@ export interface SpaceThreadActivities {
   publishStream(input: StreamPublish): Promise<void>;
   storeTranscript(input: { runId: string; messages: readonly ShownMessage[] }): Promise<string>;
   loadTranscript(input: { ref: string }): Promise<ShownMessage[]>;
+  scheduleThreadSummary?(input: SummarizeThreadInput): Promise<void>;
 }
 
 export const threadMessageSignal = defineSignal<[ThreadMessageInput]>("threadMessage");
@@ -113,6 +116,23 @@ const SA_STATUS_KEY = defineSearchAttributeKey("status", SearchAttributeType.KEY
 const INLINE_TRANSCRIPT_BYTES = 256 * 1024;
 const SEARCH_INDEX_PATCH = "search-index-v1";
 const TOKEN_QUOTAS_PATCH = "token-quotas-v1";
+const THREAD_SUMMARY_PATCH = "thread-summary-v1";
+const THREAD_SUMMARY_IMMEDIATE_THRESHOLD = 12;
+const THREAD_SUMMARY_IDLE_THRESHOLD = 4;
+const THREAD_SUMMARY_ARCHIVE_THRESHOLD = 3;
+const THREAD_SUMMARY_IDLE_MS = 5 * 60_000;
+const THREAD_SUMMARY_MAX_WINDOW_MESSAGES = 40;
+const THREAD_SUMMARY_MAX_MSG_CHARS = 1200;
+
+interface ThreadSummarySchedulerActivity {
+  scheduleThreadSummary(input: SummarizeThreadInput): Promise<void>;
+}
+
+const summaryScheduler = proxyActivities<ThreadSummarySchedulerActivity>({
+  startToCloseTimeout: "30 seconds",
+  retry: { maximumAttempts: 1 },
+  taskQueue: toolTaskQueue("system"),
+});
 
 function extractSpaceQuotaExceeded(e: unknown): QuotaExceededDetail | undefined {
   if (!(e instanceof ActivityFailure) || !(e.cause instanceof ApplicationFailure) || e.cause.type !== "QuotaExceededError") {
@@ -279,6 +299,48 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
   }
 
   let nextSeq = c?.nextSeq ?? messages.length;
+  let lastSummarizedSeq = c?.lastSummarizedSeq ?? 0;
+  const threadSummaryEnabled = patched(THREAD_SUMMARY_PATCH);
+
+  const maybeScheduleSummary = async (minNewMessages: number): Promise<void> => {
+    if (!threadSummaryEnabled) return;
+    if (nextSeq - lastSummarizedSeq < minNewMessages) return;
+    const windowMsgs: ThreadSummaryMessagePayload[] = [];
+    for (let i = 0; i < messages.length; i += 1) {
+      const m = messages[i]!;
+      const seq = m.seq ?? i + 1;
+      if (seq <= lastSummarizedSeq) continue;
+      const cleanText = m.text.trim();
+      if (!cleanText) continue;
+      windowMsgs.push({
+        id: m.id,
+        seq,
+        role: m.role,
+        authorName: m.author?.name ?? (m.role === "assistant" ? "Агент" : "Пользователь"),
+        text: cleanText.length > THREAD_SUMMARY_MAX_MSG_CHARS ? cleanText.slice(0, THREAD_SUMMARY_MAX_MSG_CHARS) : cleanText,
+        ts: m.ts ?? updatedAt,
+      });
+    }
+    const capped = windowMsgs.slice(-THREAD_SUMMARY_MAX_WINDOW_MESSAGES);
+    if (capped.length === 0) {
+      lastSummarizedSeq = nextSeq;
+      return;
+    }
+    const fromSeq = capped[0]!.seq;
+    const toSeq = capped[capped.length - 1]!.seq;
+    lastSummarizedSeq = toSeq;
+    await summaryScheduler
+      .scheduleThreadSummary({
+        tenant: input.tenant,
+        spaceId: input.spaceId,
+        threadId: input.threadId,
+        threadTitle: input.title,
+        fromSeq,
+        toSeq,
+        messages: capped,
+      })
+      .catch(() => undefined);
+  };
 
   const needsContinueAsNew = () => {
     const info = workflowInfo();
@@ -286,7 +348,16 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
   };
 
   for (;;) {
-    await condition(() => queue.length > 0 || results.length > 0 || cancelled !== undefined || needsContinueAsNew());
+    const hasPendingWork = () => queue.length > 0 || results.length > 0 || cancelled !== undefined || needsContinueAsNew();
+    if (threadSummaryEnabled && activeRuns.size === 0 && nextSeq - lastSummarizedSeq >= THREAD_SUMMARY_IDLE_THRESHOLD) {
+      const woke = await condition(hasPendingWork, THREAD_SUMMARY_IDLE_MS);
+      if (!woke && !hasPendingWork()) {
+        await maybeScheduleSummary(THREAD_SUMMARY_IDLE_THRESHOLD);
+        continue;
+      }
+    } else {
+      await condition(hasPendingWork);
+    }
 
     while (queue.length > 0) {
       const msg = queue.shift() as ThreadMessageInput;
@@ -473,10 +544,17 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
       }
     }
 
+    if (threadSummaryEnabled && nextSeq - lastSummarizedSeq >= THREAD_SUMMARY_IMMEDIATE_THRESHOLD) {
+      await maybeScheduleSummary(THREAD_SUMMARY_IMMEDIATE_THRESHOLD);
+    }
+
     if (cancelled !== undefined) {
       archived = true;
       upsertSearchAttributes([{ key: SA_STATUS_KEY, value: "archived" }]);
       await CancellationScope.nonCancellable(async () => {
+        if (threadSummaryEnabled) {
+          await maybeScheduleSummary(THREAD_SUMMARY_ARCHIVE_THRESHOLD);
+        }
         if (patched(SEARCH_INDEX_PATCH)) {
           await activities
             .publishStream({
@@ -509,6 +587,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
         seenMessageIds: [...seenMessageIds].slice(-500),
         activeRuns: [...activeRuns.values()],
         archived,
+        ...(lastSummarizedSeq > 0 ? { lastSummarizedSeq } : {}),
       };
       const next = makeContinueAsNewFunc<typeof spaceThreadWorkflow>(
         workflowInfo().targetWorkerDeploymentVersionChanged ? { initialVersioningBehavior: "AUTO_UPGRADE" } : {},

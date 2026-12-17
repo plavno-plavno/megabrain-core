@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { PDFDocument, StandardFonts } from "pdf-lib";
-import { extractDocumentBlocks } from "./block-extract.js";
+import {
+  detectScannedPdfPages,
+  extractDocumentBlocks,
+  mergeHybridPdfBlocks,
+  sanitizeNormalizedBbox,
+  threadSummaryDocumentToBlocks,
+  visionDocumentToBlocks,
+} from "./block-extract.js";
 import { chunkBlocksDocument } from "./chunker.js";
 
 async function makeMultiPagePdf(pages: readonly string[]): Promise<Uint8Array> {
@@ -99,5 +106,77 @@ describe("block-extract and chunker", () => {
     expect(chunks.every((c) => c.parentId === "page:1")).toBe(true);
     expect(chunks[0]?.chunkIndex).toBe(0);
     expect(chunks[1]?.chunkIndex).toBe(1);
+  });
+
+  it("detects scanned PDF pages, normalizes 0..1000 bboxes, merges hybrid PDF blocks, and preserves per-block modality", async () => {
+    const doc = await PDFDocument.create();
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    const p1 = doc.addPage([400, 400]);
+    p1.drawText("Native page one text with plenty of contract clauses", { x: 40, y: 340, size: 12, font });
+    doc.addPage([400, 400]); // blank / scanned page 2
+    doc.addPage([400, 400]); // blank / scanned page 3
+    const pdfBytes = await doc.save();
+
+    const native = await extractDocumentBlocks({
+      path: "docs/hybrid.pdf",
+      mediaType: "application/pdf",
+      sha256: "e".repeat(64),
+      bytes: pdfBytes,
+    });
+    expect(detectScannedPdfPages(native.document)).toEqual([2, 3]);
+
+    // 0..1000 Qwen-VL normalization + degenerate box rejection
+    expect(sanitizeNormalizedBbox([100, 250, 850, 450])).toEqual([0.1, 0.25, 0.85, 0.45]);
+    expect(sanitizeNormalizedBbox([0.1, 0.2, 0.8, 0.4])).toEqual([0.1, 0.2, 0.8, 0.4]);
+    expect(sanitizeNormalizedBbox([0.8, 0.2, 0.1, 0.4])).toBeUndefined();
+
+    const vision = {
+      version: 1 as const,
+      path: "docs/hybrid.pdf",
+      mediaType: "application/pdf",
+      sha256: "e".repeat(64),
+      model: "armada/qwen3.8-vl",
+      summary: "",
+      pageCount: 3,
+      regions: [
+        { page: 2, label: "Пункт 2", bbox: [0.1, 0.2, 0.85, 0.45] as [number, number, number, number], text: "Скидка 7% при предоплате", modality: "ocr" as const },
+        { page: 3, label: "Диаграмма", text: "График поставок на Q4", modality: "vision" as const },
+      ],
+    };
+    const merged = mergeHybridPdfBlocks(native.document, vision);
+    expect(merged.document.totalPages).toBe(3);
+    expect(merged.document.blocks).toHaveLength(3);
+
+    const chunks = chunkBlocksDocument(merged.document, { title: "hybrid.pdf", scopeLabel: "Space A" });
+    expect(chunks.map((c) => c.modality)).toEqual(["text", "ocr", "vision"]);
+    expect(chunks[0]?.anchor).toMatchObject({ kind: "pdf", page: 1 });
+    expect(chunks[1]?.anchor).toMatchObject({ kind: "image", page: 2, bbox: [0.1, 0.2, 0.85, 0.45] });
+    expect(chunks[2]?.anchor).toMatchObject({ kind: "image", page: 3 });
+
+    const imgBlocks = visionDocumentToBlocks({
+      version: 1,
+      path: "inbox/scan.png",
+      mediaType: "image/png",
+      sha256: "f".repeat(64),
+      model: "armada/qwen3.8-vl",
+      summary: "Скан допсоглашения",
+      regions: [{ label: "Условия", bbox: [0.05, 0.3, 0.9, 0.6], text: "Отсрочка 30 дней", modality: "ocr" }],
+    });
+    expect(imgBlocks.map((b) => b.modality)).toEqual(["vision", "ocr"]);
+
+    const summaryBlocks = threadSummaryDocumentToBlocks({
+      version: 1,
+      spaceId: "spc_1",
+      threadId: "pricing",
+      threadTitle: "#pricing",
+      lastSeq: 12,
+      updatedAt: "2026-12-14T20:00:00Z",
+      items: [
+        { kind: "decision", title: "Скидка утверждена", body: "Согласована скидка 7%", messageId: "m-12", seq: 12, windowId: "window:1-12" },
+      ],
+    });
+    expect(summaryBlocks).toHaveLength(1);
+    expect(summaryBlocks[0]?.modality).toBe("summary");
+    expect(summaryBlocks[0]?.anchor).toEqual({ kind: "message", threadId: "pricing", messageId: "m-12", seq: 12 });
   });
 });

@@ -4,6 +4,7 @@ import { NativeConnection, Worker } from "@temporalio/worker";
 import { Redis } from "ioredis";
 import {
   AiSdkModelPort,
+  contextQueryTool,
   contextTools,
   createContextRetrievalActivity,
   createEmbedActivities,
@@ -12,6 +13,7 @@ import {
   createRunActivities,
   createSpaceThreadActivities,
   createStreamActivities,
+  createThreadSummaryActivities,
   createToolActivities,
   deviceTools,
   docCreateTool,
@@ -23,10 +25,15 @@ import {
   imageAnalyzeTool,
   listAgentsTool,
   loadEmbeddingEnvFallback,
+  loadRerankerEnvFallback,
+  RerankerClient,
+  selectSummaryModelRefs,
   selectVisionModelRefs,
   spaceImageSource,
   specAllowedAgents,
   type EmbeddingEnvFallback,
+  type RerankerEnvFallback,
+  type SummaryModelTarget,
   type VisionModelTarget,
   type VlmUsageReporter,
   mcpTool,
@@ -68,6 +75,7 @@ import {
   PostgresContextStore,
   PostgresThreadStateStore,
   PostgresWorkspaceSearchStore,
+  type ContextIndexProfile,
   type ContextStore,
 } from "@megabrain/space";
 import {
@@ -80,7 +88,12 @@ import {
 } from "@megabrain/stream";
 import { toolTaskQueue, workflowsPath } from "@megabrain/workflows";
 import { kafkaSender, startAgentEventsRelay } from "./agent-events-relay.js";
-import { createContextIngestActivities } from "./context-ingest.js";
+import {
+  createContextIngestActivities,
+  createContextVisionActivities,
+  createThreadSummarySpaceActivities,
+} from "./context-ingest.js";
+import { syncDbCatalogForConnection, type SyncDbCatalogInput } from "./db-catalog-ingest.js";
 import { createWorkflowWorker } from "./create-worker.js";
 import { DEPLOYMENTS } from "./deployments.js";
 
@@ -107,8 +120,10 @@ export interface RuntimeConfig {
   readonly contextDbReadUrl?: string;
   readonly contextDbPoolMax?: number;
   readonly contextSearchTimeoutMs?: number;
+  readonly contextIndexProfile?: ContextIndexProfile;
   readonly contextStore?: ContextStore;
   readonly embeddingFallback?: EmbeddingEnvFallback;
+  readonly rerankerFallback?: RerankerEnvFallback;
   readonly technicalToken?: string;
   /** Workflow queues; tests use separate ones to avoid interfering with other staging workers. */
   readonly harnessTaskQueue?: string;
@@ -201,6 +216,12 @@ export interface Runtime {
   readonly workspaceSearch?: WorkspaceSearchStore;
   readonly contextStore?: ContextStore;
   readonly embeddingClient: EmbeddingClient;
+  readonly rerankerClient: RerankerClient;
+  /** Resolves human-readable department names (`deptId -> name`) with 30s TTL caching. */
+  resolveDepartmentNames(): Promise<ReadonlyMap<number, string>>;
+  invalidateDepartmentsCache(): void;
+  /** Syncs `mb_context.db_catalog_entries` on `connection.catalog_changed` / `connection.closed`. */
+  syncDbCatalog(input: SyncDbCatalogInput): Promise<void>;
   /** Phone verification code and test notification — driven by cortex events. */
   readonly notifications: {
     sendPhoneCode(tenant: string, userId: string, verificationId: string): Promise<void>;
@@ -321,6 +342,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
       ? [
           ...spaceTools(space),
           ...contextTools(space),
+          contextQueryTool({ space }),
           docCreateTool({ space, visualQa: { resolveVisionModels, reportUsage: reportToolUsage } }),
           docReadTool({ space }),
           docEditTool({ space, visualQa: { resolveVisionModels, reportUsage: reportToolUsage } }),
@@ -389,6 +411,8 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
             ...(cfg.contextDbReadUrl ? { readUrl: cfg.contextDbReadUrl } : {}),
             ...(cfg.contextDbPoolMax ? { poolMax: cfg.contextDbPoolMax } : {}),
             ...(cfg.contextSearchTimeoutMs ? { searchTimeoutMs: cfg.contextSearchTimeoutMs } : {}),
+            ...(cfg.contextIndexProfile ? { indexProfile: cfg.contextIndexProfile } : {}),
+            onWarning: (msg) => console.warn(`[context-db] ${msg}`),
           }),
           workspaceSearch,
         )
@@ -399,6 +423,34 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     secrets,
     ...(cfg.embeddingFallback ?? loadEmbeddingEnvFallback() ? { envFallback: cfg.embeddingFallback ?? loadEmbeddingEnvFallback() } : {}),
   });
+  const rerankerFallback = cfg.rerankerFallback ?? loadRerankerEnvFallback();
+  const rerankerClient = new RerankerClient({
+    getConfig: () => cortex.getRerankerConfig(),
+    secrets,
+    ...(rerankerFallback ? { envFallback: rerankerFallback } : {}),
+    onWarning: (msg) => console.warn(`[reranker] ${msg}`),
+  });
+  let deptCache: { at: number; map: ReadonlyMap<number, string> } | null = null;
+  let deptLoading: Promise<ReadonlyMap<number, string>> | null = null;
+  const resolveDepartmentNames = async (): Promise<ReadonlyMap<number, string>> => {
+    if (deptCache && Date.now() - deptCache.at < 30_000) return deptCache.map;
+    deptLoading ??= cortex
+      .listDepartments()
+      .then((res) => {
+        const map = new Map<number, string>();
+        for (const d of res.departments) map.set(d.id, d.name);
+        deptCache = { at: Date.now(), map };
+        return map;
+      })
+      .catch(() => deptCache?.map ?? new Map<number, string>())
+      .finally(() => {
+        deptLoading = null;
+      });
+    return deptLoading;
+  };
+  const invalidateDepartmentsCache = (): void => {
+    deptCache = null;
+  };
   const embedActivities = createEmbedActivities(embeddingClient);
   const spaceObjects = new ObjectStore({
     bucket: cfg.s3.bucket,
@@ -409,7 +461,32 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     ...(contextStore ? { contextStore } : {}),
     ...(cfg.spaceActivity ? { spaceActivity: cfg.spaceActivity } : {}),
   });
-  const contextRetrievalActivity = createContextRetrievalActivity(space);
+  const contextVisionActivities = createContextVisionActivities({
+    objects: spaceObjects,
+    resolveVisionModels,
+    ...(workspaceSearch ? { workspaceSearch } : {}),
+  });
+  const resolveSummaryModels = async (): Promise<readonly SummaryModelTarget[]> => {
+    const connections = await fetchLlmConnections(cfg).catch(() => []);
+    const refs = selectSummaryModelRefs(connections, cfg.deepseek ? watchModel : undefined);
+    const resolved: SummaryModelTarget[] = [];
+    for (const ref of refs) {
+      try {
+        resolved.push({ model: await modelResolver(ref), ref });
+      } catch {
+        // Try next available open LLM connection.
+      }
+    }
+    return resolved;
+  };
+  const threadSummaryLlmActivities = createThreadSummaryActivities({
+    resolveSummaryModels,
+  });
+  const threadSummarySpaceActivities = createThreadSummarySpaceActivities({
+    objects: spaceObjects,
+    ...(contextStore ? { contextStore } : {}),
+  });
+  const contextRetrievalActivity = createContextRetrievalActivity(space, permissions);
 
   const systemActivities = {
     ...createRunActivities({
@@ -469,12 +546,12 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
   function toolWorkers() {
     return [
       act("system", systemActivities),
-      act("llm", { ...createModelActivities({ port: modelPort, engines: (signal) => fetchHarnessEngines(cfg, signal), sink: streamDeltaSink(stream) }), ...tools, evaluateWatchCondition: watchActivities.evaluateWatchCondition }),
+      act("llm", { ...createModelActivities({ port: modelPort, engines: (signal) => fetchHarnessEngines(cfg, signal), sink: streamDeltaSink(stream) }), ...tools, evaluateWatchCondition: watchActivities.evaluateWatchCondition, ...threadSummaryLlmActivities }),
       act("mcp", tools),
       act("web-fetch", { ...tools, checkWatchTarget: watchActivities.checkWatchTarget }),
       act("notify", notifyActivities),
-      act("docs", tools),
-      act("space", { ...tools, ...contextIngestActivities, ...contextRetrievalActivity }),
+      act("docs", { ...tools, ...contextVisionActivities }),
+      act("space", { ...tools, ...contextIngestActivities, ...threadSummarySpaceActivities, ...contextRetrievalActivity }),
       act("embed", embedActivities),
       act("device", tools),
       act("sandbox", tools),
@@ -497,6 +574,48 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     ...(workspaceSearch ? { workspaceSearch } : {}),
     ...(contextStore ? { contextStore } : {}),
     embeddingClient,
+    rerankerClient,
+    resolveDepartmentNames,
+    invalidateDepartmentsCache,
+    /** Syncs `mb_context.db_catalog_entries` on `connection.catalog_changed` / `connection.closed`. */
+    async syncDbCatalog(input: SyncDbCatalogInput) {
+      if (!contextStore) return;
+      await syncDbCatalogForConnection(
+        {
+          contextStore,
+          fetchDatabases: () => fetchInternalDatabases(cfg),
+          callMcpTool: async (connectionId, toolName, args) => {
+            let handler = mcp.find((m) => m.name === connectionId);
+            let ephemeral: ReturnType<typeof mcpTool> | undefined;
+            if (!handler) {
+              ephemeral = mcpTool({ connectionId, connections: (id) => fetchConnection(cfg, id), secrets });
+              handler = ephemeral;
+            }
+            try {
+              return await handler.execute(`${connectionId}/${toolName}`, args, {
+                runId: "db-catalog-sync",
+                workflowId: "db-catalog-sync",
+                toolCallId: `cat-${Date.now()}`,
+                idempotencyKey: `cat-${connectionId}-${Date.now()}`,
+                tenant: input.tenant,
+                userId: "system",
+                agentId: "system",
+                signal: AbortSignal.timeout(15_000),
+                heartbeat: () => undefined,
+              });
+            } finally {
+              await ephemeral?.close().catch(() => undefined);
+            }
+          },
+          embedTexts: async (texts) => {
+            const res = await embeddingClient.embedBatch(texts);
+            if (!res || res.embeddings.length !== texts.length) return null;
+            return { embeddings: res.embeddings, model: res.model, dims: res.dimensions, generation: res.generation };
+          },
+        },
+        input,
+      );
+    },
     /** Cortex notification setup event handlers: phone verification code and test notification. */
     notifications: {
       sendPhoneCode: async (tenant: string, userId: string, verificationId: string) => void (await notifyActivities.sendPhoneCode(tenant, userId, verificationId)),
@@ -555,4 +674,15 @@ async function fetchConnection(cfg: RuntimeConfig, connectionId: string) {
   });
   if (!res.ok) throw new Error(`cortex connection ${connectionId}: HTTP ${res.status}`);
   return ConnectionInfo.parse(await res.json());
+}
+
+async function fetchInternalDatabases(cfg: RuntimeConfig) {
+  const { InternalDatabasesResponse } = await import("@megabrain/contracts/cortex");
+  const res = await fetch(`${cfg.cortexUrl}/internal/v1/connections/databases`, {
+    headers: { authorization: `Bearer ${cfg.cortexToken}` },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (res.status === 404) return [];
+  if (!res.ok) throw new Error(`cortex internal databases: HTTP ${res.status}`);
+  return InternalDatabasesResponse.parse(await res.json()).databases;
 }

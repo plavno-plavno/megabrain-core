@@ -19,6 +19,7 @@
 //   MB_KAFKA_BROKERS   bus for cortex events (device.revoked, etc.), defaults to 127.0.0.1:19092
 import { BUILTIN_DESCRIPTORS, S3BlobStore } from "@megabrain/activities";
 import { TokenVerifier } from "@megabrain/auth";
+import { routeTool } from "@megabrain/contracts";
 import { startStub } from "@megabrain/cortex-stub";
 import { CortexSpaceAccess, followDeviceRevocations, SpaceFiles, startGateway, TemporalRuntime } from "@megabrain/gateway";
 import { harnessWorkflowId } from "@megabrain/workflows";
@@ -74,21 +75,22 @@ if (real) console.log(`cortex: mcp connections ${mcpConnections.join(", ") || "n
 await migrateSpace(process.env.MB_SPACE_ADMIN_DB ?? "postgres://temporal:temporal@127.0.0.1:15432/megabrain");
 const spaceDbUrl = process.env.MB_SPACE_DB ?? "postgres://megabrain_space:megabrain_space@127.0.0.1:15432/megabrain";
 const contextAdminUrl = process.env.MB_CONTEXT_ADMIN_DB;
-const contextDbUrl = process.env.MB_CONTEXT_DB;
+const contextDbUrl = process.env.MB_CONTEXT_DB ?? spaceDbUrl;
+const contextIndexProfile = process.env.MB_CONTEXT_INDEX_PROFILE === "diskann" ? "diskann" : "hnsw";
 if (contextAdminUrl) {
   await migrateContext(contextAdminUrl).catch((e: Error) => console.warn(`context-db migrate skipped: ${e.message}`));
 }
 const threadState = new PostgresThreadStateStore(spaceDbUrl);
 const workspaceSearch = new PostgresWorkspaceSearchStore(spaceDbUrl);
-const contextStore = contextDbUrl
-  ? new PostgresContextStore(
-      new ContextDb({
-        writeUrl: contextDbUrl,
-        ...(process.env.MB_CONTEXT_DB_READ_URL ? { readUrl: process.env.MB_CONTEXT_DB_READ_URL } : {}),
-      }),
-      workspaceSearch,
-    )
-  : undefined;
+const contextStore = new PostgresContextStore(
+  new ContextDb({
+    writeUrl: contextDbUrl,
+    ...(process.env.MB_CONTEXT_DB_READ_URL ? { readUrl: process.env.MB_CONTEXT_DB_READ_URL } : {}),
+    indexProfile: contextIndexProfile,
+    onWarning: (msg) => console.warn(`[context-db] ${msg}`),
+  }),
+  workspaceSearch,
+);
 const activityPub = new Redis("redis://127.0.0.1:16379");
 const activitySub = new Redis("redis://127.0.0.1:16379");
 const spaceActivity = new RedisSpaceActivityBus(activityPub, activitySub);
@@ -98,10 +100,16 @@ const space = buildSpaceServer({
   db: new SpaceDb(spaceDbUrl),
   objects: new ObjectStore({ bucket: s3.bucket, config: { endpoint: s3.endpoint, credentials: { accessKeyId: s3.accessKeyId, secretAccessKey: s3.secretAccessKey } } }),
   verifier: new TokenVerifier({ cortexUrl: stub ? stub.baseUrl : cortexUrl }),
-  technicalTokens: [stub ? stub.technicalToken : runtimeToken!],
+  technicalTokens: [
+    stub ? stub.technicalToken : runtimeToken!,
+    ...(process.env.MB_SPACE_CORTEX_TOKEN ? [process.env.MB_SPACE_CORTEX_TOKEN] : []),
+  ],
   search: workspaceSearch,
   ...(contextStore ? { context: contextStore } : {}),
   embedQuery: async (q) => (devRuntimeRef.current ? devRuntimeRef.current.embeddingClient.embedQuery(q) : null),
+  rerank: async (q, docs, topN) => (devRuntimeRef.current ? devRuntimeRef.current.rerankerClient.rerank(q, docs, topN) : null),
+  resolveDepartmentNames: async () =>
+    devRuntimeRef.current ? devRuntimeRef.current.resolveDepartmentNames() : new Map<number, string>(),
   onContextIndexing: async (ev) => {
     if (ev.spaceId) {
       await spaceActivity.publish(ev.tenant, ev.spaceId, {
@@ -172,6 +180,9 @@ const events = await startCortexEventsConsumer(
     farmTaskQueue: "farm-dev",
     notifications: rt.notifications,
     onEmbeddingModelChanged: () => rt.embeddingClient.invalidateCache(),
+    onRerankerModelChanged: () => rt.rerankerClient.invalidateCache(),
+    onUserDepartmentChanged: () => rt.invalidateDepartmentsCache(),
+    onConnectionCatalogChanged: (ev) => rt.syncDbCatalog(ev),
   },
   "megabrain-core-dev-stack",
 ).catch((e: Error) => {
@@ -275,24 +286,14 @@ async function bootstrapCortex(): Promise<void> {
     return (text ? JSON.parse(text) : {}) as T;
   };
   // 1. Built-in tool registry (as worker releases register them in production) and risk classes.
-  const queueOf: Record<string, "web-fetch" | "docs" | "space" | "system" | "sandbox" | "llm"> = {
-    "web.fetch": "web-fetch",
-    "doc.parse": "docs",
-    "doc.create": "docs",
-    "doc.read": "docs",
-    "doc.edit": "docs",
-    "page.create": "system",
-    "page.load_data": "sandbox",
-    "page.write_files": "sandbox",
-    "page.build": "sandbox",
-    "page.behave": "sandbox",
-    "page.check": "sandbox",
-    "page.snapshot": "sandbox",
-    "page.review": "llm",
-  };
   await call("POST", "/internal/v1/tools", runtimeToken!, {
     release: "dev",
-    tools: Object.entries(BUILTIN_DESCRIPTORS).map(([name, d]) => ({ name, version: 1, queue: queueOf[name] ?? "space", description: d.description })),
+    tools: Object.entries(BUILTIN_DESCRIPTORS).map(([name, d]) => ({
+      name,
+      version: 1,
+      queue: routeTool(`${name}@1`)?.queue ?? "space",
+      description: d.description,
+    })),
   });
   const login = await fetch(`${cortexUrl}/api/v1/auth/email/login`, {
     method: "POST",
@@ -313,6 +314,9 @@ async function bootstrapCortex(): Promise<void> {
     "context.search": "read",
     "context.read": "read",
     "context.list": "read",
+    "context.query": "read",
+    "context.save": "write",
+    "context.share": "write",
   };
   const registry = await call<{ data: { name: string; version: number; riskClass: string | null }[] }>("GET", "/api/v1/admin/tools?limit=200", admin);
   for (const t of registry.data)

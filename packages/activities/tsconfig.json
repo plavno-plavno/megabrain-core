@@ -25,6 +25,9 @@
       "path": "../stream"
     },
     {
+      "path": "../space"
+    },
+    {
       "path": "../page-skills"
     }
   ]
