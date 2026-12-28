@@ -6,22 +6,25 @@ const text = z.string().trim().min(1).max(1200);
 const scalar = z.union([z.string().max(256), z.number(), z.boolean()]);
 export const SourceName = z.string().regex(/^[a-z][a-z0-9_.-]{0,63}$/);
 export const ObjectKey = z.string().regex(/^[a-zA-Z0-9_.:-]{1,100}$/);
+const recurringTriggers = [
+  z.strictObject({
+    kind: z.literal("daily"),
+    hour: z.number().int().min(0).max(23),
+    minute: z.number().int().min(0).max(59),
+    timeZone: z.string().min(1).max(80),
+  }),
+  z.strictObject({ kind: z.literal("interval"), everyMinutes: minutes }),
+  z.strictObject({ kind: z.literal("event"), fallbackMinutes: minutes }),
+] as const;
 export const TaskRequest = z.strictObject({
   title: z.string().trim().min(1).max(120),
-  trigger: z.discriminatedUnion("kind", [
-    z.strictObject({ kind: z.literal("at"), at: instant }),
-    z.strictObject({
-      kind: z.literal("daily"),
-      hour: z.number().int().min(0).max(23),
-      minute: z.number().int().min(0).max(59),
-      timeZone: z.string().min(1).max(80),
-    }),
-    z.strictObject({ kind: z.literal("interval"), everyMinutes: minutes }),
-    z.strictObject({ kind: z.literal("event"), fallbackMinutes: minutes }),
-  ]),
+  trigger: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("at"), at: instant }), ...recurringTriggers]),
   context: z.enum(["none", "dialog", "thread", "space"]),
   source: z.strictObject({ name: SourceName, object: ObjectKey }).optional(),
-  aggregate: z.enum(["sum", "count", "min", "max"]).optional().describe("Для числовой серии — выполнить расчёт кодом перед фильтром и моделью"),
+  aggregate: z
+    .enum(["sum", "count", "min", "max"])
+    .optional()
+    .describe("Для числовой серии — выполнить расчёт кодом перед фильтром и моделью"),
   filter: z
     .discriminatedUnion("op", [
       z.strictObject({ op: z.literal("present") }),
@@ -36,6 +39,22 @@ export const TaskRequest = z.strictObject({
   ]),
   finish: z.enum(["first", "repeat"]),
   expiresAt: instant,
+});
+/** Only the planner accepts relative times. Persisted tasks always use TaskRequest. */
+export const TaskDraft = TaskRequest.extend({
+  trigger: z.discriminatedUnion("kind", [
+    ...recurringTriggers,
+    z.strictObject({
+      kind: z.literal("local"),
+      date: z.union([z.enum(["today", "tomorrow"]), z.iso.date()]).describe("YYYY-MM-DD без часов либо today, tomorrow"),
+      hour: z.number().int().min(0).max(23),
+      minute: z.number().int().min(0).max(59),
+      timeZone: z.string().min(1).max(80).describe("Зона IANA, например Europe/Minsk"),
+    }),
+    z.strictObject({ kind: z.literal("after"), delayMinutes: z.number().int().min(1).max(129599) }),
+  ]),
+  durationDays: z.number().int().min(1).max(90).optional().describe("Только если пользователь задал срок в днях"),
+  expiresAt: instant.optional().describe("Только для явной даты окончания. Не задавай для напоминаний"),
 });
 export type TaskRequest = z.infer<typeof TaskRequest>;
 export type TaskMode = "code" | "agent" | "hybrid";

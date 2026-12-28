@@ -1,3 +1,4 @@
+import { taskGuidance } from "../model/task-planning.js";
 import type { SYSTEM_TOOLS, QuotaTokenBudget } from "@megabrain/contracts";
 import type { ReportUsageRequest, ReportUsageResponse } from "@megabrain/contracts/cortex";
 import { combineApproval, DOC_TOOL_KEYS, PAGE_CREATE_TOOL_KEY, PLATFORM_CONTEXT_TOOL_KEYS, specTools, type AgentSpec, type LocalToolName } from "@megabrain/contracts";
@@ -179,14 +180,7 @@ export function createRunActivities(deps: RunActivityDeps) {
       tools.push(...(await systemTools(input.kind, spec, inSpace)));
       let system = ctx.system;
       if (tools.some((t) => t.key === "create_task")) {
-        system +=
-          "\nДля фоновых поручений используй create_task. Для относительных дат и выбора источника сначала получи now и sources через list_task_sources. " +
-          "Напоминания, перенос и точные пороги выполняет код (notify/transfer). Для series=true составь программу aggregate → filter → notify, подставь {value} в текст. " +
-          "Для решений о смысле используй analyze с источником или контекстом. Укажи maxCalls и по возможности фильтруй данные кодом до вызова модели. " +
-          "Для веб-страниц используй create_watch, если доступен. Не придумывай подключения. Уточняй недостающие время, часовой пояс или объект. " +
-          "Контекст по умолчанию none, для явной просьбы о сводке переписки — " +
-          (inSpace ? "thread. space только по явному запросу всего пространства" : "dialog") +
-          ". Никогда не расширяй область сам. После подтверждения проверь результат инструмента. Для переноса предупреди, что запись значения подтверждает владелец в приложении.";
+        system += taskGuidance(inSpace);
       }
       if (autoPageCreate) {
         system +=

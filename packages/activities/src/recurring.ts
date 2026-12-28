@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { ScheduleAlreadyRunning, ScheduleNotFoundError, WorkflowExecutionAlreadyStartedError, type Client } from "@temporalio/client";
@@ -224,9 +225,21 @@ async function taskContext(plan: TaskPlan, client: Client, readSpace: () => Prom
       .executeUpdate("readConversation", { args: [{ userId: plan.owner, conversationId: plan.conversationId }] });
     if (z.object({ conversationId: z.string() }).parse(data).conversationId !== plan.conversationId) deny();
   } else {
-    data = await client.workflow.getHandle(["thread", plan.tenant, plan.spaceId, plan.threadId].join("/")).query("threadSnapshot");
-    const t = z.object({ ready: z.literal(true), archived: z.literal(false), spaceId: z.string(), threadId: z.string() }).parse(data);
-    if (t.spaceId !== plan.spaceId || t.threadId !== plan.threadId) deny();
+    const handle = client.workflow.getHandle(["thread", plan.tenant, plan.spaceId, plan.threadId].join("/"));
+    const snapshot = z.object({ ready: z.boolean(), archived: z.boolean(), spaceId: z.string(), threadId: z.string() });
+    // Continue-As-New registers the query before restoring the transcript from S3.
+    // Only repeat this read. A partial transcript must never enter the model or change the fingerprint.
+    for (const delay of [0, 100, 250, 500, 1000, 2000]) {
+      if (delay) await sleep(delay);
+      const current = await handle.query("threadSnapshot");
+      const t = snapshot.parse(current);
+      if (t.archived || t.spaceId !== plan.spaceId || t.threadId !== plan.threadId) deny();
+      if (t.ready) {
+        data = current;
+        break;
+      }
+    }
+    if (!data) throw new ToolError("source", "История треда ещё восстанавливается");
   }
   return Messages.parse(data)
     .messages.slice(-12)

@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { LOCAL_TOOLS, SYSTEM_TOOLS } from "@megabrain/contracts";
 import {
-  TaskRequest,
+  TaskDraft,
   ContextAnchor,
   ContextModality,
   ContextQueryRequest,
@@ -322,8 +322,8 @@ export const SYSTEM_DESCRIPTORS: Readonly<Record<(typeof SYSTEM_TOOLS)[number], 
     inputSchema: schema(z.object({ agentId: z.string(), task: z.string(), attach: z.array(z.string()).optional() })),
   },
   create_task: {
-    description: "Поручение после подтверждения. Явно укажи контекст, срок до 90 дней, время с зоной. at — одно напоминание, daily — локальное время, interval — период, event — событие по объекту с опросом. Источник выбери через list_task_sources.",
-    inputSchema: schema(TaskRequest),
+    description: "Поручение после подтверждения. Явно укажи контекст, срок до 90 дней, время с зоной. after — через N минут, local — дата и местное время с зоной IANA, daily — локальное время, interval — период, event — событие по объекту с опросом. Для сводок и отслеживания изменений переписки или документов используй analyze с context без source. Только для внешних данных выбери источник через list_task_sources.",
+    inputSchema: schema(TaskDraft),
   },
   list_task_sources: { description: "Текущее время UTC, доступные фоновые проверки и направления переноса.", inputSchema: schema(z.object({})) },
   list_tasks: { description: "Мои поручения, состояние, расход и сбои.", inputSchema: schema(z.object({})) },

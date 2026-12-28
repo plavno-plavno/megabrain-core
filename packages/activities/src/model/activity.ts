@@ -1,3 +1,4 @@
+import { prepareTaskPlanning, resolveTaskTimes } from "./task-planning.js";
 import { ApplicationFailure, Context } from "@temporalio/activity";
 import type { HarnessEngine, HarnessEngines } from "@megabrain/contracts/cortex";
 import type { AuthorAttribution } from "@megabrain/contracts";
@@ -77,11 +78,27 @@ export function createModelActivities(deps: ModelActivityDeps) {
               }
             : {}),
         };
-        if (engine === "deepseek") {
-          const { deepseekStep } = await import("./deepseek-harness.js");
-          return { ...await deepseekStep(deps.port, input.request, hooks), engine };
+        const now = Date.now();
+        const request = stream ? prepareTaskPlanning(input.request, now) : input.request;
+        const output = engine === "deepseek"
+          ? await (await import("./deepseek-harness.js")).deepseekStep(deps.port, request, hooks)
+          : await deps.port.call(request, hooks);
+        // A punctuation-only stop before any action is not a confirmation. Never retry a tool.
+        const lastMessage = request.messages.at(-1);
+        if (stream && request !== input.request && lastMessage?.role === "user" && output.finishReason === "stop"
+          && !output.toolCalls.length && /^[\s.?!…]*$/u.test(output.text)) {
+          const text = /[а-яё]/iu.test(lastMessage.content)
+            ? "Не удалось обработать запрос. Поручения остались без изменений. Повторите запрос."
+            : "I couldn't process the request. No tasks were changed. Please try again.";
+          if (deps.sink) {
+            await deps.sink.reset(stream.key, stream.responseId, stream.meta);
+            await deps.sink.delta(stream.key, stream.responseId, text, stream.meta);
+          }
+          return { ...output, text, ...(engine ? { engine } : {}) };
         }
-        const response = await deps.port.call(input.request, hooks);
+        const response = (stream || input.agentId) && request.tools.some((t) => t.key === "create_task")
+          ? resolveTaskTimes(output, now, request)
+          : output;
         return engine ? { ...response, engine } : response;
       } catch (e) {
         if (e instanceof ModelError) {

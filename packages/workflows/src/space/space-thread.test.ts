@@ -257,7 +257,8 @@ describe("collaborative-spaces: SpaceThreadWorkflow", () => {
       await handle.signal(threadMessageSignal, { clientMessageId: "big-2", userId: "u2", userName: "Борис", text: bigChunk });
       await handle.signal(threadMessageSignal, { clientMessageId: "m-3", userId: "u1", userName: "Анна", text: "ok" });
 
-      await waitUntil(async () => testEnv.loadCalls.length >= 1);
+      // Starting loadTranscript does not mean the next workflow task has applied its result.
+      await waitUntil(async () => testEnv.loadCalls.length >= 1 && (await handle.query(threadSnapshotQuery)).ready);
       expect(testEnv.storeCalls.length).toBeGreaterThanOrEqual(1);
       expect(testEnv.loadCalls[0]).toBe(testEnv.storeCalls[0]);
 

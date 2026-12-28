@@ -24,3 +24,5 @@ export {
   type RerankScoreItem,
   type ResolvedRerankerRuntime,
 } from "./reranker-client.js";
+
+export { taskGuidance, prepareTaskPlanning, resolveTaskTimes } from "./task-planning.js";

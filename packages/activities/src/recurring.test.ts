@@ -202,8 +202,21 @@ it("тред и Space — проверка области при каждом з
     }),
   });
   const args = { plan: thread, check: 1, calls: 0 };
+  const loading = {
+    ready: false,
+    archived: false,
+    spaceId: "spc_1",
+    threadId: "thread1",
+    messages: [{ role: "user", text: "частичный снимок" }],
+  };
+  query.mockResolvedValueOnce(loading);
   const first = await run(args);
+  expect(query).toHaveBeenCalledTimes(2);
   expect(first.calls).toBe(1);
+  expect(JSON.stringify(model.mock.calls)).not.toContain("частичный снимок");
+  query.mockResolvedValueOnce({ ...loading, archived: true });
+  expect((await run(args)).fault).toBe("access");
+  expect(query).toHaveBeenCalledTimes(3);
   expect((await run({ ...args, previous: first.hash })).skipped).toBe(true);
   expect((await run({ ...args, plan: space })).calls).toBe(1);
   expect(JSON.stringify(model.mock.calls[1])).toContain("Важный фрагмент");

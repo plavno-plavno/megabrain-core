@@ -31,6 +31,7 @@
     "@deepseek-ai/dsh-session-projection": "0.1.2-rc.1",
     "@deepseek-ai/dsh-system-prompt": "0.1.2-rc.1",
     "@deepseek-ai/dsh-tools": "0.1.2-rc.1",
+    "@js-temporal/polyfill": "0.5.1",
     "@megabrain/auth": "workspace:*",
     "@megabrain/contracts": "workspace:*",
     "@megabrain/docx-kit": "workspace:*",
