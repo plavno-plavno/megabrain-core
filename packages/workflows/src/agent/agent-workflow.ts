@@ -1027,6 +1027,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         toolCallId: call.id,
         tool: call.tool,
         input: toolInput,
+        ...(call.tool === "create_task" && isHarness && !input.spaceId ? { conversationId } : {}),
         tenant: input.tenant,
         userId: input.userId,
         agentId: input.agentId,

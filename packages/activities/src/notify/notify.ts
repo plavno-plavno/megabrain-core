@@ -10,6 +10,7 @@ export interface NotifyInput {
   readonly userId: string;
   /** Notification ID: delivery retries with this ID do not send duplicate messages. */
   readonly notificationId: string;
+  readonly privateBody?: boolean;
   readonly title: string;
   readonly body: string;
   /** Channel specified when creating the watch or task. */
@@ -116,7 +117,9 @@ function createNotifyOwner(deps: NotifyDeps) {
       // Neither email nor WhatsApp is available — the notification stays in the client: it is already in the dialog stream and will arrive on connect.
       if (channel === "email" && !emailTo) return { delivered: "client", fallback: "no_external_contact" };
       // Send only the title, status, and brief confirmation to an external channel (spec "No document contents or secrets").
-      const safe: NotifyInput = { ...n, body: n.body.length > max ? `${n.body.slice(0, max - 1)}…` : n.body };
+      const safe: NotifyInput = n.privateBody
+        ? { ...n, title: "Результат поручения", body: "Откройте результат поручения в приложении." }
+        : { ...n, body: n.body.length > max ? `${n.body.slice(0, max - 1)}…` : n.body };
       let via: "google" | "microsoft" | undefined;
       /** Email: via a connected mailbox, or if unavailable, via SMTP to the profile address. */
       const sendEmail = async () => {

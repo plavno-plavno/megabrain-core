@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { LOCAL_TOOLS, SYSTEM_TOOLS } from "@megabrain/contracts";
 import {
+  TaskRequest,
   ContextAnchor,
   ContextModality,
   ContextQueryRequest,
@@ -320,6 +321,13 @@ export const SYSTEM_DESCRIPTORS: Readonly<Record<(typeof SYSTEM_TOOLS)[number], 
       "Вложения — файлы пространства пользователя, которые агент сможет прочитать только в этом запуске.",
     inputSchema: schema(z.object({ agentId: z.string(), task: z.string(), attach: z.array(z.string()).optional() })),
   },
+  create_task: {
+    description: "Поручение после подтверждения. Явно укажи контекст, срок до 90 дней, время с зоной. at — одно напоминание, daily — локальное время, interval — период, event — событие по объекту с опросом. Источник выбери через list_task_sources.",
+    inputSchema: schema(TaskRequest),
+  },
+  list_task_sources: { description: "Текущее время UTC, доступные фоновые проверки и направления переноса.", inputSchema: schema(z.object({})) },
+  list_tasks: { description: "Мои поручения, состояние, расход и сбои.", inputSchema: schema(z.object({})) },
+  control_task: { description: "Управление поручением по ID из list_tasks.", inputSchema: schema(z.object({ id: z.string(), command: z.enum(["pause","resume","cancel","restart"]) })) },
   create_watch: {
     description: "Создать наблюдение за веб-страницей: проверять с интервалом и сообщить, когда выполнится условие.",
     inputSchema: schema(

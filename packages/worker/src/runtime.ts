@@ -1,9 +1,13 @@
+import { startTaskEvents } from "./task-events.js";
 import { createDeepSeek } from "@ai-sdk/deepseek";
 import { Client, Connection } from "@temporalio/client";
 import { NativeConnection, Worker } from "@temporalio/worker";
 import { Redis } from "ioredis";
 import {
   AiSdkModelPort,
+  Bindings,
+  recurringActivities,
+  recurringTools,
   contextQueryTool,
   contextTools,
   createContextRetrievalActivity,
@@ -111,6 +115,9 @@ export interface RuntimeConfig {
   readonly egressProxy?: string;
   /** MCP connections served by `mcp` queue workers. */
   readonly mcpConnections: readonly string[];
+  readonly taskSources?: string;
+  /** Dev stack consumes Cortex events separately and does not run the agent relay. */
+  readonly taskEventBrokers?: readonly string[];
   /** Space service URL; without it, space tools and attachments are unavailable. */
   readonly spaceUrl?: string;
   /** PostgreSQL connection URL for Space projections (`thread_index`, `search_documents`). */
@@ -312,7 +319,24 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
       ...(cfg.sandbox?.sandboxDir ? { sandboxDir: cfg.sandbox.sandboxDir } : {}),
       ...(cfg.sandbox?.runScript ? { runScript: cfg.sandbox.runScript } : {}),
     });
+  const modelPort = new AiSdkModelPort(modelResolver);
+  const recurring = {
+    client, queue: harnessTaskQueue, permissions, specs, cortex, model: modelPort,
+    bindings: Bindings.parse(JSON.parse(cfg.taskSources ?? "{}")),
+    execute: (input: Parameters<typeof tools.executeTool>[0]) => tools.executeTool(input),
+    notify: (input: Parameters<typeof notifyActivities.notifyOwner>[0]) => notifyActivities.notifyOwner(input),
+    async registry(path: string, data: unknown) {
+      const res = await fetch(cfg.cortexUrl + "/internal/v1/tasks/" + path, {
+        method: "POST", signal: AbortSignal.timeout(10000),
+        headers: { authorization: "Bearer " + cfg.cortexToken, "content-type": "application/json" },
+        body: JSON.stringify(data),
+      });
+      if (!res.ok) throw new Error("task registry HTTP " + res.status);
+      return res.json();
+    },
+  };
   const handlers: ToolHandler[] = [
+    ...recurringTools(recurring),
     webFetch,
     ...watchTools({ client, webFetch, taskQueue: harnessTaskQueue, model: watchModel, channels: cfg.whatsapp ? ["email", "whatsapp"] : ["email"], ...(cfg.watchQuotas ? { quotas: cfg.watchQuotas } : {}) }),
     docParseTool(blobDocumentSource(blobs)),
@@ -525,7 +549,6 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     },
   };
 
-  const modelPort = new AiSdkModelPort(modelResolver);
   const watchActivities = createWatchActivities({ webFetch, blobs, model: modelPort, limiter: new DomainRateLimiter(redis, cfg.domainRateLimit?.max ?? 10, cfg.domainRateLimit?.windowMs ?? 60_000) });
 
   const cache = { maxCachedWorkflows: cfg.maxCachedWorkflows ?? DEFAULT_MAX_CACHED_WORKFLOWS };
@@ -545,6 +568,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
   ]);
   function toolWorkers() {
     return [
+      Worker.create({ connection: native, namespace: cfg.namespace, taskQueue: harnessTaskQueue + "-recurring", activities: recurringActivities(recurring) }),
       act("system", systemActivities),
       act("llm", { ...createModelActivities({ port: modelPort, engines: (signal) => fetchHarnessEngines(cfg, signal), sink: streamDeltaSink(stream) }), ...tools, evaluateWatchCondition: watchActivities.evaluateWatchCondition, ...threadSummaryLlmActivities }),
       act("mcp", tools),
@@ -558,6 +582,9 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     ];
   }
 
+  const taskBrokers = cfg.taskEventBrokers ?? cfg.kafkaBrokers;
+  const taskEvents = taskBrokers?.length && roles.has("tools") && Object.keys(recurring.bindings).length
+    ? await startTaskEvents([...taskBrokers], cfg.namespace, (event) => recurring.registry("event", event)) : undefined;
   const sender = cfg.kafkaBrokers?.length ? kafkaSender([...cfg.kafkaBrokers]) : undefined;
   let relay: { close(): Promise<void> } | undefined;
   let running: Promise<unknown> | undefined;
@@ -630,6 +657,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
       for (const w of workers) if (w.getState() === "RUNNING") w.shutdown();
       await running;
       await sandboxManager.closeAll();
+      await taskEvents?.close();
       await relay?.close();
       await sender?.close();
       for (const m of mcp) await m.close();

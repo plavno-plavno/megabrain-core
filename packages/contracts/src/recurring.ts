@@ -1,0 +1,104 @@
+import { z } from "zod";
+
+const minutes = z.number().int().min(5).max(43200);
+const instant = z.iso.datetime({ offset: true });
+const text = z.string().trim().min(1).max(1200);
+const scalar = z.union([z.string().max(256), z.number(), z.boolean()]);
+export const SourceName = z.string().regex(/^[a-z][a-z0-9_.-]{0,63}$/);
+export const ObjectKey = z.string().regex(/^[a-zA-Z0-9_.:-]{1,100}$/);
+export const TaskRequest = z.strictObject({
+  title: z.string().trim().min(1).max(120),
+  trigger: z.discriminatedUnion("kind", [
+    z.strictObject({ kind: z.literal("at"), at: instant }),
+    z.strictObject({
+      kind: z.literal("daily"),
+      hour: z.number().int().min(0).max(23),
+      minute: z.number().int().min(0).max(59),
+      timeZone: z.string().min(1).max(80),
+    }),
+    z.strictObject({ kind: z.literal("interval"), everyMinutes: minutes }),
+    z.strictObject({ kind: z.literal("event"), fallbackMinutes: minutes }),
+  ]),
+  context: z.enum(["none", "dialog", "thread", "space"]),
+  source: z.strictObject({ name: SourceName, object: ObjectKey }).optional(),
+  aggregate: z.enum(["sum", "count", "min", "max"]).optional().describe("Для числовой серии — выполнить расчёт кодом перед фильтром и моделью"),
+  filter: z
+    .discriminatedUnion("op", [
+      z.strictObject({ op: z.literal("present") }),
+      z.strictObject({ op: z.literal("equals"), value: scalar }),
+      z.strictObject({ op: z.enum(["above", "below"]), value: z.number() }),
+    ])
+    .optional(),
+  action: z.discriminatedUnion("kind", [
+    z.strictObject({ kind: z.literal("notify"), message: text }),
+    z.strictObject({ kind: z.literal("analyze"), instruction: text, maxCalls: z.number().int().min(1).max(200) }),
+    z.strictObject({ kind: z.literal("transfer"), destination: SourceName }),
+  ]),
+  finish: z.enum(["first", "repeat"]),
+  expiresAt: instant,
+});
+export type TaskRequest = z.infer<typeof TaskRequest>;
+export type TaskMode = "code" | "agent" | "hybrid";
+export interface TaskPlan extends TaskRequest {
+  id: string;
+  tenant: string;
+  owner: string;
+  agentId: string;
+  version: number;
+  spaceId?: string;
+  threadId?: string;
+  conversationId?: string;
+  mode: TaskMode;
+  bindingHash?: string;
+}
+export type TaskFault = "access" | "source" | "conflict" | "verify" | "budget" | "model" | "delivery" | "runtime" | "schedule";
+export interface TaskCounters {
+  checks: number;
+  calls: number;
+  tokens: number;
+  matches: number;
+  skipped: number;
+}
+export interface TaskReport extends TaskCounters {
+  id: string;
+  tenant: string;
+  owner: string;
+  agentId: string;
+  title: string;
+  context: TaskPlan["context"];
+  contextId?: string;
+  spaceId?: string;
+  trigger: TaskPlan["trigger"];
+  source?: TaskPlan["source"];
+  action: TaskRequest["action"]["kind"];
+  aggregate?: TaskPlan["aggregate"];
+  predicate?: NonNullable<TaskPlan["filter"]>["op"];
+  mode: TaskMode;
+  expiresAt: string;
+  maxCalls: number;
+  status: "waiting_approval" | "waiting" | "running" | "paused" | "failed" | "completed" | "expired" | "cancelled";
+  approval?: TaskCheck["approval"];
+  revision: number;
+  nextAt?: number;
+  lastAt?: number;
+  fault?: TaskFault;
+}
+export interface TaskCheck {
+  approval?: { hash: string; value: string; destination: string };
+  hash?: string;
+  message?: string;
+  skipped?: boolean;
+  fault?: TaskFault;
+  calls?: number;
+  tokens?: number;
+}
+export interface RecurringActivities {
+  recordTask(report: TaskReport): Promise<void>;
+  checkTask(input: { plan: TaskPlan; check: number; calls: number; previous?: string; approved?: string }): Promise<TaskCheck>;
+  deliverTask(input: { plan: TaskPlan; check: number; message: string }): Promise<void>;
+  taskCalendar(plan: TaskPlan, remove: boolean): Promise<number | undefined>;
+}
+
+// Events are hints. Only the bound reader can supply the value that will be processed.
+export const TaskEvent = z.strictObject({ eventId: z.string().min(1).max(160), name: SourceName, object: ObjectKey });
+export type TaskEvent = z.infer<typeof TaskEvent>;

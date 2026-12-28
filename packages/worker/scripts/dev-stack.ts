@@ -145,6 +145,7 @@ const rt = await createRuntime({
   ...(process.env.DEEPSEEK_API_KEY ? { deepseek: { apiKey: process.env.DEEPSEEK_API_KEY } } : {}),
   watchModel: { provider: "armada", id: "qwen3.8-27b-nfp4" },
   mcpConnections,
+  ...(real && process.env.MB_TASK_SOURCES ? { taskSources: process.env.MB_TASK_SOURCES, taskEventBrokers: brokers } : {}),
   harnessTaskQueue: "harness-dev",
   farmTaskQueue: "farm-dev",
   unversioned: true,

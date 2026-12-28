@@ -70,6 +70,7 @@ export interface ToolActivities {
     deviceId?: string;
     spaceId?: string;
     threadId?: string;
+    readonly conversationId?: string;
     streamKey?: string;
   }): Promise<ToolOutcomeLike>;
 }

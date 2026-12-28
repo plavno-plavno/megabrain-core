@@ -55,12 +55,20 @@ export interface RunActivityDeps {
  * The run toolset is the intersection of the spec and the capability token; the approval policy is their combination.
  */
 export function createRunActivities(deps: RunActivityDeps) {
-  async function systemTools(kind: RunKind, spec: AgentSpec): Promise<RunToolData[]> {
+  async function systemTools(kind: RunKind, spec: AgentSpec, inThread: boolean): Promise<RunToolData[]> {
     const out: RunToolData[] = [];
     const add = (key: (typeof SYSTEM_TOOLS)[number], approval: RunToolData["approval"] = "never", risk: RunToolData["risk"] = "read") =>
       out.push({ key, ...SYSTEM_DESCRIPTORS[key], approval, risk, source: "system" });
     if (spec.skills.length) add("skill.load");
     if (deps.imageAnalyze) add("image.analyze");
+    if ((kind === "harness" || inThread) && spec.capabilities.canCreateWatch) {
+      add("create_task", "always", "write");
+      add("list_task_sources");
+      if (!inThread) {
+        add("list_tasks");
+        add("control_task", "always", "write");
+      }
+    }
     if (kind === "harness") {
       add("list_agents");
       if (spec.capabilities.canRunAgents.length) add("run_agent", "never", "write");
@@ -168,8 +176,18 @@ export function createRunActivities(deps: RunActivityDeps) {
           });
         }
       }
-      tools.push(...(await systemTools(input.kind, spec)));
+      tools.push(...(await systemTools(input.kind, spec, inSpace)));
       let system = ctx.system;
+      if (tools.some((t) => t.key === "create_task")) {
+        system +=
+          "\nДля фоновых поручений используй create_task. Для относительных дат и выбора источника сначала получи now и sources через list_task_sources. " +
+          "Напоминания, перенос и точные пороги выполняет код (notify/transfer). Для series=true составь программу aggregate → filter → notify, подставь {value} в текст. " +
+          "Для решений о смысле используй analyze с источником или контекстом. Укажи maxCalls и по возможности фильтруй данные кодом до вызова модели. " +
+          "Для веб-страниц используй create_watch, если доступен. Не придумывай подключения. Уточняй недостающие время, часовой пояс или объект. " +
+          "Контекст по умолчанию none, для явной просьбы о сводке переписки — " +
+          (inSpace ? "thread. space только по явному запросу всего пространства" : "dialog") +
+          ". Никогда не расширяй область сам. После подтверждения проверь результат инструмента. Для переноса предупреди, что запись значения подтверждает владелец в приложении.";
+      }
       if (autoPageCreate) {
         system +=
           "\nДля создания или доработки HTML-страницы используй page.create@1. При доработке существующего HTML укажи исходный путь в revise.artifactRef и правки в revise.instructions. Передай в brief исходные требования пользователя, включая данные, внешний вид и поведение. Сообщай о готовности только после получения пути artifact.path. При best_effort укажи оставшиеся замечания. При ошибке сообщи, что страница не опубликована, и объясни причину. Если есть resumeRunId, продолжи текущую страницу через page.create@1 с этим resumeRunId и исходным брифом, не начинай заново. После повторного отказа сохрани черновик до следующей просьбы пользователя. Не показывай служебные ID.";

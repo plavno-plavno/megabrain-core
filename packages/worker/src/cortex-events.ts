@@ -150,7 +150,7 @@ export async function handleCortexEvent(raw: unknown, deps: CortexEventDeps): Pr
     case "space.member_removed": {
       const affected = await signalAll(
         client,
-        `${tenant} AND space = ${quote(e.spaceId)} AND owner = ${quote(e.userId)} AND kind = 'agent_run'`,
+        `${tenant} AND space = ${quote(e.spaceId)} AND owner = ${quote(e.userId)} AND kind IN ('agent_run', 'recurring')`,
         (id) => client.workflow.getHandle(id).signal(cancelSignal, { reason: "space member removed" }),
       );
       const msg: SpaceRevocationMessage = { kind: "member_removed", tenant: e.tenant, spaceId: e.spaceId, userId: e.userId };
@@ -159,7 +159,7 @@ export async function handleCortexEvent(raw: unknown, deps: CortexEventDeps): Pr
       return { handled: true, affected };
     }
     case "space.member_role_changed": {
-      const query = `${tenant} AND space = ${quote(e.spaceId)} AND owner = ${quote(e.userId)} AND kind = 'agent_run'`;
+      const query = `${tenant} AND space = ${quote(e.spaceId)} AND owner = ${quote(e.userId)} AND kind IN ('agent_run', 'recurring')`;
       const affected =
         e.role === "viewer"
           ? await signalAll(client, query, (id) => client.workflow.getHandle(id).signal(cancelSignal, { reason: "space role changed to viewer" }))
@@ -171,7 +171,7 @@ export async function handleCortexEvent(raw: unknown, deps: CortexEventDeps): Pr
     case "space.roster_changed": {
       const affected = await signalAll(
         client,
-        `${tenant} AND space = ${quote(e.spaceId)} AND kind = 'agent_run'`,
+        `${tenant} AND space = ${quote(e.spaceId)} AND kind IN ('agent_run', 'recurring')`,
         (id) => client.workflow.getHandle(id).signal(permissionsChangedSignal, { eventId: e.id }),
       );
       const msg: SpaceRevocationMessage = { kind: "roster_changed", tenant: e.tenant, spaceId: e.spaceId };
