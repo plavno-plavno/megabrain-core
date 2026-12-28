@@ -26,6 +26,8 @@ export const Bindings = z.record(
     read: tool,
     field,
     series: z.boolean().optional(),
+    objectParam: field.optional(),
+    rows: z.literal("ndjson").optional(),
     target: z.strictObject({ name: SourceName, read: tool, write: tool, field }).optional(),
   }),
 );
@@ -64,6 +66,7 @@ export function compileTask(raw: unknown, ctx: ToolCallContext, grant: RunGrant,
   if (action.kind === "transfer" && (finish !== "first" || trigger.kind === "at"))
     invalid("Перенос — ожидание первого совпадения для одного объекта");
   const binding = source && Object.hasOwn(bindings, source.name) ? bindings[source.name] : undefined;
+  if (binding?.rows && !binding.series) invalid("Построчное чтение требует числовую серию");
   if (Boolean(binding?.series) !== Boolean(req.aggregate) || (req.aggregate && action.kind === "transfer"))
     invalid("Для числового ряда нужен агрегат, для переноса — одно поле");
   if (action.kind === "notify" && action.message.includes("{value}") && !source) invalid("Для подстановки значения нужен источник");
@@ -251,8 +254,15 @@ async function check(
   if (source) {
     const b = d.bindings[source.name];
     if (!b || hash(b) !== p.bindingHash || !canRead(grant, b.read)) deny();
-    const read = async (key: string, field: string, aggregate?: TaskPlan["aggregate"]) => {
-      const data = await execute(key, { id: source.object }, "read-" + check + "-" + key);
+    const read = async (key: string, field: string, aggregate?: TaskPlan["aggregate"], reader?: Binding) => {
+      const params = { [reader?.objectParam ?? "id"]: source.object };
+      let data = await execute(key, params, "read-" + check + "-" + key);
+      if (reader?.rows === "ndjson") {
+        // Toolbox emits one JSON text block per row. Reject malformed or missing quantities.
+        const { text } = z.object({ text: z.string().trim().min(1).max(65536) }).parse(data);
+        const lines = z.array(z.string()).max(2000).parse(text.split(/\r?\n/));
+        data = { [field]: lines.map((line) => z.record(z.string(), z.unknown()).parse(JSON.parse(line))[field]) };
+      }
       if (!data || typeof data !== "object" || !Object.hasOwn(data, field)) throw new ToolError("source", "Поле отсутствует");
       if (aggregate) {
         const values = z
@@ -268,7 +278,7 @@ async function check(
       }
       return z.union([z.string().max(6000), z.number(), z.boolean(), z.null()]).parse((data as Record<string, unknown>)[field]);
     };
-    value = await read(b.read, b.field, p.aggregate);
+    value = await read(b.read, b.field, p.aggregate, b);
     digest = hash(value);
     if (
       !passes(p.filter, value) ||

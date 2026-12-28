@@ -288,3 +288,27 @@ it("HTTP MCP — отправка номера в пустое поле с кл�
     await ep.close();
   }
 });
+
+it("ERP Toolbox — параметр sku, строки складов и отказ при частичных данных", async () => {
+  const stock = Bindings.parse({
+    warehouse: { description: "Склад", read: "mcp:erp/stock_by_sku", field: "qty", objectParam: "sku", rows: "ndjson", series: true },
+  });
+  const plan = compileTask(
+    { ...base, source: { name: "warehouse", object: "P-1001" }, aggregate: "sum", action: { kind: "notify", message: "{value} шт." } },
+    ctx,
+    grant,
+    stock,
+    Date.now(),
+  );
+  let text = '{"qty":0}\n{"qty":42}\n{"qty":15}';
+  const execute = vi.fn(async () => ({ ok: true, output: { text } }));
+  const { run, model } = setup({ bindings: stock, execute });
+  const args = { plan, calls: 0, check: 1 };
+  expect((await run(args)).message).toBe("57 шт.");
+  expect(execute).toHaveBeenCalledWith(expect.objectContaining({ input: { sku: "P-1001" } }));
+  for (const broken of ['{"qty":1}\n{}', '{"qty":5}\nbad', ""]) {
+    text = broken;
+    expect((await run(args)).fault).toBe("source");
+  }
+  expect(model).not.toHaveBeenCalled();
+});
