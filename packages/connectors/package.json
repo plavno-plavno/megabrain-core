@@ -1,0 +1,19 @@
+{
+  "name": "@megabrain/meridian-connectors",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -b",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "mammoth": "^1.13.1",
+    "pg": "^8.23.1",
+    "tdl": "8.1.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.23.1"
+  }
+}

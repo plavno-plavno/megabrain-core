@@ -24,15 +24,19 @@ import {
 import {
   chunkBlocksDocument,
   detectScannedPdfPages,
+  exportSheetToParquet,
   extractDocumentBlocks,
   MAX_INDEX_TEXT_BYTES,
   mergeHybridPdfBlocks,
+  parseTabularFile,
   profileTabularFile,
   tableSchemaDocumentToBlocks,
+  tabularSheetParquetKey,
   threadSummaryDocumentToBlocks,
   truncateUtf8Bytes,
   visionDocumentToBlocks,
   type ContextStore,
+  type ExecCommandRunner,
   type ObjectStore,
 } from "@megabrain/space";
 import type { SpaceActivityBus, WorkspaceSearchStore } from "@megabrain/stream";
@@ -67,11 +71,10 @@ async function readCachedJson<T>(
   key: string,
   schema: SafeParser<T>,
 ): Promise<T | undefined> {
-  const head = await objects.head(key).catch(() => undefined);
-  if (!head) return undefined;
+  const obj = await objects.getOptional(key);
+  if (!obj) return undefined;
   try {
-    const raw = await objects.get(key, head.versionId === "null" ? undefined : head.versionId);
-    const parsed = schema.safeParse(JSON.parse(Buffer.from(raw).toString("utf8")));
+    const parsed = schema.safeParse(JSON.parse(Buffer.from(obj.bytes).toString("utf8")));
     return parsed.success ? parsed.data : undefined;
   } catch {
     return undefined;
@@ -91,10 +94,34 @@ function mapChunks(chunks: ReturnType<typeof chunkBlocksDocument>): ExtractedChu
   }));
 }
 
+async function stageChunksIfRequested(
+  objects: ObjectStore,
+  stagingKey: string | undefined,
+  chunks: ExtractedChunkPayload[],
+): Promise<{ chunks: ExtractedChunkPayload[]; stagingKey?: string; chunkCount?: number }> {
+  if (!stagingKey) return { chunks };
+  if (chunks.length === 0) return { chunks: [], chunkCount: 0 };
+  await objects.put(stagingKey, Buffer.from(JSON.stringify(chunks), "utf8"), "application/json");
+  return { chunks: [], stagingKey, chunkCount: chunks.length };
+}
+
+async function removeStagingKeysBestEffort(
+  objects: ObjectStore,
+  keys: readonly (string | undefined)[],
+): Promise<void> {
+  for (const key of keys) {
+    if (!key) continue;
+    await objects.remove(key).catch(() => undefined);
+  }
+}
+
 export interface ContextIngestActivityDeps {
   readonly objects: ObjectStore;
   readonly contextStore?: ContextStore;
   readonly spaceActivity?: SpaceActivityBus;
+  /** Optional DuckDB binary path / exec runner for `.derived/*.parquet` cache generation. */
+  readonly duckdbBin?: string;
+  readonly duckdbExecRunner?: ExecCommandRunner;
 }
 
 export interface ContextVisionActivityDeps {
@@ -181,13 +208,14 @@ export function createContextIngestActivities(deps: ContextIngestActivityDeps): 
             modality: "summary",
           },
         );
+        const staged = await stageChunksIfRequested(deps.objects, input.stagingKey, mapChunks(chunks));
         return {
           skipped: false,
           sha256,
           versionId: `seq-${cachedSummary.lastSeq}`,
           title,
           originThreadId: cachedSummary.threadId,
-          chunks: mapChunks(chunks),
+          ...staged,
         };
       }
 
@@ -230,13 +258,14 @@ export function createContextIngestActivities(deps: ContextIngestActivityDeps): 
               scopeLabel: scopeLabel(input.scope),
               modality: "table_schema",
             });
+            const staged = await stageChunksIfRequested(deps.objects, input.stagingKey, mapChunks(chunks));
             return {
               skipped: false,
               sha256: input.sha256,
               versionId: input.versionId ?? "v1",
               title: fallbackTitle,
               ...(input.originThreadId ? { originThreadId: input.originThreadId } : {}),
-              chunks: mapChunks(chunks),
+              ...staged,
             };
           }
         }
@@ -246,13 +275,14 @@ export function createContextIngestActivities(deps: ContextIngestActivityDeps): 
             title: fallbackTitle,
             scopeLabel: scopeLabel(input.scope),
           });
+          const staged = await stageChunksIfRequested(deps.objects, input.stagingKey, mapChunks(chunks));
           return {
             skipped: false,
             sha256: input.sha256,
             versionId: input.versionId ?? "v1",
             title: fallbackTitle,
             ...(input.originThreadId ? { originThreadId: input.originThreadId } : {}),
-            chunks: mapChunks(chunks),
+            ...staged,
           };
         }
       }
@@ -271,8 +301,13 @@ export function createContextIngestActivities(deps: ContextIngestActivityDeps): 
       await emitIndexing(deps.spaceActivity, input.tenant, input.scope, input.sourceId, "indexing");
 
       const objectKey = deps.objects.key(input.tenant, input.scope, input.sourceId);
-      const head = await deps.objects.head(objectKey);
-      if (!head) {
+      const requestedVersion =
+        input.versionId && input.versionId !== "null" ? input.versionId : undefined;
+      let obj = await deps.objects.getOptional(objectKey, requestedVersion);
+      if (!obj && requestedVersion === "v1") {
+        obj = await deps.objects.getOptional(objectKey);
+      }
+      if (!obj) {
         return {
           skipped: true,
           reason: "object_missing",
@@ -286,12 +321,12 @@ export function createContextIngestActivities(deps: ContextIngestActivityDeps): 
       const resolvedVersionId =
         input.versionId && input.versionId !== "null"
           ? input.versionId
-          : head.versionId !== "null"
-            ? head.versionId
+          : obj.versionId !== "null"
+            ? obj.versionId
             : "v1";
-      const bytes = await deps.objects.get(objectKey, resolvedVersionId === "v1" && head.versionId === "null" ? undefined : resolvedVersionId);
+      const bytes = obj.bytes;
       const sha256 = input.sha256 ?? createHash("sha256").update(bytes).digest("hex");
-      const mediaType = input.mediaType ?? head.mediaType ?? "application/octet-stream";
+      const mediaType = input.mediaType ?? obj.mediaType ?? "application/octet-stream";
 
       // Tabular file path (`.xlsx`/`.csv`/`.tsv`): profile schema ONLY (`.derived/{path}.schema.json`, modality `table_schema`).
       if (isTabular && !input.sourceId.startsWith("dataset:")) {
@@ -315,6 +350,24 @@ export function createContextIngestActivities(deps: ContextIngestActivityDeps): 
           await deps.objects
             .put(schemaKey, Buffer.from(JSON.stringify(profiled.schemaDoc), "utf8"), "application/json")
             .catch(() => undefined);
+          // Best-effort `.derived/{path}.{sheetHash}.parquet` cache for DuckDB queries when DuckDB is available.
+          if (deps.duckdbExecRunner || deps.duckdbBin || process.env.MB_DUCKDB_BIN) {
+            try {
+              const wb = await parseTabularFile(input.sourceId, bytes);
+              for (const sheet of wb.sheets) {
+                const parquet = await exportSheetToParquet(sheet, {
+                  ...(deps.duckdbBin ? { duckdbBin: deps.duckdbBin } : {}),
+                  ...(deps.duckdbExecRunner ? { execRunner: deps.duckdbExecRunner } : {}),
+                });
+                if (parquet && parquet.byteLength > 0) {
+                  const pKey = deps.objects.key(input.tenant, input.scope, tabularSheetParquetKey(input.sourceId, sheet.name));
+                  await deps.objects.put(pKey, parquet, "application/vnd.apache.parquet").catch(() => undefined);
+                }
+              }
+            } catch {
+              // Best-effort Parquet cache: never fail schema profiling.
+            }
+          }
         }
         await deps.objects
           .put(blocksKey, Buffer.from(JSON.stringify(blocksDoc), "utf8"), "application/json")
@@ -328,13 +381,14 @@ export function createContextIngestActivities(deps: ContextIngestActivityDeps): 
           scopeLabel: scopeLabel(input.scope),
           modality: "table_schema",
         });
+        const staged = await stageChunksIfRequested(deps.objects, input.stagingKey, mapChunks(chunks));
         return {
           skipped: false,
           sha256,
           versionId: resolvedVersionId,
           title: fallbackTitle,
           ...(input.originThreadId ? { originThreadId: input.originThreadId } : {}),
-          chunks: mapChunks(chunks),
+          ...staged,
         };
       }
 
@@ -360,13 +414,14 @@ export function createContextIngestActivities(deps: ContextIngestActivityDeps): 
             title: fallbackTitle,
             scopeLabel: scopeLabel(input.scope),
           });
+          const staged = await stageChunksIfRequested(deps.objects, input.stagingKey, mapChunks(chunks));
           return {
             skipped: false,
             sha256,
             versionId: resolvedVersionId,
             title: fallbackTitle,
             ...(input.originThreadId ? { originThreadId: input.originThreadId } : {}),
-            chunks: mapChunks(chunks),
+            ...staged,
           };
         }
         return {
@@ -407,13 +462,14 @@ export function createContextIngestActivities(deps: ContextIngestActivityDeps): 
               title: extracted.title,
               scopeLabel: scopeLabel(input.scope),
             });
+            const staged = await stageChunksIfRequested(deps.objects, input.stagingKey, mapChunks(chunks));
             return {
               skipped: false,
               sha256,
               versionId: resolvedVersionId,
               title: extracted.title,
               ...(input.originThreadId ? { originThreadId: input.originThreadId } : {}),
-              chunks: mapChunks(chunks),
+              ...staged,
             };
           }
 
@@ -427,13 +483,14 @@ export function createContextIngestActivities(deps: ContextIngestActivityDeps): 
             title: extracted.title,
             scopeLabel: scopeLabel(input.scope),
           });
+          const staged = await stageChunksIfRequested(deps.objects, input.stagingKey, mapChunks(nativeChunks));
           return {
             skipped: false,
             sha256,
             versionId: resolvedVersionId,
             title: extracted.title,
             ...(input.originThreadId ? { originThreadId: input.originThreadId } : {}),
-            chunks: mapChunks(nativeChunks),
+            ...staged,
             needsVision: {
               kind: "scanned-pdf",
               mediaType: extracted.document.mediaType,
@@ -458,38 +515,72 @@ export function createContextIngestActivities(deps: ContextIngestActivityDeps): 
         scopeLabel: scopeLabel(input.scope),
       });
 
+      const staged = await stageChunksIfRequested(deps.objects, input.stagingKey, mapChunks(chunks));
       return {
         skipped: false,
         sha256,
         versionId: resolvedVersionId,
         title: extracted.title,
         ...(input.originThreadId ? { originThreadId: input.originThreadId } : {}),
-        chunks: mapChunks(chunks),
+        ...staged,
       };
     },
 
     async commitIndexedChunks(input) {
-      if (!deps.contextStore) return { chunkCount: 0 };
-      const res = await deps.contextStore.replaceSourceChunks({
-        tenant: input.tenant,
-        scope: input.scope,
-        ...(input.originThreadId ? { originThreadId: input.originThreadId } : {}),
-        sourceKind: input.sourceKind,
-        sourceId: input.sourceId,
-        versionId: input.versionId,
-        sha256: input.sha256,
-        title: input.title,
-        embedModel: input.embedModel,
-        embedDims: input.embedDims,
-        embedGeneration: input.embedGeneration,
-        replaceOtherGenerations: input.replaceOtherGenerations,
-        chunks: input.chunks,
-      });
-      await emitIndexing(deps.spaceActivity, input.tenant, input.scope, input.sourceId, "ready");
-      return res;
+      try {
+        if (!deps.contextStore) return { chunkCount: 0 };
+        let resolvedChunks = input.chunks;
+        if (input.stagingKey) {
+          const stagedChunksObj = await deps.objects.getOptional(input.stagingKey);
+          if (!stagedChunksObj) {
+            throw new Error(`staged chunks object not found: ${input.stagingKey}`);
+          }
+          const stagedChunks = JSON.parse(Buffer.from(stagedChunksObj.bytes).toString("utf8")) as ExtractedChunkPayload[];
+          let stagedEmbeddings: Array<number[] | null> | undefined;
+          if (input.embeddingsKey) {
+            const stagedEmbObj = await deps.objects.getOptional(input.embeddingsKey);
+            if (!stagedEmbObj) {
+              throw new Error(`staged embeddings object not found: ${input.embeddingsKey}`);
+            }
+            stagedEmbeddings = JSON.parse(Buffer.from(stagedEmbObj.bytes).toString("utf8")) as Array<number[] | null>;
+          }
+          resolvedChunks = stagedChunks.map((ch, idx) => ({
+            chunkIndex: ch.chunkIndex,
+            parentId: ch.parentId,
+            modality: ch.modality,
+            title: ch.title,
+            sectionPath: ch.sectionPath,
+            body: ch.body,
+            anchor: ch.anchor,
+            embedding: stagedEmbeddings ? (stagedEmbeddings[idx] ?? null) : null,
+          }));
+        }
+        const res = await deps.contextStore.replaceSourceChunks({
+          tenant: input.tenant,
+          scope: input.scope,
+          ...(input.originThreadId ? { originThreadId: input.originThreadId } : {}),
+          sourceKind: input.sourceKind,
+          sourceId: input.sourceId,
+          versionId: input.versionId,
+          sha256: input.sha256,
+          title: input.title,
+          embedModel: input.embedModel,
+          embedDims: input.embedDims,
+          embedGeneration: input.embedGeneration,
+          replaceOtherGenerations: input.replaceOtherGenerations,
+          chunks: resolvedChunks,
+        });
+        await emitIndexing(deps.spaceActivity, input.tenant, input.scope, input.sourceId, "ready");
+        return res;
+      } finally {
+        await removeStagingKeysBestEffort(deps.objects, [input.stagingKey, input.embeddingsKey]);
+      }
     },
 
     async markIndexFailed(input) {
+      if (input.stagingKeys?.length) {
+        await removeStagingKeysBestEffort(deps.objects, input.stagingKeys);
+      }
       if (deps.contextStore) {
         await deps.contextStore.upsertSourceStatus({
           tenant: input.tenant,
@@ -505,6 +596,10 @@ export function createContextIngestActivities(deps: ContextIngestActivityDeps): 
         });
       }
       await emitIndexing(deps.spaceActivity, input.tenant, input.scope, input.sourceId, "failed", input.error);
+    },
+
+    async cleanupStagingObjects(input) {
+      await removeStagingKeysBestEffort(deps.objects, input.keys);
     },
 
     async deleteIndexedSource(input) {
@@ -537,6 +632,22 @@ export function createContextIngestActivities(deps: ContextIngestActivityDeps): 
       }));
     },
 
+    async listReadySourcesCursor(input) {
+      if (!deps.contextStore) return { items: [], nextCursor: null };
+      const page = await deps.contextStore.listReadySourcesCursor(input.tenant, input.cursor ?? null, input.limit);
+      return {
+        items: page.items.map((r) => ({
+          scope: r.scope,
+          sourceKind: r.sourceKind,
+          sourceId: r.sourceId,
+          ...(r.versionId ? { versionId: r.versionId } : {}),
+          ...(r.sha256 ? { sha256: r.sha256 } : {}),
+          ...(r.originThreadId ? { originThreadId: r.originThreadId } : {}),
+        })),
+        nextCursor: page.nextCursor,
+      };
+    },
+
     async activateGeneration(input) {
       if (!deps.contextStore) return { previousGeneration: 0 };
       return deps.contextStore.activateGeneration(input.tenant, {
@@ -561,14 +672,16 @@ export function createContextVisionActivities(deps: ContextVisionActivityDeps): 
       const txtKey = deps.objects.key(input.tenant, input.scope, `.derived/${input.sourceId}.txt`);
 
       const objectKey = deps.objects.key(input.tenant, input.scope, input.sourceId);
-      const head = await deps.objects.head(objectKey);
-      if (!head) {
+      const requestedVersion =
+        input.versionId && input.versionId !== "null" ? input.versionId : undefined;
+      let obj = await deps.objects.getOptional(objectKey, requestedVersion);
+      if (!obj && requestedVersion === "v1") {
+        obj = await deps.objects.getOptional(objectKey);
+      }
+      if (!obj) {
         return { status: "skipped", reason: "object_missing", title, chunks: [] };
       }
-      const bytes = await deps.objects.get(
-        objectKey,
-        input.versionId === "v1" && head.versionId === "null" ? undefined : input.versionId,
-      );
+      const bytes = obj.bytes;
 
       // Re-check `.derived/{path}.vision.json` cache in case a sibling run already populated it.
       let visionDoc = await readCachedJson(deps.objects, visionKey, ContextVisionDocument);
@@ -649,10 +762,11 @@ export function createContextVisionActivities(deps: ContextVisionActivityDeps): 
         title,
         scopeLabel: scopeLabel(input.scope),
       });
+      const staged = await stageChunksIfRequested(deps.objects, input.stagingKey, mapChunks(chunks));
       return {
         status: "ok",
         title,
-        chunks: mapChunks(chunks),
+        ...staged,
       };
     },
   };
@@ -741,6 +855,15 @@ export async function handleSpaceEvent(raw: unknown, deps: SpaceEventsConsumerDe
   const parsed = SpaceEvent.safeParse(raw);
   if (!parsed.success) return { handled: false };
   const ev = parsed.data;
+  if (ev.event === "external_chat.changed") {
+    const workflowId = "chat-index/" + ev.tenant + "/" + ev.bindingId + "/" + ev.id;
+    try {
+      await deps.client.workflow.start("ingestChatWorkflow", { workflowId, taskQueue: deps.taskQueue ?? DEPLOYMENTS.farm.taskQueue, args: [ev] });
+    } catch (error) {
+      if (!(error instanceof Error && error.name === "WorkflowExecutionAlreadyStartedError")) throw error;
+    }
+    return { handled: true, workflowId };
+  }
   if (ev.event !== "file.upserted" && ev.event !== "file.deleted") {
     return { handled: false };
   }

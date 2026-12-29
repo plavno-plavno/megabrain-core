@@ -14,6 +14,7 @@ import {
   createSpaceThreadActivities,
   createStreamActivities,
   createThreadSummaryActivities,
+  createThreadParticipation,
   createToolActivities,
   deviceTools,
   docCreateTool,
@@ -21,6 +22,7 @@ import {
   docParseTool,
   docReadTool,
   blobDocumentSource,
+  DEFAULT_SINGLEFLIGHT_CACHE_TTL_MS,
   EmbeddingClient,
   imageAnalyzeTool,
   listAgentsTool,
@@ -29,11 +31,14 @@ import {
   RerankerClient,
   selectSummaryModelRefs,
   selectVisionModelRefs,
+  SingleflightTtlCache,
   spaceImageSource,
   specAllowedAgents,
+  type AgentContext,
   type EmbeddingEnvFallback,
   type RerankerEnvFallback,
   type SummaryModelTarget,
+  type ToolDescriptor,
   type VisionModelTarget,
   type VlmUsageReporter,
   mcpTool,
@@ -71,6 +76,7 @@ import type { WatchQuotas } from "@megabrain/contracts";
 import { CortexClient, PermissionCache, TokenVerifier, type TokenStore } from "@megabrain/auth";
 import {
   ContextDb,
+  createPgPool,
   ObjectStore,
   PostgresContextStore,
   PostgresThreadStateStore,
@@ -87,6 +93,7 @@ import {
   type WorkspaceSearchStore,
 } from "@megabrain/stream";
 import { toolTaskQueue, workflowsPath } from "@megabrain/workflows";
+import { chatIndexActivity } from "./chat-index.js";
 import { kafkaSender, startAgentEventsRelay } from "./agent-events-relay.js";
 import {
   createContextIngestActivities,
@@ -220,6 +227,8 @@ export interface Runtime {
   /** Resolves human-readable department names (`deptId -> name`) with 30s TTL caching. */
   resolveDepartmentNames(): Promise<ReadonlyMap<number, string>>;
   invalidateDepartmentsCache(): void;
+  /** Invalidates 30s singleflight caches (`instructions`, `engines`, `connections`, `mcp.listTools`) on `mb.cortex.events`. */
+  invalidateRuntimeCaches(ev?: RuntimeCacheInvalidationEvent): void;
   /** Syncs `mb_context.db_catalog_entries` on `connection.catalog_changed` / `connection.closed`. */
   syncDbCatalog(input: SyncDbCatalogInput): Promise<void>;
   /** Phone verification code and test notification — driven by cortex events. */
@@ -229,6 +238,184 @@ export interface Runtime {
   };
   run(): Promise<void>;
   shutdown(): Promise<void>;
+}
+
+export interface SharedRuntimeStores {
+  readonly spaceObjects: ObjectStore;
+  readonly blobs: S3BlobStore;
+  readonly sharedSpacePool?: ReturnType<typeof createPgPool>;
+  readonly threadState?: ThreadStatePort;
+  readonly workspaceSearch?: WorkspaceSearchStore;
+  readonly contextStore?: ContextStore;
+  close(): Promise<void>;
+}
+
+/**
+ * Constructs shared PG & S3 clients for a worker process (`perf-commonize-stage-2`, Task 2.4):
+ * - Creates 1 shared `S3Client` (inside `ObjectStore`, reused by `S3BlobStore`).
+ * - Creates 1 shared `pg.Pool` for `spaceDbUrl`, reused across `PostgresThreadStateStore`,
+ *   `PostgresWorkspaceSearchStore`, and Single-DB `ContextDb` (Split-DB `ContextDb` keeps its own pool).
+ */
+export function createSharedRuntimeStores(
+  cfg: Pick<
+    RuntimeConfig,
+    | "s3"
+    | "spaceDbUrl"
+    | "contextDbUrl"
+    | "contextDbReadUrl"
+    | "contextDbPoolMax"
+    | "contextSearchTimeoutMs"
+    | "contextIndexProfile"
+    | "threadState"
+    | "workspaceSearch"
+    | "contextStore"
+  >,
+): SharedRuntimeStores {
+  const spaceObjects = new ObjectStore({
+    bucket: cfg.s3.bucket,
+    config: { endpoint: cfg.s3.endpoint, credentials: { accessKeyId: cfg.s3.accessKeyId, secretAccessKey: cfg.s3.secretAccessKey } },
+  });
+  const blobs = new S3BlobStore({
+    bucket: cfg.s3.bucket,
+    client: spaceObjects.client,
+    ...(cfg.s3.prefix ? { prefix: cfg.s3.prefix } : {}),
+  });
+
+  const isSingleDbContext = !cfg.contextDbUrl || cfg.contextDbUrl === cfg.spaceDbUrl;
+  const needsSpacePool = Boolean(
+    cfg.spaceDbUrl && (!cfg.threadState || !cfg.workspaceSearch || (!cfg.contextStore && isSingleDbContext)),
+  );
+  const sharedSpacePool = needsSpacePool && cfg.spaceDbUrl ? createPgPool(cfg.spaceDbUrl, cfg.contextDbPoolMax ?? 10) : undefined;
+
+  const ownedThreadState = !cfg.threadState && sharedSpacePool ? new PostgresThreadStateStore(sharedSpacePool) : undefined;
+  const ownedWorkspaceSearch = !cfg.workspaceSearch && sharedSpacePool ? new PostgresWorkspaceSearchStore(sharedSpacePool) : undefined;
+  const threadState = cfg.threadState ?? ownedThreadState;
+  const workspaceSearch = cfg.workspaceSearch ?? ownedWorkspaceSearch;
+
+  const effectiveContextDbUrl = cfg.contextDbUrl ?? cfg.spaceDbUrl;
+  const ownedContextStore =
+    !cfg.contextStore && effectiveContextDbUrl
+      ? new PostgresContextStore(
+          new ContextDb({
+            ...(isSingleDbContext && sharedSpacePool ? { writePool: sharedSpacePool } : { writeUrl: effectiveContextDbUrl }),
+            ...(cfg.contextDbReadUrl && cfg.contextDbReadUrl !== effectiveContextDbUrl ? { readUrl: cfg.contextDbReadUrl } : {}),
+            ...(cfg.contextDbPoolMax ? { poolMax: cfg.contextDbPoolMax } : {}),
+            ...(cfg.contextSearchTimeoutMs ? { searchTimeoutMs: cfg.contextSearchTimeoutMs } : {}),
+            ...(cfg.contextIndexProfile ? { indexProfile: cfg.contextIndexProfile } : {}),
+            onWarning: (msg) => console.warn(`[context-db] ${msg}`),
+          }),
+          workspaceSearch,
+        )
+      : undefined;
+  const contextStore = cfg.contextStore ?? ownedContextStore;
+
+  return {
+    spaceObjects,
+    blobs,
+    ...(sharedSpacePool ? { sharedSpacePool } : {}),
+    ...(threadState ? { threadState } : {}),
+    ...(workspaceSearch ? { workspaceSearch } : {}),
+    ...(contextStore ? { contextStore } : {}),
+    async close() {
+      await ownedThreadState?.close();
+      await ownedWorkspaceSearch?.close();
+      await ownedContextStore?.close();
+      await sharedSpacePool?.end();
+      spaceObjects.client.destroy();
+    },
+  };
+}
+
+export interface RuntimeCacheInvalidationEvent {
+  readonly type: string;
+  readonly connectionId?: string;
+  readonly agentId?: string;
+}
+
+export interface RuntimeCortexCaches {
+  readonly instructionsCache: SingleflightTtlCache<string, AgentContext>;
+  readonly mcpCatalogCache: SingleflightTtlCache<string, Record<string, ToolDescriptor>>;
+  getHarnessEngines(signal: AbortSignal): Promise<Awaited<ReturnType<typeof fetchHarnessEngines>>>;
+  getLlmConnections(): Promise<Awaited<ReturnType<typeof fetchLlmConnections>>>;
+  getConnection(connectionId: string): Promise<Awaited<ReturnType<typeof fetchConnection>>>;
+  invalidate(ev?: RuntimeCacheInvalidationEvent): void;
+}
+
+/**
+ * 30-second singleflight TTL caches for Cortex & MCP runtime lookups (`perf-commonize-stage-2`, Task 3.3):
+ * `instructions`, `engines`, `connections`, `llm-connections`, and `mcp.listTools`, invalidated on `mb.cortex.events`.
+ */
+export function createRuntimeCortexCaches(
+  cfg: Pick<RuntimeConfig, "cortexUrl" | "cortexToken">,
+  opts?: {
+    readonly ttlMs?: number;
+    readonly now?: () => number;
+    readonly loadHarnessEngines?: (signal: AbortSignal) => Promise<Awaited<ReturnType<typeof fetchHarnessEngines>>>;
+    readonly loadLlmConnections?: () => Promise<Awaited<ReturnType<typeof fetchLlmConnections>>>;
+    readonly loadConnection?: (connectionId: string) => Promise<Awaited<ReturnType<typeof fetchConnection>>>;
+  },
+): RuntimeCortexCaches {
+  const ttlMs = opts?.ttlMs ?? DEFAULT_SINGLEFLIGHT_CACHE_TTL_MS;
+  const now = opts?.now ?? Date.now;
+  const loadEngines = opts?.loadHarnessEngines ?? ((sig: AbortSignal) => fetchHarnessEngines(cfg, sig));
+  const loadLlmConns = opts?.loadLlmConnections ?? (() => fetchLlmConnections(cfg));
+  const loadConn = opts?.loadConnection ?? ((id: string) => fetchConnection(cfg, id));
+
+  const enginesCache = new SingleflightTtlCache<"engines", Awaited<ReturnType<typeof fetchHarnessEngines>>>(ttlMs, now);
+  const llmConnectionsCache = new SingleflightTtlCache<"llm", Awaited<ReturnType<typeof fetchLlmConnections>>>(ttlMs, now);
+  const connectionsCache = new SingleflightTtlCache<string, Awaited<ReturnType<typeof fetchConnection>>>(ttlMs, now);
+  const instructionsCache = new SingleflightTtlCache<string, AgentContext>(ttlMs, now);
+  const mcpCatalogCache = new SingleflightTtlCache<string, Record<string, ToolDescriptor>>(ttlMs, now);
+
+  return {
+    instructionsCache,
+    mcpCatalogCache,
+    getHarnessEngines(signal: AbortSignal) {
+      if (signal.aborted) return Promise.reject(signal.reason ?? new Error("aborted"));
+      return enginesCache.getOrLoad("engines", () => loadEngines(AbortSignal.timeout(5_000)));
+    },
+    getLlmConnections() {
+      return llmConnectionsCache.getOrLoad("llm", () => loadLlmConns());
+    },
+    getConnection(connectionId: string) {
+      return connectionsCache.getOrLoad(connectionId, () => loadConn(connectionId));
+    },
+    invalidate(ev?: RuntimeCacheInvalidationEvent) {
+      if (!ev) {
+        enginesCache.invalidate();
+        llmConnectionsCache.invalidate();
+        connectionsCache.invalidate();
+        instructionsCache.invalidate();
+        mcpCatalogCache.invalidate();
+        return;
+      }
+      if (ev.type.startsWith("connection.")) {
+        enginesCache.invalidate();
+        llmConnectionsCache.invalidate();
+        if (ev.connectionId) {
+          connectionsCache.invalidate(ev.connectionId);
+          mcpCatalogCache.invalidate(ev.connectionId);
+        } else {
+          connectionsCache.invalidate();
+          mcpCatalogCache.invalidate();
+        }
+        return;
+      }
+      if (ev.type.startsWith("agent.")) {
+        if (ev.agentId) {
+          instructionsCache.invalidateWhere((key) => key.startsWith(`${ev.agentId}@`));
+        } else {
+          instructionsCache.invalidate();
+        }
+        return;
+      }
+      enginesCache.invalidate();
+      llmConnectionsCache.invalidate();
+      connectionsCache.invalidate();
+      instructionsCache.invalidate();
+      mcpCatalogCache.invalidate();
+    },
+  };
 }
 
 /** Assembles the execution plane: harness and farm workflows, all tool queues, shared stores. */
@@ -242,14 +429,12 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
   const cortex = new CortexClient({ baseUrl: cfg.cortexUrl, technicalToken: cfg.cortexToken });
   const permissions = new PermissionCache({ cortex, verifier: new TokenVerifier({ cortexUrl: cfg.cortexUrl }), store: new RedisTokenStore(redis) });
   const specs = new SpecRepository(cortex);
-  const blobs = new S3BlobStore({
-    bucket: cfg.s3.bucket,
-    config: { endpoint: cfg.s3.endpoint, credentials: { accessKeyId: cfg.s3.accessKeyId, secretAccessKey: cfg.s3.secretAccessKey } },
-    ...(cfg.s3.prefix ? { prefix: cfg.s3.prefix } : {}),
-  });
+  const sharedStores = createSharedRuntimeStores(cfg);
+  const { blobs, spaceObjects, threadState, workspaceSearch, contextStore } = sharedStores;
+  const runtimeCaches = createRuntimeCortexCaches(cfg);
   const secrets = new VaultSecretReader({ address: cfg.vault.address, token: cfg.vault.token });
   const mcp = cfg.mcpConnections.map((id) =>
-    mcpTool({ connectionId: id, connections: (c) => fetchConnection(cfg, c), secrets }),
+    mcpTool({ connectionId: id, connections: (c) => runtimeCaches.getConnection(c), secrets }),
   );
   const harnessTaskQueue = cfg.harnessTaskQueue ?? DEPLOYMENTS.harness.taskQueue;
   const farmTaskQueue = cfg.farmTaskQueue ?? DEPLOYMENTS.farm.taskQueue;
@@ -263,7 +448,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
         ? createDeepSeek({ apiKey: cfg.deepseek.apiKey, baseURL: `${cfg.deepseek.baseUrl ?? "https://api.deepseek.com"}/v1` })
         : null;
       return createLlmResolver({
-        connections: () => fetchLlmConnections(cfg),
+        connections: () => runtimeCaches.getLlmConnections(),
         secrets,
         fallback: (ref) => {
           if (!ds) throw new ModelError(`LLM connection "${ref.provider}" is not configured and no fallback model provider is set`, false);
@@ -284,7 +469,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
   const resolveVisionModels =
     o.visionModelsResolver ??
     (async (): Promise<readonly VisionModelTarget[]> => {
-      const connections = await fetchLlmConnections(cfg).catch(() => []);
+      const connections = await runtimeCaches.getLlmConnections().catch(() => []);
       const refs = selectVisionModelRefs(connections, cfg.visionModel);
       const resolved: VisionModelTarget[] = [];
       let firstError: unknown;
@@ -358,7 +543,13 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     }),
     ...(o.extraHandlers ?? []),
   ];
-  const tools = createToolActivities({ handlers, permissions, blobs });
+  const tools = createToolActivities({
+    handlers, permissions, blobs,
+    async claimTeamWrite(key, runId) {
+      // Keep ownership for this batch across retries, worker restarts and late sibling calls.
+      return (await redis.set(key, runId, "EX", 86400, "NX")) === "OK" || (await redis.get(key)) === runId;
+    },
+  });
   const createSpace: CreateSpace =
     o.createSpace ??
     (async (tenant, userId, quotas) => {
@@ -371,7 +562,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
       if (!res.ok) throw new Error(`space: HTTP ${res.status}`);
       return (await res.json()) as { created: boolean };
     });
-  const smtp = cfg.smtp ?? { host: "127.0.0.1", port: 25, from: "megabrain@localhost" };
+  const smtp = cfg.smtp ?? { host: "127.0.0.1", port: 25, from: "meridian0@localhost" };
   const notifyActivities = createNotifyActivities({
     stream,
     presence,
@@ -397,27 +588,6 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     mailbox: mailboxSender({ ...cfg.mailboxApi }),
   });
 
-  const ownedThreadState = !cfg.threadState && cfg.spaceDbUrl ? new PostgresThreadStateStore(cfg.spaceDbUrl) : undefined;
-  const ownedWorkspaceSearch = !cfg.workspaceSearch && cfg.spaceDbUrl ? new PostgresWorkspaceSearchStore(cfg.spaceDbUrl) : undefined;
-  const threadState = cfg.threadState ?? ownedThreadState;
-  const workspaceSearch = cfg.workspaceSearch ?? ownedWorkspaceSearch;
-
-  const effectiveContextDbUrl = cfg.contextDbUrl ?? cfg.spaceDbUrl;
-  const ownedContextStore =
-    !cfg.contextStore && effectiveContextDbUrl
-      ? new PostgresContextStore(
-          new ContextDb({
-            writeUrl: effectiveContextDbUrl,
-            ...(cfg.contextDbReadUrl ? { readUrl: cfg.contextDbReadUrl } : {}),
-            ...(cfg.contextDbPoolMax ? { poolMax: cfg.contextDbPoolMax } : {}),
-            ...(cfg.contextSearchTimeoutMs ? { searchTimeoutMs: cfg.contextSearchTimeoutMs } : {}),
-            ...(cfg.contextIndexProfile ? { indexProfile: cfg.contextIndexProfile } : {}),
-            onWarning: (msg) => console.warn(`[context-db] ${msg}`),
-          }),
-          workspaceSearch,
-        )
-      : undefined;
-  const contextStore = cfg.contextStore ?? ownedContextStore;
   const embeddingClient = new EmbeddingClient({
     getConfig: () => cortex.getEmbeddingConfig(),
     secrets,
@@ -451,11 +621,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
   const invalidateDepartmentsCache = (): void => {
     deptCache = null;
   };
-  const embedActivities = createEmbedActivities(embeddingClient);
-  const spaceObjects = new ObjectStore({
-    bucket: cfg.s3.bucket,
-    config: { endpoint: cfg.s3.endpoint, credentials: { accessKeyId: cfg.s3.accessKeyId, secretAccessKey: cfg.s3.secretAccessKey } },
-  });
+  const embedActivities = createEmbedActivities(embeddingClient, spaceObjects);
   const contextIngestActivities = createContextIngestActivities({
     objects: spaceObjects,
     ...(contextStore ? { contextStore } : {}),
@@ -467,7 +633,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     ...(workspaceSearch ? { workspaceSearch } : {}),
   });
   const resolveSummaryModels = async (): Promise<readonly SummaryModelTarget[]> => {
-    const connections = await fetchLlmConnections(cfg).catch(() => []);
+    const connections = await runtimeCaches.getLlmConnections().catch(() => []);
     const refs = selectSummaryModelRefs(connections, cfg.deepseek ? watchModel : undefined);
     const resolved: SummaryModelTarget[] = [];
     for (const ref of refs) {
@@ -497,6 +663,8 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
       cortex,
       imageAnalyze: Boolean(space),
       mcpCatalog: async (conn) => (await mcp.find((m) => m.name === conn)?.listTools()) ?? {},
+      instructionsCache: runtimeCaches.instructionsCache,
+      mcpCatalogCache: runtimeCaches.mcpCatalogCache,
     }),
     ...createStreamActivities(
       stream,
@@ -526,6 +694,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
   };
 
   const modelPort = new AiSdkModelPort(modelResolver);
+  const participation = createThreadParticipation({ cortex, permissions, specs, port: modelPort, reportRunUsage: systemActivities.reportRunUsage });
   const watchActivities = createWatchActivities({ webFetch, blobs, model: modelPort, limiter: new DomainRateLimiter(redis, cfg.domainRateLimit?.max ?? 10, cfg.domainRateLimit?.windowMs ?? 60_000) });
 
   const cache = { maxCachedWorkflows: cfg.maxCachedWorkflows ?? DEFAULT_MAX_CACHED_WORKFLOWS };
@@ -546,12 +715,24 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
   function toolWorkers() {
     return [
       act("system", systemActivities),
-      act("llm", { ...createModelActivities({ port: modelPort, engines: (signal) => fetchHarnessEngines(cfg, signal), sink: streamDeltaSink(stream) }), ...tools, evaluateWatchCondition: watchActivities.evaluateWatchCondition, ...threadSummaryLlmActivities }),
+      act("llm", {
+        ...createModelActivities({ port: modelPort, engines: (signal) => runtimeCaches.getHarnessEngines(signal), sink: streamDeltaSink(stream) }),
+        ...tools,
+        evaluateWatchCondition: watchActivities.evaluateWatchCondition,
+        ...threadSummaryLlmActivities,
+        ...participation,
+      }),
       act("mcp", tools),
       act("web-fetch", { ...tools, checkWatchTarget: watchActivities.checkWatchTarget }),
       act("notify", notifyActivities),
       act("docs", { ...tools, ...contextVisionActivities }),
-      act("space", { ...tools, ...contextIngestActivities, ...threadSummarySpaceActivities, ...contextRetrievalActivity }),
+      act("space", {
+        ...tools,
+        indexChat: chatIndexActivity(cfg.namespace, async (text) => (await embeddingClient.embedBatch([text]))?.embeddings[0]),
+        ...contextIngestActivities,
+        ...threadSummarySpaceActivities,
+        ...contextRetrievalActivity,
+      }),
       act("embed", embedActivities),
       act("device", tools),
       act("sandbox", tools),
@@ -577,6 +758,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     rerankerClient,
     resolveDepartmentNames,
     invalidateDepartmentsCache,
+    invalidateRuntimeCaches: (ev) => runtimeCaches.invalidate(ev),
     /** Syncs `mb_context.db_catalog_entries` on `connection.catalog_changed` / `connection.closed`. */
     async syncDbCatalog(input: SyncDbCatalogInput) {
       if (!contextStore) return;
@@ -588,7 +770,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
             let handler = mcp.find((m) => m.name === connectionId);
             let ephemeral: ReturnType<typeof mcpTool> | undefined;
             if (!handler) {
-              ephemeral = mcpTool({ connectionId, connections: (id) => fetchConnection(cfg, id), secrets });
+              ephemeral = mcpTool({ connectionId, connections: (id) => runtimeCaches.getConnection(id), secrets });
               handler = ephemeral;
             }
             try {
@@ -633,9 +815,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
       await relay?.close();
       await sender?.close();
       for (const m of mcp) await m.close();
-      await ownedThreadState?.close();
-      await ownedWorkspaceSearch?.close();
-      await ownedContextStore?.close();
+      await sharedStores.close();
       redis.disconnect();
       await client.connection.close();
       await native.close();
@@ -657,7 +837,7 @@ export async function fetchHarnessEngines(cfg: Pick<RuntimeConfig, "cortexUrl" |
   return parsed.data;
 }
 
-async function fetchLlmConnections(cfg: RuntimeConfig) {
+async function fetchLlmConnections(cfg: Pick<RuntimeConfig, "cortexUrl" | "cortexToken">) {
   const { LlmConnections } = await import("@megabrain/contracts/cortex");
   const res = await fetch(`${cfg.cortexUrl}/internal/v1/llm-connections`, {
     headers: { authorization: `Bearer ${cfg.cortexToken}` },
@@ -667,7 +847,7 @@ async function fetchLlmConnections(cfg: RuntimeConfig) {
   return LlmConnections.parse(await res.json()).connections;
 }
 
-async function fetchConnection(cfg: RuntimeConfig, connectionId: string) {
+async function fetchConnection(cfg: Pick<RuntimeConfig, "cortexUrl" | "cortexToken">, connectionId: string) {
   const { ConnectionInfo } = await import("@megabrain/contracts/cortex");
   const res = await fetch(`${cfg.cortexUrl}/internal/v1/connections/${encodeURIComponent(connectionId)}`, {
     headers: { authorization: `Bearer ${cfg.cortexToken}` },

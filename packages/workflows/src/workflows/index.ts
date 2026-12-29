@@ -6,5 +6,5 @@ export { agentWorkflow } from "./agent.js";
 export { provisionUserWorkflow } from "./provision.js";
 export { watchWorkflow } from "../watch/watch-workflow.js";
 export { spaceThreadWorkflow } from "../space/space-thread-workflow.js";
-export { ingestSourceWorkflow, reindexContextWorkflow } from "../context/ingest-workflow.js";
+export { ingestChatWorkflow, ingestSourceWorkflow, reindexContextWorkflow } from "../context/ingest-workflow.js";
 export { summarizeThreadWorkflow } from "../context/summarize-thread-workflow.js";

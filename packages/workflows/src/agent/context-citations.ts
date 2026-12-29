@@ -163,7 +163,8 @@ export function buildCitationsFromAnswer(
       ...(hit.sectionPath ? { sectionPath: hit.sectionPath } : {}),
       title: hit.title || hit.sourceId,
       anchor: hit.anchor,
-      snippet: hit.snippet.slice(0, 400),
+      // Telegram content can be revoked. Resolve it on click under the current grant.
+      snippet: hit.sourceKind === "external_chat" ? hit.sectionPath.slice(0, 400) : hit.snippet.slice(0, 400),
       ...(hit.verified !== undefined ? { verified: hit.verified } : {}),
       ...(hit.level ? { level: hit.level } : {}),
       ...(hit.sensitivity ? { sensitivity: hit.sensitivity } : {}),

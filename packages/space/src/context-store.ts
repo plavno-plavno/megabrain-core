@@ -445,6 +445,12 @@ export interface SearchDbCatalogInput {
   readonly limit?: number;
 }
 
+export interface ContextSourceCursor {
+  readonly scope: string;
+  readonly sourceKind: ContextSourceKind;
+  readonly sourceId: string;
+}
+
 export interface ContextStore {
   getIndexState(tenant: string): Promise<ContextIndexState>;
   setBuildingGeneration(tenant: string, generation: number | null): Promise<void>;
@@ -454,6 +460,11 @@ export interface ContextStore {
   getSourceStatus(tenant: string, scope: string, sourceKind: ContextSourceKind, sourceId: string): Promise<IndexedSourceRecord | null>;
   listSources(tenant: string, allowedScopes: readonly string[], limit?: number, plan?: EffectiveContextPlan): Promise<ContextListItem[]>;
   listReadySourcesForReindex(tenant: string, limit?: number, offset?: number): Promise<IndexedSourceRecord[]>;
+  listReadySourcesCursor(
+    tenant: string,
+    afterCursor: ContextSourceCursor | null,
+    limit?: number,
+  ): Promise<{ readonly items: IndexedSourceRecord[]; readonly nextCursor: ContextSourceCursor | null }>;
   replaceSourceChunks(input: ReplaceSourceChunksInput): Promise<{ chunkCount: number }>;
   deleteSource(tenant: string, scope: string, sourceKind: ContextSourceKind, sourceId: string): Promise<void>;
   search(input: ContextStoreSearchInput): Promise<ContextSearchResponse>;
@@ -618,10 +629,15 @@ export class ContextDb {
   readonly writePool: pg.Pool;
   readonly readPool: pg.Pool;
   readonly hasSeparateReadReplica: boolean;
+  private readonly ownsWritePool: boolean;
+  private readonly ownsReadPool: boolean;
   readonly searchTimeoutMs: number;
   readonly writeTimeoutMs: number;
   readonly requestedIndexProfile: ContextIndexProfile;
   private resolvedIndexProfile: ContextIndexProfile | null = null;
+  private readonly ensuredIndexes = new Set<string>();
+  private readonly ensuringIndexes = new Map<string, Promise<void>>();
+  private readonly dropEpochs = new Map<number, number>();
   private readonly onWarning?: (message: string) => void;
 
   constructor(opts: ContextDbOptions) {
@@ -631,15 +647,19 @@ export class ContextDb {
     this.requestedIndexProfile = opts.indexProfile ?? "hnsw";
     this.onWarning = opts.onWarning;
     this.writePool = opts.writePool ?? new pg.Pool({ connectionString: opts.writeUrl, max });
+    this.ownsWritePool = !opts.writePool;
     if (opts.readPool) {
       this.readPool = opts.readPool;
       this.hasSeparateReadReplica = opts.readPool !== this.writePool;
+      this.ownsReadPool = false;
     } else if (opts.readUrl && opts.readUrl !== opts.writeUrl) {
       this.readPool = new pg.Pool({ connectionString: opts.readUrl, max });
       this.hasSeparateReadReplica = true;
+      this.ownsReadPool = true;
     } else {
       this.readPool = this.writePool;
       this.hasSeparateReadReplica = false;
+      this.ownsReadPool = false;
     }
   }
 
@@ -711,35 +731,68 @@ export class ContextDb {
     if (!Number.isInteger(dims) || dims < 64 || dims > 4000) {
       throw new Error(`unsupported halfvec vector dims (must be 64..4000): ${dims}`);
     }
-    const client = await this.writePool.connect();
-    try {
-      const profile = await this.resolveIndexProfile(client);
-      if (profile === "diskann") {
-        const idxName = `idx_chunks_diskann_g${generation}`;
-        await client.query(
-          `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${idxName}
-           ON mb_context.context_chunks
-           USING diskann ((embedding::halfvec(${dims})) halfvec_cosine_ops)
-           WHERE is_current = true AND embed_generation = ${generation}`,
-        );
-      } else {
-        const idxName = `idx_chunks_hnsw_g${generation}`;
-        await client.query(
-          `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${idxName}
-           ON mb_context.context_chunks
-           USING hnsw ((embedding::halfvec(${dims})) halfvec_cosine_ops)
-           WITH (m = 16, ef_construction = 128)
-           WHERE is_current = true AND embed_generation = ${generation}`,
-        );
+    if (this.resolvedIndexProfile || this.requestedIndexProfile !== "diskann") {
+      const knownProfile: ContextIndexProfile = this.resolvedIndexProfile ?? "hnsw";
+      if (this.ensuredIndexes.has(`${generation}:${dims}:${knownProfile}`)) {
+        return;
       }
+    }
+    const inflightKey = `${generation}:${dims}`;
+    const existing = this.ensuringIndexes.get(inflightKey);
+    if (existing) {
+      return existing;
+    }
+    const startEpoch = this.dropEpochs.get(generation) ?? 0;
+    const task = (async () => {
+      const client = await this.writePool.connect();
+      try {
+        const profile = await this.resolveIndexProfile(client);
+        const cacheKey = `${generation}:${dims}:${profile}`;
+        if (this.ensuredIndexes.has(cacheKey)) return;
+        if (profile === "diskann") {
+          const idxName = `idx_chunks_diskann_g${generation}`;
+          await client.query(
+            `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${idxName}
+             ON mb_context.context_chunks
+             USING diskann ((embedding::halfvec(${dims})) halfvec_cosine_ops)
+             WHERE is_current = true AND embed_generation = ${generation}`,
+          );
+        } else {
+          const idxName = `idx_chunks_hnsw_g${generation}`;
+          await client.query(
+            `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${idxName}
+             ON mb_context.context_chunks
+             USING hnsw ((embedding::halfvec(${dims})) halfvec_cosine_ops)
+             WITH (m = 16, ef_construction = 128)
+             WHERE is_current = true AND embed_generation = ${generation}`,
+          );
+        }
+        if ((this.dropEpochs.get(generation) ?? 0) === startEpoch) {
+          this.ensuredIndexes.add(cacheKey);
+        }
+      } finally {
+        client.release();
+      }
+    })();
+    this.ensuringIndexes.set(inflightKey, task);
+    try {
+      await task;
     } finally {
-      client.release();
+      if (this.ensuringIndexes.get(inflightKey) === task) {
+        this.ensuringIndexes.delete(inflightKey);
+      }
     }
   }
 
   /** Drops obsolete generation HNSW/DiskANN indexes outside a transaction. */
   async dropGenerationIndex(generation: number): Promise<void> {
     if (!Number.isInteger(generation) || generation <= 0) return;
+    this.dropEpochs.set(generation, (this.dropEpochs.get(generation) ?? 0) + 1);
+    for (const key of this.ensuredIndexes) {
+      if (key.startsWith(`${generation}:`)) {
+        this.ensuredIndexes.delete(key);
+      }
+    }
     const client = await this.writePool.connect();
     try {
       await client.query(`DROP INDEX CONCURRENTLY IF EXISTS mb_context.idx_chunks_hnsw_g${generation}`);
@@ -750,8 +803,10 @@ export class ContextDb {
   }
 
   async close(): Promise<void> {
-    await this.writePool.end();
-    if (this.hasSeparateReadReplica) {
+    if (this.ownsWritePool) {
+      await this.writePool.end();
+    }
+    if (this.hasSeparateReadReplica && this.ownsReadPool) {
       await this.readPool.end();
     }
   }
@@ -1474,6 +1529,90 @@ export class PostgresContextStore implements ContextStore {
     );
   }
 
+  async listReadySourcesCursor(
+    tenant: string,
+    afterCursor: ContextSourceCursor | null,
+    limit = 200,
+  ): Promise<{ readonly items: IndexedSourceRecord[]; readonly nextCursor: ContextSourceCursor | null }> {
+    const safeLimit = Math.max(1, Math.min(limit, 1000));
+    return this.db.asTenant(
+      tenant,
+      async (q) => {
+        type Row = {
+          tenant: string;
+          scope: string;
+          origin_thread_id: string | null;
+          source_kind: ContextSourceKind;
+          source_id: string;
+          version_id: string;
+          sha256: string | null;
+          title: string;
+          media_type: string | null;
+          status: IndexedSourceRecord["status"];
+          error_message: string | null;
+          chunk_count: number;
+          verified: boolean;
+          sensitivity: ContextSensitivity;
+          expires_at: Date | string | null;
+          embed_model: string | null;
+          embed_generation: number;
+          updated_at: Date | string;
+        };
+        const res = afterCursor
+          ? await q.query<Row>(
+              `SELECT tenant, scope, origin_thread_id, source_kind, source_id, version_id, sha256, title,
+                      media_type, status, error_message, chunk_count, verified, sensitivity, expires_at,
+                      embed_model, embed_generation, updated_at
+               FROM mb_context.indexed_sources
+               WHERE tenant = $1
+                 AND status <> 'deleted'
+                 AND (scope, source_kind, source_id) > ($2, $3, $4)
+               ORDER BY scope ASC, source_kind ASC, source_id ASC
+               LIMIT $5`,
+              [tenant, afterCursor.scope, afterCursor.sourceKind, afterCursor.sourceId, safeLimit + 1],
+            )
+          : await q.query<Row>(
+              `SELECT tenant, scope, origin_thread_id, source_kind, source_id, version_id, sha256, title,
+                      media_type, status, error_message, chunk_count, verified, sensitivity, expires_at,
+                      embed_model, embed_generation, updated_at
+               FROM mb_context.indexed_sources
+               WHERE tenant = $1
+                 AND status <> 'deleted'
+               ORDER BY scope ASC, source_kind ASC, source_id ASC
+               LIMIT $2`,
+              [tenant, safeLimit + 1],
+            );
+        const hasMore = res.rows.length > safeLimit;
+        const pageRows = hasMore ? res.rows.slice(0, safeLimit) : res.rows;
+        const items: IndexedSourceRecord[] = pageRows.map((r) => ({
+          tenant: r.tenant,
+          scope: r.scope,
+          originThreadId: r.origin_thread_id,
+          sourceKind: r.source_kind,
+          sourceId: r.source_id,
+          versionId: r.version_id,
+          sha256: r.sha256,
+          title: r.title,
+          mediaType: r.media_type,
+          status: r.status,
+          errorMessage: r.error_message,
+          chunkCount: Number(r.chunk_count),
+          verified: Boolean(r.verified),
+          sensitivity: r.sensitivity ?? "internal",
+          expiresAt: r.expires_at ? isoStr(r.expires_at) : null,
+          embedModel: r.embed_model,
+          embedGeneration: Number(r.embed_generation),
+          updatedAt: r.updated_at instanceof Date ? r.updated_at.toISOString() : String(r.updated_at),
+        }));
+        const last = items[items.length - 1];
+        const nextCursor: ContextSourceCursor | null =
+          hasMore && last ? { scope: last.scope, sourceKind: last.sourceKind, sourceId: last.sourceId } : null;
+        return { items, nextCursor };
+      },
+      { readOnly: true },
+    );
+  }
+
   async replaceSourceChunks(input: ReplaceSourceChunksInput): Promise<{ chunkCount: number }> {
     const replaceOthers = input.replaceOtherGenerations ?? true;
     return this.db.asTenant(input.tenant, async (q) => {
@@ -1534,15 +1673,46 @@ export class PostgresContextStore implements ContextStore {
         );
       }
 
-      for (const ch of input.chunks) {
-        const vecLiteral = ch.embedding?.length ? formatHalfvecLiteral(ch.embedding) : null;
+      const CHUNK_INSERT_BATCH_SIZE = 500;
+      for (let offset = 0; offset < input.chunks.length; offset += CHUNK_INSERT_BATCH_SIZE) {
+        const batch = input.chunks.slice(offset, offset + CHUNK_INSERT_BATCH_SIZE);
+        const chunkIndices: number[] = [];
+        const parentIds: string[] = [];
+        const modalities: string[] = [];
+        const titles: string[] = [];
+        const sectionPaths: string[] = [];
+        const bodies: string[] = [];
+        const anchors: string[] = [];
+        const embeddings: (string | null)[] = [];
+        const embedDimsArr: number[] = [];
+
+        for (const ch of batch) {
+          const vecLiteral = ch.embedding?.length ? formatHalfvecLiteral(ch.embedding) : null;
+          chunkIndices.push(ch.chunkIndex);
+          parentIds.push(ch.parentId);
+          modalities.push(ch.modality);
+          titles.push(ch.title);
+          sectionPaths.push(ch.sectionPath);
+          bodies.push(ch.body);
+          anchors.push(JSON.stringify(ch.anchor));
+          embeddings.push(vecLiteral);
+          embedDimsArr.push(vecLiteral ? input.embedDims : 0);
+        }
+
         await q.query(
           `INSERT INTO mb_context.context_chunks
              (tenant, scope, origin_thread_id, source_kind, source_id, version_id, is_current,
               chunk_index, parent_id, modality, title, section_path, body, anchor, verified,
               sensitivity, expires_at, embedding, embed_model, embed_dims, embed_generation)
-           VALUES ($1, $2, $3, $4, $5, $6, true, $7, $8, $9, $10, $11, $12, $13::jsonb, $14,
-                   $15, $16::timestamptz, $17::halfvec, $18, $19, $20)`,
+           SELECT
+             $1, $2, $3, $4, $5, $6, true,
+             u.chunk_index, u.parent_id, u.modality, u.title, u.section_path, u.body,
+             u.anchor, $7, $8, $9::timestamptz,
+             u.embedding::halfvec, $10, u.embed_dims, $11
+           FROM UNNEST(
+             $12::int4[], $13::text[], $14::text[], $15::text[], $16::text[], $17::text[],
+             $18::jsonb[], $19::text[], $20::int4[]
+           ) AS u(chunk_index, parent_id, modality, title, section_path, body, anchor, embedding, embed_dims)`,
           [
             input.tenant,
             input.scope,
@@ -1550,20 +1720,20 @@ export class PostgresContextStore implements ContextStore {
             input.sourceKind,
             input.sourceId,
             input.versionId,
-            ch.chunkIndex,
-            ch.parentId,
-            ch.modality,
-            ch.title,
-            ch.sectionPath,
-            ch.body,
-            JSON.stringify(ch.anchor),
             effectiveVerified,
             effectiveSensitivity,
             effectiveExpiresAt,
-            vecLiteral,
             input.embedModel,
-            vecLiteral ? input.embedDims : 0,
             input.embedGeneration,
+            chunkIndices,
+            parentIds,
+            modalities,
+            titles,
+            sectionPaths,
+            bodies,
+            anchors,
+            embeddings,
+            embedDimsArr,
           ],
         );
       }
@@ -1669,6 +1839,7 @@ export class PostgresContextStore implements ContextStore {
         async (q) => {
           const scopes = [...plan.allowedScopes];
           const modalityFilter = modalities?.length ? [...modalities] : null;
+          const trimmedQuery = query.trim();
           const prefixQ = buildPrefixTsQuery(query);
           const ftsGenFilter = state.activeGeneration > 0 ? state.activeGeneration : null;
 
@@ -1752,11 +1923,10 @@ export class PostgresContextStore implements ContextStore {
                    OR c.tsv_simple @@ websearch_to_tsquery('simple', $2)
                    OR ($3::text IS NOT NULL AND c.tsv_simple @@ to_tsquery('simple', $3))
                    OR c.title ILIKE '%' || $2 || '%'
-                   OR c.body ILIKE '%' || $2 || '%'
                  )
                ORDER BY fts_score DESC, c.id DESC
                LIMIT 40`,
-              [plan.tenant, query.trim(), prefixQ, grantJson, modalityFilter, ftsGenFilter, normalizedAllowedConns, excludeConfidential],
+              [plan.tenant, trimmedQuery, prefixQ, grantJson, modalityFilter, ftsGenFilter, normalizedAllowedConns, excludeConfidential],
             );
             gFts.rows.forEach((r, idx) => {
               const mapped = mapPgChunk(r);
@@ -1774,6 +1944,67 @@ export class PostgresContextStore implements ContextStore {
                 });
               }
             });
+
+            if (gFts.rows.length < safeLimit && trimmedQuery.length >= 3) {
+              const remaining = safeLimit - gFts.rows.length;
+              const excludeIds = Array.from(byId.keys());
+              const gFallback = await q.query<
+                PgChunkRow & { grant_context_id: string; grant_share_id: string | null }
+              >(
+                `SELECT c.id, c.scope, c.origin_thread_id, c.source_kind, c.source_id, c.version_id,
+                        c.chunk_index, c.parent_id, c.modality, c.title, c.section_path, c.body, c.anchor,
+                        c.verified, c.sensitivity, c.expires_at,
+                        g.context_id AS grant_context_id, g.share_id AS grant_share_id
+                 FROM mb_context.context_chunks c
+                 JOIN jsonb_to_recordset($3::jsonb)
+                   AS g(ref_type text, ref_scope text, ref_id text, version_id text, context_id text, share_id text)
+                   ON c.scope = g.ref_scope
+                  AND ((g.version_id IS NOT NULL AND c.version_id = g.version_id) OR (g.version_id IS NULL AND c.is_current = true))
+                  AND (
+                    (g.ref_type = 'file' AND c.source_id = g.ref_id)
+                    OR (g.ref_type = 'prefix' AND c.source_id LIKE g.ref_id || '%')
+                    OR (g.ref_type = 'thread' AND (c.source_id = 'thread:' || g.ref_id OR c.origin_thread_id = g.ref_id))
+                    OR (g.ref_type = 'dataset' AND (c.source_id = 'dataset:' || g.ref_id OR c.source_id = g.ref_id))
+                  )
+                 WHERE c.tenant = $1
+                   AND ($4::text[] IS NULL OR c.modality = ANY($4::text[]))
+                   AND (g.version_id IS NOT NULL OR $5::int IS NULL OR c.embed_generation = $5 OR c.embed_generation = 0)
+                   AND (c.source_kind <> 'connection' OR split_part(c.source_id, '/', 1) = ANY($6::text[]))
+                   AND ($7::boolean = false OR c.sensitivity <> 'confidential')
+                   AND c.id <> ALL($8::bigint[])
+                   AND c.body ILIKE '%' || $2 || '%'
+                 ORDER BY c.id DESC
+                 LIMIT $9`,
+                [
+                  plan.tenant,
+                  trimmedQuery,
+                  grantJson,
+                  modalityFilter,
+                  ftsGenFilter,
+                  normalizedAllowedConns,
+                  excludeConfidential,
+                  excludeIds,
+                  remaining,
+                ],
+              );
+              gFallback.rows.forEach((r, idx) => {
+                const mapped = mapPgChunk(r);
+                const rank = gFts.rows.length + idx + 1;
+                const existing = byId.get(mapped.id);
+                if (existing) {
+                  existing.rankFts = existing.rankFts ? Math.min(existing.rankFts, rank) : rank;
+                  if (!existing.contextId) existing.contextId = r.grant_context_id;
+                  if (!existing.shareId && r.grant_share_id) existing.shareId = r.grant_share_id;
+                } else {
+                  byId.set(mapped.id, {
+                    row: mapped,
+                    rankFts: rank,
+                    contextId: r.grant_context_id,
+                    ...(r.grant_share_id ? { shareId: r.grant_share_id } : {}),
+                  });
+                }
+              });
+            }
 
             if (canVector && queryEmbedding && state.activeDims) {
               const dims = state.activeDims;
@@ -1829,7 +2060,7 @@ export class PostgresContextStore implements ContextStore {
           if (filterGrants) {
             await runGrantQueries(filterGrants);
           } else {
-            // 1. Lexical retrieval (tsvector ru/en/simple + trigram fallback) across native scopes
+            // 1. Primary lexical retrieval (indexed tsvector ru/en/simple + pg_trgm title) across native scopes
             const ftsRows = await q.query<PgChunkRow & { fts_score: number }>(
               `SELECT id, scope, origin_thread_id, source_kind, source_id, version_id,
                       chunk_index, parent_id, modality, title, section_path, body, anchor,
@@ -1857,12 +2088,56 @@ export class PostgresContextStore implements ContextStore {
                    OR tsv_simple @@ websearch_to_tsquery('simple', $2)
                    OR ($3::text IS NOT NULL AND tsv_simple @@ to_tsquery('simple', $3))
                    OR title ILIKE '%' || $2 || '%'
-                   OR body ILIKE '%' || $2 || '%'
                  )
                ORDER BY fts_score DESC, id DESC
                LIMIT 40`,
-              [plan.tenant, query.trim(), prefixQ, scopes, modalityFilter, ftsGenFilter, normalizedAllowedConns, excludeConfidential],
+              [plan.tenant, trimmedQuery, prefixQ, scopes, modalityFilter, ftsGenFilter, normalizedAllowedConns, excludeConfidential],
             );
+
+            ftsRows.rows.forEach((r, idx) => {
+              const mapped = mapPgChunk(r);
+              byId.set(mapped.id, { row: mapped, rankFts: idx + 1 });
+            });
+
+            // 1b. Bounded body ILIKE fallback only when indexed FTS returned fewer than safeLimit hits
+            if (ftsRows.rows.length < safeLimit && trimmedQuery.length >= 3) {
+              const remaining = safeLimit - ftsRows.rows.length;
+              const excludeIds = Array.from(byId.keys());
+              const fbRows = await q.query<PgChunkRow>(
+                `SELECT id, scope, origin_thread_id, source_kind, source_id, version_id,
+                        chunk_index, parent_id, modality, title, section_path, body, anchor,
+                        verified, sensitivity, expires_at
+                 FROM mb_context.context_chunks
+                 WHERE tenant = $1
+                   AND scope = ANY($3::text[])
+                   AND is_current = true
+                   AND ($4::text[] IS NULL OR modality = ANY($4::text[]))
+                   AND ($5::int IS NULL OR embed_generation = $5 OR embed_generation = 0)
+                   AND (source_kind <> 'connection' OR split_part(source_id, '/', 1) = ANY($6::text[]))
+                   AND ($7::boolean = false OR sensitivity <> 'confidential')
+                   AND id <> ALL($8::bigint[])
+                   AND body ILIKE '%' || $2 || '%'
+                 ORDER BY id DESC
+                 LIMIT $9`,
+                [
+                  plan.tenant,
+                  trimmedQuery,
+                  scopes,
+                  modalityFilter,
+                  ftsGenFilter,
+                  normalizedAllowedConns,
+                  excludeConfidential,
+                  excludeIds,
+                  remaining,
+                ],
+              );
+              fbRows.rows.forEach((r, idx) => {
+                const mapped = mapPgChunk(r);
+                if (!byId.has(mapped.id)) {
+                  byId.set(mapped.id, { row: mapped, rankFts: ftsRows.rows.length + idx + 1 });
+                }
+              });
+            }
 
             // 2. Vector retrieval via pgvector halfvec (`hnsw` iterative_scan or `diskann` rescore) across native scopes
             let vecRows: (PgChunkRow & { vec_dist: number })[] = [];
@@ -1895,10 +2170,6 @@ export class PostgresContextStore implements ContextStore {
               vecRows = vRes.rows;
             }
 
-            ftsRows.rows.forEach((r, idx) => {
-              const mapped = mapPgChunk(r);
-              byId.set(mapped.id, { row: mapped, rankFts: idx + 1 });
-            });
             vecRows.forEach((r, idx) => {
               const mapped = mapPgChunk(r);
               const existing = byId.get(mapped.id);
@@ -2151,26 +2422,35 @@ export class PostgresContextStore implements ContextStore {
     return snap.rows.length > 0;
   }
 
-  private async expandContextMembersPg(
+  private async expandContextMembersBatchPg(
     q: pg.PoolClient,
     tenant: string,
-    contextId: string,
-    shareId?: string,
+    roots: readonly { readonly contextId: string; readonly shareId?: string }[],
   ): Promise<ResolvedSourceGrant[]> {
+    if (!roots.length) return [];
+    const rootsJson = JSON.stringify(
+      roots.map((r) => ({ context_id: r.contextId, share_id: r.shareId ?? null })),
+    );
     const res = await q.query<{
+      root_context_id: string;
+      share_id: string | null;
       ref_type: "file" | "prefix" | "thread" | "dataset";
       ref_scope: string;
       ref_id: string;
       pinned_version: string | null;
     }>(
-      `WITH RECURSIVE tree AS (
-         SELECT m.context_id, m.ref_type, m.ref_scope, m.ref_id, m.pinned_version,
+      `WITH RECURSIVE roots AS (
+         SELECT DISTINCT r.context_id AS root_context_id, r.share_id
+         FROM jsonb_to_recordset($2::jsonb) AS r(context_id text, share_id text)
+       ),
+       tree AS (
+         SELECT r.root_context_id, r.share_id, m.context_id, m.ref_type, m.ref_scope, m.ref_id, m.pinned_version,
                 0 AS depth, ARRAY[m.context_id]::text[] AS path
-         FROM mb_context.context_members m
-         JOIN mb_context.contexts ctx ON ctx.tenant = m.tenant AND ctx.id = m.context_id AND ctx.archived_at IS NULL
-         WHERE m.tenant = $1 AND m.context_id = $2
+         FROM roots r
+         JOIN mb_context.contexts ctx ON ctx.tenant = $1 AND ctx.id = r.root_context_id AND ctx.archived_at IS NULL
+         JOIN mb_context.context_members m ON m.tenant = $1 AND m.context_id = ctx.id
          UNION ALL
-         SELECT m2.context_id, m2.ref_type, m2.ref_scope, m2.ref_id,
+         SELECT t.root_context_id, t.share_id, m2.context_id, m2.ref_type, m2.ref_scope, m2.ref_id,
                 COALESCE(m2.pinned_version, t.pinned_version),
                 t.depth + 1, t.path || m2.context_id
          FROM tree t
@@ -2180,19 +2460,28 @@ export class PostgresContextStore implements ContextStore {
            AND t.depth < ${MAX_CONTEXT_NESTING_DEPTH}
            AND NOT (m2.context_id = ANY(t.path))
        )
-       SELECT DISTINCT ref_type, ref_scope, ref_id, pinned_version
+       SELECT DISTINCT root_context_id, share_id, ref_type, ref_scope, ref_id, pinned_version
        FROM tree
        WHERE ref_type IN ('file', 'prefix', 'thread', 'dataset')`,
-      [tenant, contextId],
+      [tenant, rootsJson],
     );
     return res.rows.map((r) => ({
-      contextId,
-      ...(shareId ? { shareId } : {}),
+      contextId: r.root_context_id,
+      ...(r.share_id ? { shareId: r.share_id } : {}),
       refType: r.ref_type,
       refScope: r.ref_scope,
       refId: r.ref_id,
       ...(r.pinned_version ? { versionId: r.pinned_version } : {}),
     }));
+  }
+
+  private async expandContextMembersPg(
+    q: pg.PoolClient,
+    tenant: string,
+    contextId: string,
+    shareId?: string,
+  ): Promise<ResolvedSourceGrant[]> {
+    return this.expandContextMembersBatchPg(q, tenant, [{ contextId, ...(shareId ? { shareId } : {}) }]);
   }
 
   private async resolveSharedGrantsPg(
@@ -2221,6 +2510,7 @@ export class PostgresContextStore implements ContextStore {
       [tenant, targetsJson],
     );
     const grants: ResolvedSourceGrant[] = [];
+    const liveRoots: Array<{ contextId: string; shareId: string }> = [];
     for (const sh of sharesRes.rows) {
       if (sh.mode === "snapshot") {
         const snapMembers = Array.isArray(sh.members_json) ? sh.members_json : [];
@@ -2237,9 +2527,12 @@ export class PostgresContextStore implements ContextStore {
           }
         }
       } else {
-        const expanded = await this.expandContextMembersPg(q, tenant, sh.context_id, sh.id);
-        grants.push(...expanded);
+        liveRoots.push({ contextId: sh.context_id, shareId: sh.id });
       }
+    }
+    if (liveRoots.length > 0) {
+      const expanded = await this.expandContextMembersBatchPg(q, tenant, liveRoots);
+      grants.push(...expanded);
     }
     return grants;
   }
@@ -2261,8 +2554,12 @@ export class PostgresContextStore implements ContextStore {
        WHERE tenant = $1 AND scope_id = ANY($2::text[]) AND id = ANY($3::text[]) AND archived_at IS NULL`,
       [tenant, [...allowedScopes], [...wanted]],
     );
-    for (const row of owned.rows) {
-      const expanded = await this.expandContextMembersPg(q, tenant, row.id);
+    if (owned.rows.length > 0) {
+      const expanded = await this.expandContextMembersBatchPg(
+        q,
+        tenant,
+        owned.rows.map((row) => ({ contextId: row.id })),
+      );
       out.push(...expanded);
     }
     return out;
@@ -3039,6 +3336,7 @@ export class PostgresContextStore implements ContextStore {
 
   async listDatasets(tenant: string, plan: EffectiveContextPlan, limit = 50): Promise<ContextDatasetSummary[]> {
     const safeLimit = Math.max(1, Math.min(limit, 200));
+    const excludeConfidential = Boolean(plan.excludeConfidential);
     return this.db.asTenant(
       tenant,
       async (q) => {
@@ -3054,12 +3352,25 @@ export class PostgresContextStore implements ContextStore {
           updated_at: Date | string;
           archived_at: Date | string | null;
         }>(
-          `SELECT id, scope, name, description, schema_json, row_count, version_id, created_by, updated_at, archived_at
-           FROM mb_context.datasets
-           WHERE tenant = $1 AND scope = ANY($2::text[]) AND archived_at IS NULL
-           ORDER BY updated_at DESC
+          `SELECT d.id, d.scope, d.name, d.description, d.schema_json, d.row_count, d.version_id, d.created_by, d.updated_at, d.archived_at
+           FROM mb_context.datasets d
+           WHERE d.tenant = $1
+             AND d.scope = ANY($2::text[])
+             AND d.archived_at IS NULL
+             AND (
+               $4::boolean = false
+               OR NOT EXISTS (
+                 SELECT 1 FROM mb_context.indexed_sources s
+                 WHERE s.tenant = d.tenant
+                   AND s.scope = d.scope
+                   AND s.source_kind = 'table'
+                   AND s.source_id = 'dataset:' || d.id
+                   AND s.sensitivity = 'confidential'
+               )
+             )
+           ORDER BY d.updated_at DESC
            LIMIT $3`,
-          [tenant, [...plan.allowedScopes], safeLimit],
+          [tenant, [...plan.allowedScopes], safeLimit, excludeConfidential],
         );
         const byId = new Map<string, ContextDatasetSummary>();
         for (const r of res.rows) {
@@ -3092,10 +3403,23 @@ export class PostgresContextStore implements ContextStore {
               updated_at: Date | string;
               archived_at: Date | string | null;
             }>(
-              `SELECT id, scope, name, description, schema_json, row_count, version_id, created_by, updated_at, archived_at
-               FROM mb_context.datasets
-               WHERE tenant = $1 AND id = ANY($2::text[]) AND archived_at IS NULL`,
-              [tenant, ids],
+              `SELECT d.id, d.scope, d.name, d.description, d.schema_json, d.row_count, d.version_id, d.created_by, d.updated_at, d.archived_at
+               FROM mb_context.datasets d
+               WHERE d.tenant = $1
+                 AND d.id = ANY($2::text[])
+                 AND d.archived_at IS NULL
+                 AND (
+                   $3::boolean = false
+                   OR NOT EXISTS (
+                     SELECT 1 FROM mb_context.indexed_sources s
+                     WHERE s.tenant = d.tenant
+                       AND s.scope = d.scope
+                       AND s.source_kind = 'table'
+                       AND s.source_id = 'dataset:' || d.id
+                       AND s.sensitivity = 'confidential'
+                   )
+                 )`,
+              [tenant, ids, excludeConfidential],
             );
             for (const r of sharedRes.rows) {
               if (!byId.has(r.id) && grants.some((g) => g.refId === r.id && g.refScope === r.scope)) {
@@ -3129,6 +3453,7 @@ export class PostgresContextStore implements ContextStore {
     plan: EffectiveContextPlan,
     opts?: { includeRows?: boolean; rowLimit?: number },
   ): Promise<{ dataset: ContextDatasetRecord; readOnly: boolean; sharedVia?: { shareId?: string; contextId?: string } } | null> {
+    const excludeConfidential = Boolean(plan.excludeConfidential);
     return this.db.asTenant(
       tenant,
       async (q) => {
@@ -3143,14 +3468,22 @@ export class PostgresContextStore implements ContextStore {
           created_by: string;
           updated_at: Date | string;
           archived_at: Date | string | null;
+          source_sensitivity: ContextSensitivity | null;
         }>(
-          `SELECT id, scope, name, description, schema_json, row_count, version_id, created_by, updated_at, archived_at
-           FROM mb_context.datasets
-           WHERE tenant = $1 AND id = $2 AND archived_at IS NULL`,
+          `SELECT d.id, d.scope, d.name, d.description, d.schema_json, d.row_count, d.version_id, d.created_by, d.updated_at, d.archived_at,
+                  s.sensitivity AS source_sensitivity
+           FROM mb_context.datasets d
+           LEFT JOIN mb_context.indexed_sources s
+             ON s.tenant = d.tenant
+            AND s.scope = d.scope
+            AND s.source_kind = 'table'
+            AND s.source_id = 'dataset:' || d.id
+           WHERE d.tenant = $1 AND d.id = $2 AND d.archived_at IS NULL`,
           [tenant, datasetId],
         );
         const r = dsRes.rows[0];
         if (!r) return null;
+        if (excludeConfidential && r.source_sensitivity === "confidential") return null;
 
         let allowed = plan.allowedScopes.includes(r.scope);
         let sharedVia: { shareId?: string; contextId?: string } | undefined;
@@ -3203,6 +3536,27 @@ export class PostgresContextStore implements ContextStore {
     );
   }
 
+  private async insertDatasetRowsBatchPg(
+    q: pg.PoolClient,
+    tenant: string,
+    datasetId: string,
+    rows: readonly TabularRow[],
+    startIdx: number,
+  ): Promise<void> {
+    const DATASET_ROW_BATCH_SIZE = 1000;
+    for (let offset = 0; offset < rows.length; offset += DATASET_ROW_BATCH_SIZE) {
+      const slice = rows.slice(offset, offset + DATASET_ROW_BATCH_SIZE);
+      const rowIndices = slice.map((_, idx) => startIdx + offset + idx);
+      const rowData = slice.map((r) => JSON.stringify(r));
+      await q.query(
+        `INSERT INTO mb_context.dataset_rows (tenant, dataset_id, row_index, data, updated_at)
+         SELECT $1, $2, u.row_index, u.data, now()
+         FROM UNNEST($3::int4[], $4::jsonb[]) AS u(row_index, data)`,
+        [tenant, datasetId, rowIndices, rowData],
+      );
+    }
+  }
+
   async createDataset(tenant: string, input: CreateDatasetStoreInput): Promise<ContextDatasetRecord> {
     const id = newDatasetId();
     const versionId = newDatasetVersionId();
@@ -3216,13 +3570,7 @@ export class PostgresContextStore implements ContextStore {
          RETURNING updated_at`,
         [tenant, id, input.scope, input.name.trim(), input.description ?? "", JSON.stringify(columns), rows.length, versionId, input.createdBy],
       );
-      for (let i = 0; i < rows.length; i += 1) {
-        await q.query(
-          `INSERT INTO mb_context.dataset_rows (tenant, dataset_id, row_index, data, updated_at)
-           VALUES ($1, $2, $3, $4::jsonb, now())`,
-          [tenant, id, i + 1, JSON.stringify(rows[i])],
-        );
-      }
+      await this.insertDatasetRowsBatchPg(q, tenant, id, rows, 1);
       return {
         id,
         scope: input.scope,
@@ -3289,13 +3637,7 @@ export class PostgresContextStore implements ContextStore {
         startIdx = Number(maxRes.rows[0]?.max_idx ?? 0) + 1;
       }
 
-      for (let i = 0; i < input.rows.length; i += 1) {
-        await q.query(
-          `INSERT INTO mb_context.dataset_rows (tenant, dataset_id, row_index, data, updated_at)
-           VALUES ($1, $2, $3, $4::jsonb, now())`,
-          [tenant, datasetId, startIdx + i, JSON.stringify(input.rows[i])],
-        );
-      }
+      await this.insertDatasetRowsBatchPg(q, tenant, datasetId, input.rows, startIdx);
 
       const countRes = await q.query<{ cnt: string | number }>(
         `SELECT COUNT(*) AS cnt FROM mb_context.dataset_rows WHERE tenant = $1 AND dataset_id = $2`,
@@ -3474,6 +3816,7 @@ export class PostgresContextStore implements ContextStore {
       effectiveConns = [requested];
     }
     const safeLimit = Math.max(1, Math.min(input.limit ?? 20, 100));
+    const excludeConfidential = Boolean(input.plan.excludeConfidential);
     return this.db.asTenant(
       tenant,
       async (q) => {
@@ -3491,14 +3834,25 @@ export class PostgresContextStore implements ContextStore {
           allowed_tools: string[];
           updated_at: Date | string;
         }>(
-          `SELECT connection_id, scope, engine, title, schema_name, table_name,
-                  columns_json, foreign_keys_json, description, sample_queries_json, allowed_tools, updated_at
-           FROM mb_context.db_catalog_entries
-           WHERE tenant = $1
-             AND scope = ANY($2::text[])
-             AND connection_id = ANY($3::text[])
-           ORDER BY connection_id ASC, schema_name ASC, table_name ASC`,
-          [tenant, [...input.plan.allowedScopes], effectiveConns],
+          `SELECT e.connection_id, e.scope, e.engine, e.title, e.schema_name, e.table_name,
+                  e.columns_json, e.foreign_keys_json, e.description, e.sample_queries_json, e.allowed_tools, e.updated_at
+           FROM mb_context.db_catalog_entries e
+           WHERE e.tenant = $1
+             AND e.scope = ANY($2::text[])
+             AND e.connection_id = ANY($3::text[])
+             AND (
+               $4::boolean = false
+               OR NOT EXISTS (
+                 SELECT 1 FROM mb_context.indexed_sources s
+                 WHERE s.tenant = e.tenant
+                   AND s.scope = e.scope
+                   AND s.source_kind = 'connection'
+                   AND s.source_id = e.connection_id || '/' || e.schema_name || '.' || e.table_name
+                   AND s.sensitivity = 'confidential'
+               )
+             )
+           ORDER BY e.connection_id ASC, e.schema_name ASC, e.table_name ASC`,
+          [tenant, [...input.plan.allowedScopes], effectiveConns, excludeConfidential],
         );
         const entries: DbCatalogEntry[] = res.rows.map((r) => ({
           connectionId: r.connection_id,
@@ -4446,6 +4800,34 @@ export class InMemoryContextStore implements ContextStore {
       .slice(offset, offset + limit);
   }
 
+  async listReadySourcesCursor(
+    tenant: string,
+    afterCursor: ContextSourceCursor | null,
+    limit = 200,
+  ): Promise<{ readonly items: IndexedSourceRecord[]; readonly nextCursor: ContextSourceCursor | null }> {
+    const safeLimit = Math.max(1, Math.min(limit, 1000));
+    const sorted = Array.from(this.sources.values())
+      .filter((s) => s.tenant === tenant && s.status !== "deleted")
+      .sort((a, b) => {
+        if (a.scope !== b.scope) return a.scope < b.scope ? -1 : 1;
+        if (a.sourceKind !== b.sourceKind) return a.sourceKind < b.sourceKind ? -1 : 1;
+        return a.sourceId < b.sourceId ? -1 : a.sourceId > b.sourceId ? 1 : 0;
+      });
+    const filtered = afterCursor
+      ? sorted.filter((s) => {
+          if (s.scope !== afterCursor.scope) return s.scope > afterCursor.scope;
+          if (s.sourceKind !== afterCursor.sourceKind) return s.sourceKind > afterCursor.sourceKind;
+          return s.sourceId > afterCursor.sourceId;
+        })
+      : sorted;
+    const hasMore = filtered.length > safeLimit;
+    const items = hasMore ? filtered.slice(0, safeLimit) : filtered;
+    const last = items[items.length - 1];
+    const nextCursor: ContextSourceCursor | null =
+      hasMore && last ? { scope: last.scope, sourceKind: last.sourceKind, sourceId: last.sourceId } : null;
+    return { items, nextCursor };
+  }
+
   async replaceSourceChunks(input: ReplaceSourceChunksInput): Promise<{ chunkCount: number }> {
     const existingSource = this.sources.get(this.sourceKey(input.tenant, input.scope, input.sourceKind, input.sourceId));
     const effectiveVerified = input.verified ?? existingSource?.verified ?? false;
@@ -5368,8 +5750,14 @@ export class InMemoryContextStore implements ContextStore {
     };
   }
 
+  private isSourceConfidentialMem(tenant: string, scope: string, sourceKind: ContextSourceKind, sourceId: string): boolean {
+    const src = this.sources.get(this.sourceKey(tenant, scope, sourceKind, sourceId));
+    return src?.sensitivity === "confidential";
+  }
+
   async listDatasets(tenant: string, plan: EffectiveContextPlan, limit = 50): Promise<ContextDatasetSummary[]> {
     const scopeSet = new Set(plan.allowedScopes);
+    const excludeConfidential = Boolean(plan.excludeConfidential);
     const datasetGrants = plan.targets.length
       ? this.resolveSharedGrantsMem(tenant, plan.targets).filter((g) => g.refType === "dataset")
       : [];
@@ -5378,7 +5766,8 @@ export class InMemoryContextStore implements ContextStore {
         (ds) =>
           ds.tenant === tenant &&
           !ds.archivedAt &&
-          (scopeSet.has(ds.scope) || datasetGrants.some((g) => g.refScope === ds.scope && g.refId === ds.id)),
+          (scopeSet.has(ds.scope) || datasetGrants.some((g) => g.refScope === ds.scope && g.refId === ds.id)) &&
+          !(excludeConfidential && this.isSourceConfidentialMem(tenant, ds.scope, "table", `dataset:${ds.id}`)),
       )
       .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1))
       .slice(0, Math.max(1, Math.min(limit, 200)))
@@ -5393,6 +5782,9 @@ export class InMemoryContextStore implements ContextStore {
   ): Promise<{ dataset: ContextDatasetRecord; readOnly: boolean; sharedVia?: { shareId?: string; contextId?: string } } | null> {
     const ds = this.datasets.get(this.datasetKey(tenant, datasetId));
     if (!ds || ds.archivedAt) return null;
+    if (plan.excludeConfidential && this.isSourceConfidentialMem(tenant, ds.scope, "table", `dataset:${ds.id}`)) {
+      return null;
+    }
     let allowed = plan.allowedScopes.includes(ds.scope);
     let sharedVia: { shareId?: string; contextId?: string } | undefined;
     if (!allowed && plan.targets.length > 0) {
@@ -5592,6 +5984,7 @@ export class InMemoryContextStore implements ContextStore {
       effectiveConns = [requested];
     }
     const scopeSet = new Set(input.plan.allowedScopes);
+    const excludeConfidential = Boolean(input.plan.excludeConfidential);
     const safeLimit = Math.max(1, Math.min(input.limit ?? 20, 100));
     const query = input.query ?? "";
     const dedup = new Map<string, { entry: DbCatalogEntry; score: number }>();
@@ -5600,6 +5993,12 @@ export class InMemoryContextStore implements ContextStore {
       const entries = this.dbCatalog.get(this.catalogConnKey(tenant, conn)) ?? [];
       for (const e of entries) {
         if (!scopeSet.has(e.scope)) continue;
+        if (
+          excludeConfidential &&
+          this.isSourceConfidentialMem(tenant, e.scope, "connection", `${e.connectionId}/${e.schemaName}.${e.tableName}`)
+        ) {
+          continue;
+        }
         const score = scoreDbCatalogEntry(e, query);
         if (query.trim() && score <= 0) continue;
         const k = `${e.connectionId}\0${e.schemaName}\0${e.tableName}`;

@@ -60,6 +60,7 @@ export interface RunSnapshot {
 }
 /** Farm agent run outcome sent to the owner's harness (spec `harness`, "Farm result returns to harness"). */
 export interface TaskResult {
+  readonly agentTitle?: string;
   readonly taskId: string;
   readonly agentId: string;
   readonly title: string;

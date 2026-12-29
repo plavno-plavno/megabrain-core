@@ -1,0 +1,152 @@
+stop request 1 roles u last [ [ 'text', false ] ] max 32000 stream true
+stop {
+  exit: 0,
+  steps: 1,
+  status: 'success',
+  turns: 1,
+  stop: 'end_turn',
+  error: false,
+  result: 'Done.'
+}
+pair request 1 roles u last [ [ 'text', false ] ] max 32000 stream true
+pair request 2 roles uau last [ [ 'tool_result', true, false ], [ 'tool_result', false, true ] ] max 32000 stream true
+pair {
+  exit: 0,
+  steps: 2,
+  status: 'success',
+  turns: 3,
+  stop: 'end_turn',
+  error: false,
+  result: 'Done.'
+}
+length request 1 roles u last [ [ 'text', false ] ] max 32000 stream true
+length request 2 roles uau last [ [ 'text', true ] ] max 32000 stream true
+length {
+  exit: 0,
+  steps: 2,
+  status: 'success',
+  turns: 2,
+  stop: 'end_turn',
+  error: false,
+  result: 'Done.'
+}
+empty request 1 roles u last [ [ 'text', false ] ] max 32000 stream true
+empty request 2 roles u last [ [ 'text', false ], [ 'text', true ] ] max 32000 stream true
+empty {
+  exit: 0,
+  steps: 2,
+  status: 'success',
+  turns: 2,
+  stop: 'end_turn',
+  error: false,
+  result: 'Done.'
+}
+repeatLength request 1 roles u last [ [ 'text', false ] ] max 32000 stream true
+repeatLength request 2 roles uau last [ [ 'text', true ] ] max 32000 stream true
+repeatLength request 3 roles uauau last [ [ 'text', true ] ] max 32000 stream true
+repeatLength request 4 roles uauauau last [ [ 'text', true ] ] max 32000 stream true
+repeatLength {
+  exit: 1,
+  steps: 4,
+  status: 'success',
+  turns: 4,
+  stop: 'stop_sequence',
+  error: true,
+  result: "API Error: Claude's response exceeded the 32000 output token maximum. To configure this behavior, set the CLAUDE_CODE_MAX_OUTPUT_T"
+}
+repeatEmpty request 1 roles u last [ [ 'text', false ] ] max 32000 stream true
+repeatEmpty request 2 roles u last [ [ 'text', false ], [ 'text', true ] ] max 32000 stream true
+repeatEmpty {
+  exit: 0,
+  steps: 2,
+  status: 'success',
+  turns: 2,
+  stop: 'end_turn',
+  error: false,
+  result: ''
+}
+limit request 1 roles u last [ [ 'text', false ] ] max 32000 stream true
+limit request 2 roles uau last [ [ 'tool_result', false, true ] ] max 32000 stream true
+limit {
+  exit: 1,
+  steps: 2,
+  status: 'error_max_turns',
+  turns: 3,
+  stop: 'tool_use',
+  error: true,
+  result: undefined
+}
+hook request 1 roles u last [
+  [ 'text', false ],
+  [ 'text', false ],
+  [ 'text', false ],
+  [ 'text', false ],
+  [ 'text', false ]
+] max 32000 stream true
+hook request 2 roles uau last [ [ 'text', false ] ] max 32000 stream true
+hook {
+  exit: 0,
+  steps: 2,
+  status: 'success',
+  turns: 2,
+  stop: 'end_turn',
+  error: false,
+  result: 'Done.'
+}
+stream request 1 roles u last [
+  [ 'text', false ],
+  [ 'text', false ],
+  [ 'text', false ],
+  [ 'text', false ],
+  [ 'text', false ]
+] max 32000 stream true
+stream: PostToolUse observed before message_delta and message_stop true
+stream request 2 roles uau last [ [ 'tool_result', false, true ] ] max 32000 stream true
+stream: PostToolUse observed at exit true
+stream {
+  exit: 0,
+  steps: 2,
+  status: 'success',
+  turns: 2,
+  stop: 'end_turn',
+  error: false,
+  result: 'Done.'
+}
+stream request 1 roles u last [
+  [ 'text', false ],
+  [ 'text', false ],
+  [ 'text', false ],
+  [ 'text', false ],
+  [ 'text', false ]
+] max 32000 stream true
+stream: PostToolUse observed before message_delta and message_stop true
+stream request 2 roles uau last [ [ 'tool_result', false, true ] ] max 32000 stream true
+stream: PostToolUse observed at exit true
+stream {
+  exit: 0,
+  steps: 2,
+  status: 'success',
+  turns: 2,
+  stop: 'end_turn',
+  error: false,
+  result: 'Done.'
+}
+stream request 1 roles u last [
+  [ 'text', false ],
+  [ 'text', false ],
+  [ 'text', false ],
+  [ 'text', false ],
+  [ 'text', false ]
+] max 32000 stream true
+stream: PostToolUse observed before message_delta and message_stop true
+stream request 2 roles uau last [ [ 'tool_result', false, true ] ] max 32000 stream true
+stream: PostToolUse observed at exit true
+stream {
+  exit: 0,
+  steps: 2,
+  status: 'success',
+  turns: 2,
+  stop: 'end_turn',
+  error: false,
+  result: 'Done.'
+}

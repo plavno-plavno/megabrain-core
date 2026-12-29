@@ -44,7 +44,7 @@ export default function App() {
   return (
     <main className="sales">
       <header>
-        <p className="eyebrow">МЕРИДИАН　 /　 КОММЕРЦИЯ</p>
+        <p className="eyebrow">МЕРИДИАН&#x3000; /&#x3000; КОММЕРЦИЯ</p>
         <h1>Продажи за полугодие</h1>
         <p>Январь — июнь 2026 · Учебные данные о 72 заказах</p>
       </header>

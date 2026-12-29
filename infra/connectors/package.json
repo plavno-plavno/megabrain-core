@@ -1,0 +1,7 @@
+{
+  "name": "meridian-connectors-linux-tdlib",
+  "private": true,
+  "dependencies": {
+    "@prebuilt-tdlib/linux-x64-glibc": "0.1008073.0"
+  }
+}

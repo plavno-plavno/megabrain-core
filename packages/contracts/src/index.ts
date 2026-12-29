@@ -11,3 +11,4 @@ export * from "./tool-classes.js";
 export * from "./watch.js";
 export * from "./quotas.js";
 export * from "./context.js";
+export * from "./thread-participation.js";

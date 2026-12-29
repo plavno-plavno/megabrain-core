@@ -72,7 +72,7 @@ export function createNotifyActivities(deps: NotifyDeps) {
         tenant,
         userId,
         notificationId: `test:${eventId}`,
-        title: "Пробное уведомление megabrain",
+        title: "Пробное уведомление meridian0",
         body: "Всё настроено: так будут приходить сообщения о готовых задачах и сработавших наблюдениях.",
         forceExternal: true,
       });

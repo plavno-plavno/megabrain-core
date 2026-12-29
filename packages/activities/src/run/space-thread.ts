@@ -28,7 +28,25 @@ export function createSpaceThreadActivities(deps: SpaceThreadActivityDeps) {
       taskTitle?: string;
       attachments?: readonly string[];
       clientMessageId: string;
+      parallel?: boolean;
+      autoTeam?: boolean;
+      teamParentRunId?: string;
+      verificationOnly?: boolean;
     }): Promise<{ runId: string; agentId: string; agentVersion: number; agentTitle: string }> {
+      if (input.autoTeam && (input.agentId !== "harness" || input.teamParentRunId)) {
+        throw ApplicationFailure.nonRetryable("Only the Space orchestrator can coordinate a team", "RunRefused");
+      }
+      if (input.teamParentRunId) {
+        // Revalidate the initiating version before each launch. The model cannot select a parent or scope.
+        const { claims } = await deps.permissions.get(input.teamParentRunId);
+        if (claims.agent.id !== "harness" || claims.sub !== input.userId || claims.tenant !== input.tenant || claims.space_id !== `shared:${input.spaceId}` || input.agentId === "harness") {
+          throw ApplicationFailure.nonRetryable("Invalid Space delegation", "RunRefused");
+        }
+        const { spec } = await deps.cortex.getAgentVersion("harness", claims.agent.version);
+        if (!spec.capabilities.canRunAgents.includes(input.agentId)) {
+          throw ApplicationFailure.nonRetryable("Agent not delegated to this orchestrator", "RunRefused");
+        }
+      }
       let agent;
       try {
         agent = await deps.cortex.getAgent(input.agentId);
@@ -56,7 +74,8 @@ export function createSpaceThreadActivities(deps: SpaceThreadActivityDeps) {
           version: agent.currentVersion,
           spaceId: input.spaceId,
           threadId: input.threadId,
-          clientFacing: true,
+          // Delegation must not auto-attach platform tools outside the parent grant.
+          ...(input.teamParentRunId ? { parentRunId: input.teamParentRunId, clientFacing: false } : { clientFacing: true }),
         });
       } catch (e) {
         if (e instanceof CortexRefusedError) {
@@ -103,12 +122,24 @@ export function createSpaceThreadActivities(deps: SpaceThreadActivityDeps) {
       }
 
       const available = await deps.cortex.listAvailableAgents(input.userId).catch(() => ({ agents: [] }));
-      const agentTitle = available.agents.find((a) => a.id === input.agentId)?.title ?? input.agentId;
+      const agentTitle = available.agents.find((a) => a.id === input.agentId)?.title ?? (input.agentId === "harness" ? "Оркестратор" : input.agentId);
+      let spaceTeam;
+      if (input.autoTeam) {
+        const [space, { spec }] = await Promise.all([
+          deps.cortex.getSpace(input.spaceId),
+          deps.cortex.getAgentVersion("harness", agent.currentVersion),
+        ]);
+        const candidates = available.agents
+          .filter((a) => a.id !== "harness" && a.kind !== "system" && space.agents.includes(a.id) && spec.capabilities.canRunAgents.includes(a.id))
+          .map(({ id, title, description }) => ({ id, title, description: description.slice(0, 500) }));
+        spaceTeam = { candidates, attachments: input.attachments };
+      }
 
       try {
         await deps.client.workflow.start("agentWorkflow", {
           taskQueue: deps.farmTaskQueue,
           workflowId: runId,
+          workflowIdReusePolicy: "REJECT_DUPLICATE",
           args: [
             {
               runId,
@@ -121,6 +152,10 @@ export function createSpaceThreadActivities(deps: SpaceThreadActivityDeps) {
               spaceId: input.spaceId,
               threadId: input.threadId,
               task: input.prompt,
+              ...(spaceTeam ? { spaceTeam } : {}),
+              ...(input.teamParentRunId || input.parallel ? { teamBatch: input.teamParentRunId ?? input.clientMessageId } : {}),
+              ...(input.teamParentRunId ? { teamParentRunId: input.teamParentRunId } : {}),
+              ...(input.verificationOnly && input.teamParentRunId ? { verificationOnly: true } : {}),
               ...(input.taskTitle ? { taskTitle: input.taskTitle } : {}),
               streamKey: input.threadWorkflowId,
               parent: { workflowId: input.threadWorkflowId, taskId: runId },

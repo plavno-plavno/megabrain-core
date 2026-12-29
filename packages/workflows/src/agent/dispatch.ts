@@ -59,8 +59,10 @@ export function toolTaskQueue(queue: ToolQueue): string {
 
 export interface ToolActivities {
   executeTool(input: {
+    verificationOnly?: boolean;
     runId: string;
     workflowId: string;
+    teamBatch?: string;
     toolCallId: string;
     tool: string;
     input: unknown;
@@ -82,17 +84,18 @@ export type ToolOutcomeLike =
 const proxies = new Map<string, ToolActivities>();
 
 /** `executeTool` activity on the tool-class queue; `undefined` for an unknown tool. */
-export function toolActivity(key: string, fairnessKey?: string): ToolActivities | undefined {
+export function toolActivity(key: string, fairnessKey?: string, singleAttempt = false): ToolActivities | undefined {
   const route = routeTool(key);
   if (!route) return undefined;
   const override = TOOL_ACTIVITY_OVERRIDES[route.name];
   const opts = override ?? QUEUE_ACTIVITY_OPTIONS[route.queue];
-  if (fairnessKey) {
+  if (fairnessKey || singleAttempt) {
     // Fairness is out of scope for phase 1, but the key is already set now (design, decision 13).
     return proxyActivities<ToolActivities>({
       ...opts,
       taskQueue: toolTaskQueue(route.queue),
-      priority: { fairnessKey },
+      ...(singleAttempt ? { retry: { maximumAttempts: 1 } } : {}),
+      ...(fairnessKey ? { priority: { fairnessKey } } : {}),
     });
   }
   const cacheKey = override ? `${route.queue}:${route.name}` : route.queue;

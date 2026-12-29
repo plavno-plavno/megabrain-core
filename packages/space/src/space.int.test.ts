@@ -403,4 +403,25 @@ describe("user-space: Space-сервис на стенде", () => {
     expect(saved.status).toBe(200);
     expect(saved.json).toMatchObject({ path: `artifacts/page-builder/${runId}/dashboard.html` });
   });
+
+  it("perf-commonize-stage-1: двойной прогон миграций core/006 идемпотентен и создаёт 3 производственных индекса", async () => {
+    await migrate(ADMIN_URL);
+    await migrate(ADMIN_URL);
+    const admin = new pg.Client({ connectionString: ADMIN_URL });
+    await admin.connect();
+    try {
+      const idx = await admin.query<{ indexname: string }>(
+        `SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname = ANY($1::text[])`,
+        [["idx_artifacts_space_file", "idx_thread_mentions_user_space", "idx_space_outbox_tenant_pending", "idx_files_space_quota"]],
+      );
+      expect(idx.rows.map((r) => r.indexname).sort()).toEqual([
+        "idx_artifacts_space_file",
+        "idx_files_space_quota",
+        "idx_space_outbox_tenant_pending",
+        "idx_thread_mentions_user_space",
+      ]);
+    } finally {
+      await admin.end();
+    }
+  });
 });

@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { SpaceEvent } from "@megabrain/contracts";
+import { ApplicationFailure } from "@temporalio/common";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { Worker } from "@temporalio/worker";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -140,12 +141,16 @@ describe("context-ingestion: ingestSourceWorkflow & reindexContextWorkflow (Task
       async markIndexFailed(input) {
         failedCalls.push({ sourceId: input.sourceId, error: input.error });
       },
+      async cleanupStagingObjects() {},
       async deleteIndexedSource() {},
       async ensureGenerationIndex(input) {
         ensuredIndexes.push(input);
       },
       async listTenantSources() {
         return [];
+      },
+      async listReadySourcesCursor() {
+        return { items: [], nextCursor: null };
       },
       async activateGeneration() {
         return { previousGeneration: 0 };
@@ -264,10 +269,14 @@ describe("context-ingestion: ingestSourceWorkflow & reindexContextWorkflow (Task
         return { chunkCount: input.chunks.length };
       },
       async markIndexFailed() {},
+      async cleanupStagingObjects() {},
       async deleteIndexedSource() {},
       async ensureGenerationIndex() {},
       async listTenantSources() {
         return [];
+      },
+      async listReadySourcesCursor() {
+        return { items: [], nextCursor: null };
       },
       async activateGeneration() {
         return { previousGeneration: 0 };
@@ -343,10 +352,26 @@ describe("context-ingestion: ingestSourceWorkflow & reindexContextWorkflow (Task
         return { chunkCount: input.chunks.length };
       },
       async markIndexFailed() {},
+      async cleanupStagingObjects() {},
       async deleteIndexedSource() {},
       async ensureGenerationIndex() {},
       async listTenantSources() {
         return sources;
+      },
+      async listReadySourcesCursor(input) {
+        const sorted = [...sources].sort((a, b) => a.sourceId.localeCompare(b.sourceId));
+        const filtered = input.cursor
+          ? sorted.filter((s) => s.sourceId > input.cursor!.sourceId)
+          : sorted;
+        const items = filtered.slice(0, input.limit);
+        const last = items[items.length - 1];
+        return {
+          items,
+          nextCursor:
+            filtered.length > input.limit && last
+              ? { scope: last.scope, sourceKind: last.sourceKind, sourceId: last.sourceId }
+              : null,
+        };
       },
       async activateGeneration(input) {
         activated.push({ generation: input.generation, dims: input.dims, model: input.model });
@@ -438,10 +463,14 @@ describe("context-ingestion: ingestSourceWorkflow & reindexContextWorkflow (Task
         return { chunkCount: input.chunks.length };
       },
       async markIndexFailed() {},
+      async cleanupStagingObjects() {},
       async deleteIndexedSource() {},
       async ensureGenerationIndex() {},
       async listTenantSources() {
         return [];
+      },
+      async listReadySourcesCursor() {
+        return { items: [], nextCursor: null };
       },
       async activateGeneration() {
         return { previousGeneration: 0 };
@@ -532,5 +561,391 @@ describe("context-ingestion: ingestSourceWorkflow & reindexContextWorkflow (Task
       { sourceId: "inbox/addendum-scan.png", sourceKind: "image", modalities: ["ocr"] },
       { sourceId: "inbox/no-vlm.png", sourceKind: "image", modalities: [] },
     ]);
+  }, 60_000);
+
+  it("perf-commonize-stage-2 (3.1): uses S3 staging under patched('ingest-s3-staging-v1') keeping Temporal history payloads < 16 KiB for 300 chunks x 1536 dims", async () => {
+    const stagingBucket = new Map<string, string>();
+    const committedCounts: number[] = [];
+    let shouldFailEmbed = false;
+
+    const spaceActivities: ContextIngestActivities = {
+      async extractAndChunkSource(input) {
+        const chunks = Array.from({ length: 300 }, (_, i) => ({
+          chunkIndex: i,
+          parentId: `page:${Math.floor(i / 3) + 1}`,
+          modality: "text" as const,
+          title: "100-page.pdf",
+          sectionPath: `Стр. ${Math.floor(i / 3) + 1}`,
+          body: `Длинный текст чанка #${i} `.repeat(30),
+          embeddingInput: `[Файл: 100-page.pdf] Длинный текст чанка #${i} `.repeat(20),
+          anchor: { kind: "pdf" as const, page: Math.floor(i / 3) + 1 },
+        }));
+        if (input.stagingKey) {
+          stagingBucket.set(input.stagingKey, JSON.stringify(chunks));
+          return {
+            skipped: false,
+            sha256: input.sha256 ?? "a".repeat(64),
+            versionId: input.versionId ?? "v1",
+            title: "100-page.pdf",
+            stagingKey: input.stagingKey,
+            chunkCount: chunks.length,
+            chunks: [],
+          };
+        }
+        return {
+          skipped: false,
+          sha256: input.sha256 ?? "a".repeat(64),
+          versionId: input.versionId ?? "v1",
+          title: "100-page.pdf",
+          chunks,
+        };
+      },
+      async commitIndexedChunks(input) {
+        try {
+          if (input.stagingKey) {
+            const chunksRaw = stagingBucket.get(input.stagingKey);
+            const embRaw = input.embeddingsKey ? stagingBucket.get(input.embeddingsKey) : undefined;
+            expect(chunksRaw).toBeDefined();
+            expect(embRaw).toBeDefined();
+            const chunks = JSON.parse(chunksRaw!) as unknown[];
+            const embs = JSON.parse(embRaw!) as number[][];
+            expect(chunks).toHaveLength(300);
+            expect(embs).toHaveLength(300);
+            expect(embs[0]).toHaveLength(1536);
+            committedCounts.push(chunks.length);
+            return { chunkCount: chunks.length };
+          }
+          committedCounts.push(input.chunks.length);
+          return { chunkCount: input.chunks.length };
+        } finally {
+          if (input.stagingKey) stagingBucket.delete(input.stagingKey);
+          if (input.embeddingsKey) stagingBucket.delete(input.embeddingsKey);
+        }
+      },
+      async markIndexFailed(input) {
+        for (const k of input.stagingKeys ?? []) {
+          stagingBucket.delete(k);
+        }
+      },
+      async cleanupStagingObjects(input) {
+        for (const k of input.keys) {
+          stagingBucket.delete(k);
+        }
+      },
+      async deleteIndexedSource() {},
+      async ensureGenerationIndex() {},
+      async listTenantSources() {
+        return [];
+      },
+      async listReadySourcesCursor() {
+        return { items: [], nextCursor: null };
+      },
+      async activateGeneration() {
+        return { previousGeneration: 0 };
+      },
+    };
+
+    const embedActivities: ContextEmbedActivities = {
+      async embedTexts(input) {
+        if (shouldFailEmbed) {
+          throw ApplicationFailure.nonRetryable("embedding backend unavailable");
+        }
+        if (input.stagingKey && input.embeddingsKey) {
+          const raw = stagingBucket.get(input.stagingKey);
+          expect(raw).toBeDefined();
+          const chunks = JSON.parse(raw!) as Array<{ embeddingInput: string }>;
+          const embeddings = chunks.map((_, i) => basisVec(1536, i));
+          stagingBucket.set(input.embeddingsKey, JSON.stringify(embeddings));
+          return {
+            enabled: true,
+            embeddings: [],
+            embeddingsKey: input.embeddingsKey,
+            model: "text-embedding-3-large",
+            dimensions: 1536,
+            generation: 1,
+          };
+        }
+        return {
+          enabled: true,
+          embeddings: (input.texts ?? []).map((_, i) => basisVec(1536, i)),
+          model: "text-embedding-3-large",
+          dimensions: 1536,
+          generation: 1,
+        };
+      },
+    };
+
+    let stagedHistory;
+    await withWorkers(spaceActivities, embedActivities, async (wfQueue) => {
+      const wfId = ingestSourceWorkflowId("acme", "shared:spc_1", "docs/100-page.pdf", `v1-${randomUUID().slice(0, 6)}`);
+      const handle = await env.client.workflow.start("ingestSourceWorkflow", {
+        workflowId: wfId,
+        taskQueue: wfQueue,
+        args: [
+          {
+            event: "file.upserted",
+            tenant: "acme",
+            scope: "shared:spc_1",
+            sourceKind: "file",
+            sourceId: "docs/100-page.pdf",
+            versionId: "v1",
+            sha256: "f".repeat(64),
+          },
+        ],
+      });
+      const res = (await handle.result()) as IngestSourceResult;
+      expect(res).toEqual({ status: "ready", chunkCount: 300, generation: 1 });
+      expect(committedCounts).toEqual([300]);
+      // Staging objects cleaned up after commit
+      expect(stagingBucket.size).toBe(0);
+
+      // Verify EVERY activity payload in Temporal history is < 16 KiB (far below 2 MiB limit)
+      stagedHistory = await handle.fetchHistory();
+      for (const ev of stagedHistory.events ?? []) {
+        const scheduledPayloads = ev.activityTaskScheduledEventAttributes?.input?.payloads ?? [];
+        for (const p of scheduledPayloads) {
+          expect(p.data?.byteLength ?? 0).toBeLessThan(16 * 1024);
+        }
+        const completedPayloads = ev.activityTaskCompletedEventAttributes?.result?.payloads ?? [];
+        for (const p of completedPayloads) {
+          expect(p.data?.byteLength ?? 0).toBeLessThan(16 * 1024);
+        }
+      }
+
+      // Failure path also cleans up staged objects best-effort
+      shouldFailEmbed = true;
+      const failId = ingestSourceWorkflowId("acme", "shared:spc_1", "docs/fail-100-page.pdf", `v1-${randomUUID().slice(0, 6)}`);
+      const failRes = (await env.client.workflow.execute("ingestSourceWorkflow", {
+        workflowId: failId,
+        taskQueue: wfQueue,
+        args: [
+          {
+            event: "file.upserted",
+            tenant: "acme",
+            scope: "shared:spc_1",
+            sourceKind: "file",
+            sourceId: "docs/fail-100-page.pdf",
+            versionId: "v1",
+            sha256: "e".repeat(64),
+          },
+        ],
+      })) as IngestSourceResult;
+      expect(failRes.status).toBe("failed");
+      expect(stagingBucket.size).toBe(0);
+    });
+
+    // Post-patch S3-staging history replays deterministically
+    expect(stagedHistory).toBeDefined();
+    await expect(Worker.runReplayHistory({ workflowsPath }, stagedHistory!)).resolves.toBeUndefined();
+  }, 60_000);
+
+  it("perf-commonize-stage-2 (3.2): reindexContextWorkflow paginates 1 250 sources across continueAsNew without truncation and activates once", async () => {
+    const totalSources = 1250;
+    const sources = Array.from({ length: totalSources }, (_, i) => ({
+      scope: "shared:spc_1",
+      sourceKind: "file" as const,
+      sourceId: `docs/file-${String(i).padStart(4, "0")}.md`,
+      versionId: "v1",
+      sha256: String(i).padStart(64, "0"),
+    }));
+    const committedIds = new Set<string>();
+    let cursorCalls = 0;
+    let activateCalls = 0;
+    let ensureCalls = 0;
+
+    const spaceActivities: ContextIngestActivities = {
+      async extractAndChunkSource(input) {
+        return {
+          skipped: false,
+          sha256: input.sha256 ?? "0".repeat(64),
+          versionId: input.versionId ?? "v1",
+          title: input.sourceId,
+          stagingKey: input.stagingKey,
+          chunkCount: 1,
+          chunks: [],
+        };
+      },
+      async commitIndexedChunks(input) {
+        committedIds.add(input.sourceId);
+        return { chunkCount: 1 };
+      },
+      async markIndexFailed() {},
+      async cleanupStagingObjects() {},
+      async deleteIndexedSource() {},
+      async ensureGenerationIndex() {
+        ensureCalls += 1;
+      },
+      async listTenantSources() {
+        throw new Error("listTenantSources must not be called under reindex-cursor-child-v1");
+      },
+      async listReadySourcesCursor(input) {
+        cursorCalls += 1;
+        const filtered = input.cursor
+          ? sources.filter((s) => s.sourceId > input.cursor!.sourceId)
+          : sources;
+        const items = filtered.slice(0, input.limit);
+        const last = items[items.length - 1];
+        return {
+          items,
+          nextCursor:
+            filtered.length > input.limit && last
+              ? { scope: last.scope, sourceKind: last.sourceKind, sourceId: last.sourceId }
+              : null,
+        };
+      },
+      async activateGeneration() {
+        activateCalls += 1;
+        // Must ONLY be called after ALL 1 250 sources have been committed
+        expect(committedIds.size).toBe(totalSources);
+        return { previousGeneration: 2 };
+      },
+    };
+
+    const embedActivities: ContextEmbedActivities = {
+      async embedTexts(input) {
+        return {
+          enabled: true,
+          embeddings: [],
+          ...(input.embeddingsKey ? { embeddingsKey: input.embeddingsKey } : {}),
+          model: "text-embedding-3-large",
+          dimensions: 1536,
+          generation: 3,
+        };
+      },
+    };
+
+    await withWorkers(spaceActivities, embedActivities, async (wfQueue) => {
+      const wfId = `${reindexContextWorkflowId("acme", 3)}-${randomUUID().slice(0, 6)}`;
+      const res = (await env.client.workflow.execute("reindexContextWorkflow", {
+        workflowId: wfId,
+        taskQueue: wfQueue,
+        args: [
+          {
+            tenant: "acme",
+            generation: 3,
+            dimensions: 1536,
+            model: "text-embedding-3-large",
+            concurrency: 16,
+            pageSize: 100,
+            maxChildrenPerRun: 250,
+          },
+        ],
+      })) as ReindexContextResult;
+
+      expect(res).toEqual({
+        tenant: "acme",
+        generation: 3,
+        processed: totalSources,
+        failed: 0,
+        activated: true,
+      });
+      expect(committedIds.size).toBe(totalSources);
+      expect(cursorCalls).toBeGreaterThanOrEqual(13);
+      expect(activateCalls).toBe(1);
+      expect(ensureCalls).toBeGreaterThanOrEqual(1);
+    });
+  }, 180_000);
+
+  it("perf-commonize-stage-2 (3.2): cancelling reindexContextWorkflow cancels child workflows and exits with activated=false", async () => {
+    const sources = Array.from({ length: 40 }, (_, i) => ({
+      scope: "shared:spc_1",
+      sourceKind: "file" as const,
+      sourceId: `docs/cancel-${String(i).padStart(3, "0")}.md`,
+      versionId: "v1",
+      sha256: String(i).padStart(64, "1"),
+    }));
+    let activateCalls = 0;
+    let startedChildren = 0;
+    let resolveStarted!: () => void;
+    const childStartedPromise = new Promise<void>((resolve) => {
+      resolveStarted = resolve;
+    });
+
+    const spaceActivities: ContextIngestActivities = {
+      async extractAndChunkSource(input) {
+        startedChildren += 1;
+        if (startedChildren >= 2) resolveStarted();
+        await new Promise((r) => setTimeout(r, 80));
+        return {
+          skipped: false,
+          sha256: input.sha256 ?? "1".repeat(64),
+          versionId: input.versionId ?? "v1",
+          title: input.sourceId,
+          stagingKey: input.stagingKey,
+          chunkCount: 1,
+          chunks: [],
+        };
+      },
+      async commitIndexedChunks() {
+        return { chunkCount: 1 };
+      },
+      async markIndexFailed() {},
+      async cleanupStagingObjects() {},
+      async deleteIndexedSource() {},
+      async ensureGenerationIndex() {},
+      async listTenantSources() {
+        return [];
+      },
+      async listReadySourcesCursor(input) {
+        const filtered = input.cursor
+          ? sources.filter((s) => s.sourceId > input.cursor!.sourceId)
+          : sources;
+        const items = filtered.slice(0, input.limit);
+        const last = items[items.length - 1];
+        return {
+          items,
+          nextCursor:
+            filtered.length > input.limit && last
+              ? { scope: last.scope, sourceKind: last.sourceKind, sourceId: last.sourceId }
+              : null,
+        };
+      },
+      async activateGeneration() {
+        activateCalls += 1;
+        return { previousGeneration: 3 };
+      },
+    };
+
+    const embedActivities: ContextEmbedActivities = {
+      async embedTexts(input) {
+        return {
+          enabled: true,
+          embeddings: [],
+          ...(input.embeddingsKey ? { embeddingsKey: input.embeddingsKey } : {}),
+          model: "bge-m3",
+          dimensions: 128,
+          generation: 4,
+        };
+      },
+    };
+
+    await withWorkers(spaceActivities, embedActivities, async (wfQueue) => {
+      const wfId = `${reindexContextWorkflowId("acme", 4)}-cancel-${randomUUID().slice(0, 6)}`;
+      const handle = await env.client.workflow.start("reindexContextWorkflow", {
+        workflowId: wfId,
+        taskQueue: wfQueue,
+        args: [
+          {
+            tenant: "acme",
+            generation: 4,
+            dimensions: 128,
+            model: "bge-m3",
+            concurrency: 4,
+            pageSize: 8,
+            maxChildrenPerRun: 16,
+          },
+        ],
+      });
+
+      await childStartedPromise;
+      await handle.cancel();
+
+      const res = (await handle.result()) as ReindexContextResult;
+      expect(res.tenant).toBe("acme");
+      expect(res.generation).toBe(4);
+      expect(res.activated).toBe(false);
+      expect(res.processed).toBeLessThan(sources.length);
+      expect(activateCalls).toBe(0);
+    });
   }, 60_000);
 });

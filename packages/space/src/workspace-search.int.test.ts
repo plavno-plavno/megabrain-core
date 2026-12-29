@@ -51,6 +51,7 @@ describe("workspace-search: PostgreSQL 17 RLS, ранжирование, хук�
   let objects: ObjectStore;
   let base: string;
   let close: () => Promise<void>;
+  let drainSearch: () => Promise<void>;
 
   const runToken = async (userId: string, agentId: string, version: number, opts?: { spaceId?: string }) => {
     const runId = `run-${randomUUID().slice(0, 8)}`;
@@ -108,6 +109,7 @@ describe("workspace-search: PostgreSQL 17 RLS, ранжирование, хук�
     await app.listen({ port: 0, host: "127.0.0.1" });
     base = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;
     close = () => app.close();
+    drainSearch = () => app.drainSearchIndex();
 
     await call(stub.technicalToken, "POST", "/v1/spaces", { tenant: t1, user: A });
     await call(stub.technicalToken, "POST", "/v1/spaces", { tenant: t1, spaceId: `shared:${spShared}`, kind: "shared" });
@@ -274,6 +276,7 @@ describe("workspace-search: PostgreSQL 17 RLS, ранжирование, хук�
     await fetch(up1.json.url as string, { method: "PUT", body: pdfBytes, headers: { "content-type": "application/pdf" } });
     const c1 = await call(token, "POST", `/v1/uploads/${up1.json.uploadId}/confirm`, { size: pdfBytes.byteLength, sha256: pdfSha });
     expect(c1.status).toBe(200);
+    await drainSearch();
 
     const pdfHit = await search.search({ tenant: t1, allowedScopes: [scope], query: pdfMarker, limit: 10, offset: 0 });
     expect(pdfHit.hits).toHaveLength(1);
@@ -286,6 +289,7 @@ describe("workspace-search: PostgreSQL 17 RLS, ранжирование, хук�
       mediaType: "text/plain; charset=utf-8",
     });
     expect(wDer.status).toBe(200);
+    await drainSearch();
 
     const derRes = await search.search({ tenant: t1, allowedScopes: [scope], query: derivedMarker, limit: 10, offset: 0 });
     expect(derRes.hits).toHaveLength(1);
@@ -306,6 +310,7 @@ describe("workspace-search: PostgreSQL 17 RLS, ранжирование, хук�
       await fetch(u.json.url as string, { method: "PUT", body: bytes, headers: { "content-type": media } });
       const conf = await call(token, "POST", `/v1/uploads/${u.json.uploadId}/confirm`, { size: bytes.byteLength, sha256: sha });
       expect(conf.status).toBe(200);
+      await drainSearch();
       const found = await search.search({ tenant: t1, allowedScopes: [scope], query: marker, limit: 5, offset: 0 });
       expect(found.hits.some((h) => h.filePath === `inbox/bin-${tag}.${ext}`)).toBe(true);
     }
@@ -328,6 +333,7 @@ describe("workspace-search: PostgreSQL 17 RLS, ранжирование, хук�
       content: JSON.stringify({ status: "passed" }),
     });
     expect(repArt.status).toBe(200);
+    await drainSearch();
     const repPath = repArt.json.path as string;
 
     const htmlFound = await search.search({ tenant: t1, allowedScopes: [scope], query: htmlMarker, limit: 10, offset: 0 });
@@ -354,6 +360,7 @@ describe("workspace-search: PostgreSQL 17 RLS, ранжирование, хук�
       content: `Истекающий файл ${oldMarker}`,
       mediaType: "text/plain; charset=utf-8",
     });
+    await drainSearch();
     expect(
       (await search.search({ tenant: t1, allowedScopes: [`personal:${A}`], query: oldMarker, limit: 5, offset: 0 })).hits,
     ).toHaveLength(1);

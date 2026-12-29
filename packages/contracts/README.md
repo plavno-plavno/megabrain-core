@@ -17,3 +17,14 @@
 ```bash
 pnpm add https://github.com/plavno-plavno/megabrain-core/releases/download/contracts-v0.1.0/megabrain-contracts-0.1.0.tgz
 ```
+
+## Канонические границы схем (синхронизация с Cortex и Client)
+
+Следующие границы считаются каноническими для всех потребителей (`megabrain-core`, `megabrain-cortex`, `megabrain-client`) и покрыты регрессионными тестами в `src/context.test.ts` и `src/cortex.test.ts`:
+
+- `departmentName` в `CitationRef`, `ContextListItem`, `NamedContextSummary`, `ActiveContextChip`: `z.string().max(200).optional()` (без `min(1)`, пустая строка допускается).
+- `NamedContextSummary.expired`: `z.boolean().optional()` (выровнено с `ActiveContextChip`, `ContextListItem` и `CitationRef`).
+- `IndexStatus`: строго `"queued" | "indexing" | "ready" | "failed"` (в `InternalContextSourceSummary.status` дополнительно `"deleted"`, соответствует `CHECK` в `001_context_schema.sql`; значения `"processing"` и `"error"` запрещены).
+- `InternalRerankerConfig.topN`: `min(1).max(50).default(25)`.
+- `InternalEmbeddingConfig.batchSize`: `min(1).max(512).default(64)`.
+- `QuotaExceededDetail.remaining`: `z.literal(0)`.

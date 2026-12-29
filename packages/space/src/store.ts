@@ -90,6 +90,11 @@ export function toSpaceId(ownerOrSpaceId: string): string {
   return `personal:${ownerOrSpaceId}`;
 }
 
+/** Creates a bounded `pg.Pool` with consistent sizing across Space / Worker stores. */
+export function createPgPool(url: string, max = 10): pg.Pool {
+  return new pg.Pool({ connectionString: url, max: Math.max(2, max) });
+}
+
 /** Catalog database: each operation is a transaction with `mb.tenant` and `mb.space`, which row-level security enforces on. */
 export class SpaceDb {
   readonly pool: pg.Pool;
@@ -124,6 +129,66 @@ export interface ObjectStoreOptions {
   readonly config: S3ClientConfig;
   /** Storage endpoint reachable by user devices, used for upload and download links. */
   readonly publicEndpoint?: string;
+  /** Optional pre-constructed S3 client (primarily for tests). */
+  readonly client?: S3Client;
+}
+
+export interface ObjectReadResult {
+  readonly bytes: Uint8Array;
+  readonly versionId: string;
+  readonly mediaType: string;
+  readonly size: number;
+}
+
+export interface StreamHashResult {
+  readonly size: number;
+  readonly sha256: string;
+  readonly versionId: string;
+  readonly mediaType: string;
+  readonly exceededMaxBytes?: boolean;
+}
+
+export interface ObjectRangeResult {
+  readonly bytes: Uint8Array;
+  readonly start: number;
+  readonly end: number;
+  readonly total: number;
+  readonly versionId: string;
+  readonly mediaType: string;
+}
+
+function parseContentRange(header: string | undefined, fallbackStart: number, byteLength: number): { start: number; end: number; total: number } {
+  if (header) {
+    const m = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(header.trim());
+    if (m) {
+      const start = Number(m[1]);
+      const end = Number(m[2]);
+      const total = m[3] === "*" ? end + 1 : Number(m[3]);
+      if (Number.isFinite(start) && Number.isFinite(end) && Number.isFinite(total)) {
+        return { start, end, total };
+      }
+    }
+    const unsat = /^bytes\s+\*\/(\d+)$/i.exec(header.trim());
+    if (unsat) {
+      return { start: fallbackStart, end: fallbackStart, total: Number(unsat[1]) };
+    }
+  }
+  return { start: fallbackStart, end: fallbackStart + Math.max(0, byteLength - 1), total: fallbackStart + byteLength };
+}
+
+function isS3NotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as {
+    readonly name?: string;
+    readonly Code?: string;
+    readonly code?: string;
+    readonly $metadata?: { readonly httpStatusCode?: number };
+  };
+  const names = [e.name, e.Code, e.code];
+  if (names.some((n) => n === "NoSuchKey" || n === "NotFound" || n === "NoSuchVersion")) {
+    return true;
+  }
+  return e.$metadata?.httpStatusCode === 404;
 }
 
 /** Space objects in the versioned bucket: `space/{tenant}/{owner}/{path}` (design, decision 10). */
@@ -133,8 +198,13 @@ export class ObjectStore {
   constructor(private readonly opts: ObjectStoreOptions) {
     // Default SDK checksums end up in presigned URLs and break device uploads: only compute when required.
     const base = { forcePathStyle: true, region: "us-east-1", requestChecksumCalculation: "WHEN_REQUIRED", responseChecksumValidation: "WHEN_REQUIRED" } as const;
-    this.s3 = new S3Client({ ...base, ...opts.config });
+    this.s3 = opts.client ?? new S3Client({ ...base, ...opts.config });
     this.signer = opts.publicEndpoint ? new S3Client({ ...base, ...opts.config, endpoint: opts.publicEndpoint }) : this.s3;
+  }
+
+  /** Underlying `S3Client` instance so co-located services (e.g. `S3BlobStore`) can share a single HTTP pool. */
+  get client(): S3Client {
+    return this.s3;
   }
 
   key(tenant: string, spaceIdOrOwner: string, path: string): string {
@@ -176,6 +246,33 @@ export class ObjectStore {
     return (await res.Body?.transformToByteArray()) ?? new Uint8Array();
   }
 
+  /**
+   * Single-request object read (`GetObjectCommand` without prior `HeadObjectCommand`).
+   * Returns `undefined` strictly on `NoSuchKey`/`NotFound`/`NoSuchVersion` or HTTP 404;
+   * propagates all other S3/network/5xx errors so callers (e.g. Temporal) retry cleanly.
+   */
+  async getOptional(key: string, versionId?: string): Promise<ObjectReadResult | undefined> {
+    try {
+      const res = await this.s3.send(
+        new GetObjectCommand({
+          Bucket: this.opts.bucket,
+          Key: key,
+          ...(versionId && versionId !== "null" ? { VersionId: versionId } : {}),
+        }),
+      );
+      const bytes = (await res.Body?.transformToByteArray()) ?? new Uint8Array();
+      return {
+        bytes,
+        versionId: res.VersionId ?? "null",
+        mediaType: res.ContentType ?? "application/octet-stream",
+        size: Number(res.ContentLength ?? bytes.byteLength),
+      };
+    } catch (err) {
+      if (isS3NotFoundError(err)) return undefined;
+      throw err;
+    }
+  }
+
   async head(key: string): Promise<{ size: number; versionId: string; mediaType: string } | undefined> {
     try {
       const h = await this.s3.send(new HeadObjectCommand({ Bucket: this.opts.bucket, Key: key }));
@@ -187,6 +284,120 @@ export class ObjectStore {
 
   async remove(key: string): Promise<void> {
     await this.s3.send(new DeleteObjectCommand({ Bucket: this.opts.bucket, Key: key }));
+  }
+
+  /** Removes a specific object version when rolling back an uncommitted upload on a versioned bucket. */
+  async removeVersion(key: string, versionId: string): Promise<void> {
+    await this.s3.send(
+      new DeleteObjectCommand({
+        Bucket: this.opts.bucket,
+        Key: key,
+        ...(versionId && versionId !== "null" ? { VersionId: versionId } : {}),
+      }),
+    );
+  }
+
+  /**
+   * Partial byte-range read via S3 `Range: bytes=start-end`.
+   * Returns `undefined` on 404/NoSuchKey, empty slice on 416 RangeNotSatisfiable, and propagates 5xx/network errors.
+   */
+  async getRange(key: string, start: number, end: number, versionId?: string): Promise<ObjectRangeResult | undefined> {
+    const safeStart = Math.max(0, Math.trunc(start));
+    const safeEnd = Math.max(safeStart, Math.trunc(end));
+    try {
+      const res = await this.s3.send(
+        new GetObjectCommand({
+          Bucket: this.opts.bucket,
+          Key: key,
+          Range: `bytes=${safeStart}-${safeEnd}`,
+          ...(versionId && versionId !== "null" ? { VersionId: versionId } : {}),
+        }),
+      );
+      const bytes = (await res.Body?.transformToByteArray()) ?? new Uint8Array();
+      const parsed = parseContentRange(res.ContentRange, safeStart, bytes.byteLength);
+      return {
+        bytes,
+        start: parsed.start,
+        end: parsed.end,
+        total: parsed.total,
+        versionId: res.VersionId ?? "null",
+        mediaType: res.ContentType ?? "application/octet-stream",
+      };
+    } catch (err) {
+      if (isS3NotFoundError(err)) return undefined;
+      const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
+      if (e?.$metadata?.httpStatusCode === 416 || e?.name === "InvalidRange" || e?.Code === "InvalidRange") {
+        return {
+          bytes: new Uint8Array(),
+          start: safeStart,
+          end: safeStart,
+          total: safeStart,
+          versionId: versionId ?? "null",
+          mediaType: "application/octet-stream",
+        };
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Streams an object directly through `crypto.createHash("sha256")` without buffering up to 100 MiB in RAM.
+   * Stops early if `maxBytes` is exceeded; returns `undefined` only on 404/NoSuchKey/NotFound/NoSuchVersion.
+   */
+  async getStreamAndHash(
+    key: string,
+    opts?: { readonly versionId?: string; readonly maxBytes?: number },
+  ): Promise<StreamHashResult | undefined> {
+    let res;
+    try {
+      res = await this.s3.send(
+        new GetObjectCommand({
+          Bucket: this.opts.bucket,
+          Key: key,
+          ...(opts?.versionId && opts.versionId !== "null" ? { VersionId: opts.versionId } : {}),
+        }),
+      );
+    } catch (err) {
+      if (isS3NotFoundError(err)) return undefined;
+      throw err;
+    }
+
+    const versionId = res.VersionId ?? "null";
+    const mediaType = res.ContentType ?? "application/octet-stream";
+    const maxBytes = opts?.maxBytes;
+    const hash = createHash("sha256");
+    let size = 0;
+
+    const body = res.Body as
+      | (AsyncIterable<Uint8Array | Buffer | string> & { destroy?: () => void })
+      | { transformToByteArray?: () => Promise<Uint8Array> }
+      | undefined;
+
+    if (body && Symbol.asyncIterator in body) {
+      for await (const rawChunk of body as AsyncIterable<Uint8Array | Buffer | string>) {
+        const chunk = typeof rawChunk === "string" ? Buffer.from(rawChunk) : rawChunk;
+        size += chunk.byteLength;
+        if (maxBytes !== undefined && size > maxBytes) {
+          (body as { destroy?: () => void }).destroy?.();
+          return { size, sha256: "", versionId, mediaType, exceededMaxBytes: true };
+        }
+        hash.update(chunk);
+      }
+    } else if (body && typeof (body as { transformToByteArray?: () => Promise<Uint8Array> }).transformToByteArray === "function") {
+      const bytes = await (body as { transformToByteArray: () => Promise<Uint8Array> }).transformToByteArray();
+      size = bytes.byteLength;
+      if (maxBytes !== undefined && size > maxBytes) {
+        return { size, sha256: "", versionId, mediaType, exceededMaxBytes: true };
+      }
+      hash.update(bytes);
+    }
+
+    return {
+      size,
+      sha256: hash.digest("hex"),
+      versionId,
+      mediaType,
+    };
   }
 
   /** Upload URL for this exact object; the signature covers the key, so another object cannot be written with it. */

@@ -242,6 +242,7 @@ describe("space: encoding=base64, expectedSha256 (409), индексация .do
     expect(stored?.bytes.equals(docxV1)).toBe(true);
 
     // Search index received plain text under file:docs/contract.docx (never .derived/*)
+    await app.drainSearchIndex();
     const idx1 = h.searchUpserts.at(-1);
     expect(idx1?.entityId).toBe("docs/contract.docx");
     expect(idx1?.body).toContain("первой версии договора Ромашка");
@@ -404,6 +405,7 @@ describe("space: encoding=base64, expectedSha256 (409), индексация .do
     const stored = h.objectsMap.get("space/acme/personal:user:42/artifacts/harness/run-1/q4-report.docx");
     expect(stored?.bytes.equals(docx)).toBe(true);
 
+    await app.drainSearchIndex();
     const lastIdx = h.searchUpserts.at(-1);
     expect(lastIdx?.entityId).toBe(card.path);
     expect(lastIdx?.body).toContain("Агентский отчёт по закупкам");

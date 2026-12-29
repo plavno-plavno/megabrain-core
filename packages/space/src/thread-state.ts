@@ -17,9 +17,16 @@ import {
  */
 export class PostgresThreadStateStore implements ThreadStatePort {
   readonly pool: pg.Pool;
+  private readonly ownsPool: boolean;
 
   constructor(urlOrPool: string | pg.Pool) {
-    this.pool = typeof urlOrPool === "string" ? new pg.Pool({ connectionString: urlOrPool, max: 10 }) : urlOrPool;
+    if (typeof urlOrPool === "string") {
+      this.pool = new pg.Pool({ connectionString: urlOrPool, max: 10 });
+      this.ownsPool = true;
+    } else {
+      this.pool = urlOrPool;
+      this.ownsPool = false;
+    }
   }
 
   private async asTenant<T>(tenant: string, fn: (q: pg.PoolClient) => Promise<T>): Promise<T> {
@@ -408,6 +415,8 @@ export class PostgresThreadStateStore implements ThreadStatePort {
   }
 
   async close(): Promise<void> {
-    await this.pool.end();
+    if (this.ownsPool) {
+      await this.pool.end();
+    }
   }
 }

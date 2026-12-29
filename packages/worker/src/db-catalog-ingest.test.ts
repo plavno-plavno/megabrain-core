@@ -140,4 +140,80 @@ describe("db-catalog-ingest (stage 4)", () => {
     });
     expect(afterDel.matches).toHaveLength(0);
   });
+
+  it("perf-commonize-stage-2 (2.4): deduplicates embeddings to T unique tables instead of T x S across S scopes", async () => {
+    const contextStore = new InMemoryContextStore();
+    const callMcpTool = vi.fn().mockResolvedValue({
+      tables: [
+        { schemaName: "public", tableName: "orders", description: "Orders table", columns: [{ name: "order_id", type: "bigint" }] },
+        { schemaName: "public", tableName: "invoices", description: "Invoices table", columns: [{ name: "invoice_id", type: "bigint" }] },
+        { schemaName: "public", tableName: "customers", description: "Customers table", columns: [{ name: "customer_id", type: "bigint" }] },
+      ],
+    });
+    const embedTexts = vi.fn(async (texts: readonly string[]) => ({
+      embeddings: texts.map((_, idx) => {
+        const v = [0, 0, 0, 0];
+        v[idx] = 1;
+        return v;
+      }),
+      model: "test-embed-v1",
+      dims: 4,
+      generation: 1,
+    }));
+
+    const synced = await syncDbCatalogForConnection(
+      {
+        contextStore,
+        fetchDatabases: async () => [
+          {
+            id: "erp_pg",
+            connectionId: "mcp:erp_pg",
+            title: "ERP Postgres",
+            engine: "postgres",
+            status: "open",
+            tablesTool: "erp_pg_tables",
+            sqlTool: "erp_pg_sql",
+            spaceIds: ["spc_1", "spc_2", "spc_3", "spc_4"],
+          },
+        ],
+        callMcpTool,
+        embedTexts,
+      },
+      { tenant: "acme", connectionId: "mcp:erp_pg", action: "upserted" },
+    );
+
+    expect(synced).toEqual({
+      status: "synced",
+      connectionId: "mcp:erp_pg",
+      tableCount: 3,
+      scopes: ["shared:spc_1", "shared:spc_2", "shared:spc_3", "shared:spc_4"],
+    });
+    // Strictly T=3 embeddings computed once (NOT T*S = 12)
+    expect(embedTexts).toHaveBeenCalledTimes(1);
+    expect(embedTexts.mock.calls[0]?.[0]).toHaveLength(3);
+
+    // Every scope receives searchable catalog entries & chunks
+    for (const spc of ["shared:spc_1", "shared:spc_2", "shared:spc_3", "shared:spc_4"]) {
+      const plan = buildEffectiveContextPlan({ tenant: "acme", userId: "user:1", spaceId: spc });
+      const cat = await contextStore.searchDbCatalog("acme", {
+        plan,
+        allowedConnections: ["mcp:erp_pg"],
+        query: "invoices",
+      });
+      expect(cat.matches).toHaveLength(1);
+      expect(cat.matches[0]?.tableName).toBe("invoices");
+
+      const search = await contextStore.search({
+        plan,
+        query: "invoices",
+        queryEmbedding: [0, 1, 0, 0],
+        allowedConnections: ["mcp:erp_pg"],
+        limit: 5,
+        mode: "tool",
+      });
+      expect(search.hits.length).toBeGreaterThanOrEqual(1);
+      expect(search.hits[0]?.modality).toBe("db_catalog");
+      expect(search.hits[0]?.anchor).toEqual({ kind: "db", connectionId: "mcp:erp_pg", table: "invoices" });
+    }
+  });
 });

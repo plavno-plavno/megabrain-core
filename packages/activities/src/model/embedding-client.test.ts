@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { MockActivityEnvironment } from "@temporalio/testing";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { InternalEmbeddingConfig } from "@megabrain/contracts/cortex";
 import { MemorySecretReader } from "../secrets/vault.js";
@@ -170,5 +171,58 @@ describe("EmbeddingClient (space-context-stage-1, Task 3.3)", () => {
     });
 
     await expect(client.embedBatch(["mismatch"])).rejects.toThrow(EmbeddingError);
+  });
+
+  it("emits Temporal heartbeat({ done, total }) after each batch in embedTexts and works safely outside Temporal context", async () => {
+    received.length = 0;
+    dimsToReturn = 128;
+    const client = new EmbeddingClient({
+      getConfig: async () => ({
+        enabled: true,
+        baseUrl,
+        model: "bge-m3",
+        dimensions: 128,
+        generation: 4,
+        batchSize: 2,
+        secretRef: null,
+      }),
+      secrets: new MemorySecretReader({}),
+    });
+
+    const inputs = ["a", "bb", "ccc", "dddd", "eeeee"];
+    const activities = createEmbedActivities(client);
+
+    // 1. Inside Temporal MockActivityEnvironment: 5 texts / batchSize 2 => 3 heartbeats
+    const env = new MockActivityEnvironment({ attempt: 1 });
+    const heartbeats: unknown[] = [];
+    env.on("heartbeat", (details: unknown) => {
+      heartbeats.push(details);
+    });
+    const out = await env.run(activities.embedTexts, { texts: inputs });
+    expect(out.enabled).toBe(true);
+    expect(out.dimensions).toBe(128);
+    expect(out.generation).toBe(4);
+    expect(out.embeddings).toHaveLength(5);
+    expect(heartbeats).toEqual([
+      { done: 2, total: 5 },
+      { done: 4, total: 5 },
+      { done: 5, total: 5 },
+    ]);
+
+    // 2. Order & dimensions match direct embedBatch call outside Temporal context
+    const directProgress: Array<{ done: number; total: number }> = [];
+    const direct = await client.embedBatch(inputs, {
+      onBatchComplete: (p) => directProgress.push(p),
+    });
+    expect(direct?.embeddings).toEqual(out.embeddings);
+    expect(directProgress).toEqual([
+      { done: 2, total: 5 },
+      { done: 4, total: 5 },
+      { done: 5, total: 5 },
+    ]);
+
+    // 3. Direct call to activities.embedTexts outside Temporal context succeeds cleanly
+    const noCtxOut = await activities.embedTexts({ texts: inputs });
+    expect(noCtxOut.embeddings).toEqual(out.embeddings);
   });
 });

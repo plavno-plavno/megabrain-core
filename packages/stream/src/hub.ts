@@ -1,12 +1,14 @@
 import type { Redis } from "ioredis";
 import type { StreamEvent } from "@megabrain/contracts";
-import { compareCursor, type RedisStreamPort } from "./redis-stream.js";
+import { parseCursor, type RedisStreamPort } from "./redis-stream.js";
 
 export type StreamListener = (event: StreamEvent) => void;
 
 interface Subscription {
   readonly key: string;
   cursor: string;
+  ms: number;
+  seq: number;
   readonly listener: StreamListener;
 }
 
@@ -14,12 +16,12 @@ export type SubscribeResult = { readonly stale: true } | { readonly stale: false
 
 /**
  * Gateway stream subscriptions (design decision 3). All streams on a gateway instance are read via a single
- * blocking `XREAD` on a dedicated connection; events are fanned out to subscribers, one per connected device.
+ * blocking `XREAD` on a dedicated connection; events are fanned out to subscribers in `O(1)` by `streamKey`.
  */
 export class StreamHub {
-  private readonly subs = new Map<number, Subscription>();
+  private readonly byKey = new Map<string, Set<Subscription>>();
+  private totalSubs = 0;
   private readonly reader: Redis;
-  private nextId = 1;
   private running = true;
   private loop: Promise<void>;
 
@@ -44,9 +46,31 @@ export class StreamHub {
       position = r.cursor;
     }
     if (position === "0-0") position = (await this.port.lastCursor(streamKey)) ?? "0-0";
-    const id = this.nextId++;
-    this.subs.set(id, { key: streamKey, cursor: position, listener });
-    return { stale: false, unsubscribe: () => void this.subs.delete(id) };
+    const [ms, seq] = parseCursor(position);
+    const sub: Subscription = { key: streamKey, cursor: position, ms, seq, listener };
+    let bucket = this.byKey.get(streamKey);
+    if (!bucket) {
+      bucket = new Set<Subscription>();
+      this.byKey.set(streamKey, bucket);
+    }
+    bucket.add(sub);
+    this.totalSubs += 1;
+
+    let active = true;
+    return {
+      stale: false,
+      unsubscribe: () => {
+        if (!active) return;
+        active = false;
+        const currentBucket = this.byKey.get(streamKey);
+        if (currentBucket && currentBucket.delete(sub)) {
+          this.totalSubs -= 1;
+          if (currentBucket.size === 0) {
+            this.byKey.delete(streamKey);
+          }
+        }
+      },
+    };
   }
 
   /** Cursor of the latest stream event. */
@@ -55,22 +79,43 @@ export class StreamHub {
   }
 
   get size(): number {
-    return this.subs.size;
+    return this.totalSubs;
+  }
+
+  /** Number of distinct `streamKey` buckets currently indexed by the hub. */
+  get streamCount(): number {
+    return this.byKey.size;
   }
 
   private async run(): Promise<void> {
+    const prefixLen = this.port.key("").length;
     while (this.running) {
-      // For each stream, read from the lowest cursor among its subscribers.
-      const byKey = new Map<string, string>();
-      for (const s of this.subs.values()) {
-        const cur = byKey.get(s.key);
-        if (cur === undefined || compareCursor(s.cursor, cur) < 0) byKey.set(s.key, s.cursor);
-      }
-      if (byKey.size === 0) {
+      if (this.byKey.size === 0) {
         await new Promise((r) => setTimeout(r, 50));
         continue;
       }
-      const keys = [...byKey.keys()];
+      // For each stream bucket, pick the lowest `[ms, seq]` cursor among its subscribers.
+      const redisKeys: string[] = [];
+      const cursors: string[] = [];
+      for (const [streamKey, bucket] of this.byKey.entries()) {
+        if (bucket.size === 0) continue;
+        let minCursor = "";
+        let minMs = Number.POSITIVE_INFINITY;
+        let minSeq = Number.POSITIVE_INFINITY;
+        for (const s of bucket) {
+          if (s.ms < minMs || (s.ms === minMs && s.seq < minSeq)) {
+            minMs = s.ms;
+            minSeq = s.seq;
+            minCursor = s.cursor;
+          }
+        }
+        redisKeys.push(this.port.key(streamKey));
+        cursors.push(minCursor);
+      }
+      if (redisKeys.length === 0) {
+        await new Promise((r) => setTimeout(r, 50));
+        continue;
+      }
       let res: [string, [string, string[]][]][] | null;
       try {
         res = (await this.reader.xread(
@@ -79,8 +124,8 @@ export class StreamHub {
           "BLOCK",
           this.blockMs,
           "STREAMS",
-          ...keys.map((k) => this.port.key(k)),
-          ...keys.map((k) => byKey.get(k) as string),
+          ...redisKeys,
+          ...cursors,
         )) as [string, [string, string[]][]][] | null;
       } catch (e) {
         if (!this.running) return;
@@ -90,14 +135,20 @@ export class StreamHub {
       }
       if (!res) continue;
       for (const [redisKey, items] of res) {
-        const streamKey = redisKey.slice(this.port.key("").length);
+        const streamKey = redisKey.slice(prefixLen);
+        const bucket = this.byKey.get(streamKey);
+        if (!bucket || bucket.size === 0) continue;
         for (const [cursor, fields] of items) {
-          const raw = fields[fields.indexOf("e") + 1];
+          const idx = fields.indexOf("e");
+          const raw = idx >= 0 ? fields[idx + 1] : undefined;
           if (raw === undefined) continue;
+          const [ms, seq] = parseCursor(cursor);
           const event = { ...(JSON.parse(raw) as StreamEvent), cursor };
-          for (const s of this.subs.values()) {
-            if (s.key !== streamKey || compareCursor(cursor, s.cursor) <= 0) continue;
+          for (const s of bucket) {
+            if (ms < s.ms || (ms === s.ms && seq <= s.seq)) continue;
             s.cursor = cursor;
+            s.ms = ms;
+            s.seq = seq;
             s.listener(event);
           }
         }

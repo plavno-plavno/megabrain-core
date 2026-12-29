@@ -1,6 +1,16 @@
 /** StreamPort: client-facing conversation stream backed by Redis Streams (design decision 3). */
 export const PACKAGE_NAME = "@megabrain/stream";
-export { compareCursor, isCursor, RedisStreamPort, type ReadResult, type StreamPortOptions, type StreamRecord } from "./redis-stream.js";
+export {
+  compareCursor,
+  compareParsedCursor,
+  isCursor,
+  parseCursor,
+  RedisStreamPort,
+  type ParsedCursor,
+  type ReadResult,
+  type StreamPortOptions,
+  type StreamRecord,
+} from "./redis-stream.js";
 export { StreamHub, type StreamListener, type SubscribeResult } from "./hub.js";
 export { PresenceRegistry, SpacePresenceRegistry, type DevicePresence, type SpaceMemberPresence } from "./presence.js";
 export {

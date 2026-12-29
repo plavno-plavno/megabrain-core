@@ -2,8 +2,8 @@
  * Long-lived shared space thread workflow (collaborative-spaces).
  *
  * Identifier: `thread/{tenant}/{spaceId}/{threadId}`.
- * Messages without `@agent` are saved to history and published to the thread stream without calling an LLM.
- * Mentioning `@agent` authorizes and starts a child `AgentWorkflow` on the farm queue streaming to the thread.
+ * Ordinary messages publish immediately. A later quiet gap can trigger a read-only orchestrator review.
+ * Each selected agent starts an independently authorized farm run streaming to the thread.
  */
 import {
   ActivityFailure,
@@ -24,8 +24,10 @@ import {
 } from "@temporalio/workflow";
 import { defineSearchAttributeKey, SearchAttributeType } from "@temporalio/common";
 import { withAttachments, type AuthorAttribution, type QuotaExceededDetail, type ShownMessage } from "@megabrain/contracts";
+import type { ThreadDecision, ThreadReview } from "@megabrain/contracts";
+import { IDLE_MS, INITIATIVE_PREFIX, reviewWindow, schedule, type Participation } from "./participation.js";
 import { QUEUE_ACTIVITY_OPTIONS, toolTaskQueue } from "../agent/dispatch.js";
-import { cancelSignal, taskResultSignal, wakeSignal, type TaskResult } from "../agent/messages.js";
+import { cancelSignal, taskResultSignal, userMessageSignal, wakeSignal, type TaskResult } from "../agent/messages.js";
 import type { StreamPublish } from "../agent/types.js";
 import type { SummarizeThreadInput, ThreadSummaryMessagePayload } from "../context/summarize-thread-workflow.js";
 
@@ -44,6 +46,7 @@ export interface ActiveSpaceRun {
   readonly agentId: string;
   readonly agentVersion: number;
   readonly agentTitle: string;
+  readonly taskTitle?: string;
   othersJoinedTurn: boolean;
 }
 
@@ -58,6 +61,7 @@ export interface SpaceThreadCarried {
   readonly activeRuns: readonly ActiveSpaceRun[];
   readonly archived?: boolean;
   readonly lastSummarizedSeq?: number;
+  readonly participation?: Participation;
 }
 
 export interface SpaceThreadInput {
@@ -98,6 +102,10 @@ export interface SpaceThreadActivities {
     taskTitle?: string;
     attachments?: readonly string[];
     clientMessageId: string;
+    parallel?: boolean;
+    autoTeam?: boolean;
+    teamParentRunId?: string;
+    verificationOnly?: boolean;
   }): Promise<{ runId: string; agentId: string; agentVersion: number; agentTitle: string }>;
   publishStream(input: StreamPublish): Promise<void>;
   storeTranscript(input: { runId: string; messages: readonly ShownMessage[] }): Promise<string>;
@@ -105,6 +113,7 @@ export interface SpaceThreadActivities {
   scheduleThreadSummary?(input: SummarizeThreadInput): Promise<void>;
 }
 
+export const teamMemberSignal = defineSignal<[ActiveSpaceRun]>("spaceTeamMember");
 export const threadMessageSignal = defineSignal<[ThreadMessageInput]>("threadMessage");
 export const threadSnapshotQuery = defineQuery<SpaceThreadSnapshot>("threadSnapshot");
 
@@ -132,6 +141,13 @@ const summaryScheduler = proxyActivities<ThreadSummarySchedulerActivity>({
   startToCloseTimeout: "30 seconds",
   retry: { maximumAttempts: 1 },
   taskQueue: toolTaskQueue("system"),
+});
+
+const reviewer = proxyActivities<{ reviewThreadParticipation(input: ThreadReview): Promise<ThreadDecision> }>({
+  scheduleToCloseTimeout: "90 seconds",
+  startToCloseTimeout: "75 seconds",
+  retry: { maximumAttempts: 1 },
+  taskQueue: toolTaskQueue("llm"),
 });
 
 function extractSpaceQuotaExceeded(e: unknown): QuotaExceededDetail | undefined {
@@ -270,6 +286,10 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
     queue.push(m);
   });
 
+  setHandler(teamMemberSignal, (run) => {
+    if (!archived && !cancelled) activeRuns.set(run.runId, run);
+  });
+
   setHandler(taskResultSignal, (r) => {
     results.push(r);
   });
@@ -301,6 +321,48 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
   let nextSeq = c?.nextSeq ?? messages.length;
   let lastSummarizedSeq = c?.lastSummarizedSeq ?? 0;
   const threadSummaryEnabled = patched(THREAD_SUMMARY_PATCH);
+  const participation: Participation = { ...c?.participation };
+  type Pending = NonNullable<Participation["pending"]>;
+  const review: { running?: boolean; done?: { plan: Pending; verdict: ThreadDecision } } = {};
+
+  function startReview(plan: Pending) {
+    const window = reviewWindow(participation, messages, Date.now());
+    review.running = true;
+    participation.lastReview = Date.now();
+    // Don't block the thread on inference. A new message replaces the exact plan
+    // we captured here, so even a late result with the same text is discarded.
+    void reviewer.reviewThreadParticipation({
+      tenant: input.tenant, spaceId: input.spaceId, threadId: input.threadId,
+      userId: plan.userId, stage: plan.stage, ...window,
+    }).catch((): ThreadDecision => ({ action: "silent" })).then(verdict => {
+      review.running = false;
+      review.done = { plan, verdict };
+    });
+  }
+
+  async function finishReview() {
+    const { plan, verdict } = review.done!;
+    delete review.done;
+    if (participation.pending !== plan || activeRuns.size || queue.length || results.length || archived || cancelled !== undefined) return;
+    delete participation.pending;
+    if (plan.stage === "pause" && verdict.action === "wait") {
+      participation.pending = { stage: "idle", userId: plan.userId, at: Date.parse(updatedAt) + IDLE_MS };
+      return;
+    }
+    if (!("text" in verdict) || (plan.stage === "idle") !== (verdict.action === "remind")) return;
+    const seq = ++nextSeq;
+    const id = INITIATIVE_PREFIX + input.threadId.slice(0, 160) + "/" + seq;
+    const now = Date.now();
+    participation.lastPost = now;
+    participation.lastPostSeq = seq;
+    updatedAt = new Date(now).toISOString();
+    const author = { kind: "agent" as const, id: "harness", name: "Оркестратор", agentVersion: verdict.version };
+    const entry = { author, spaceId: input.spaceId, threadId: input.threadId, text: verdict.text, seq, ts: updatedAt };
+    messages.push({ role: "assistant", id, ...entry });
+    await activities.publishStream({ streamKey: workflowId,
+      events: [{ type: "assistant.message", responseId: id, ...entry }],
+      threadMeta: { tenant: input.tenant, title: input.title } });
+  }
 
   const maybeScheduleSummary = async (minNewMessages: number): Promise<void> => {
     if (!threadSummaryEnabled) return;
@@ -348,16 +410,23 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
   };
 
   for (;;) {
-    const hasPendingWork = () => queue.length > 0 || results.length > 0 || cancelled !== undefined || needsContinueAsNew();
-    if (threadSummaryEnabled && activeRuns.size === 0 && nextSeq - lastSummarizedSeq >= THREAD_SUMMARY_IDLE_THRESHOLD) {
-      const woke = await condition(hasPendingWork, THREAD_SUMMARY_IDLE_MS);
-      if (!woke && !hasPendingWork()) {
-        await maybeScheduleSummary(THREAD_SUMMARY_IDLE_THRESHOLD);
+    const hasPendingWork = () => queue.length > 0 || results.length > 0 || cancelled !== undefined || needsContinueAsNew() || !!review.done;
+    const plan = !activeRuns.size && !review.running && !archived ? participation.pending : undefined;
+    const summarize = threadSummaryEnabled && !activeRuns.size && nextSeq - lastSummarizedSeq >= THREAD_SUMMARY_IDLE_THRESHOLD;
+    if (plan || summarize) {
+      // Preserve the old summary timer on histories with no participation state.
+      const summaryDelay = summarize ? participation.lastReview || plan
+        ? Math.max(1, Date.parse(updatedAt) + THREAD_SUMMARY_IDLE_MS - Date.now()) : THREAD_SUMMARY_IDLE_MS : Infinity;
+      const reviewDelay = plan ? Math.max(1, plan.at - Date.now()) : Infinity;
+      if (!await condition(hasPendingWork, Math.min(summaryDelay, reviewDelay)) && !hasPendingWork()) {
+        if (plan && !activeRuns.size && reviewDelay <= summaryDelay) startReview(plan);
+        else if (summarize && !activeRuns.size) await maybeScheduleSummary(THREAD_SUMMARY_IDLE_THRESHOLD);
         continue;
       }
     } else {
       await condition(hasPendingWork);
     }
+    if (review.done) await finishReview();
 
     while (queue.length > 0) {
       const msg = queue.shift() as ThreadMessageInput;
@@ -409,9 +478,55 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
         },
       });
 
-      const agentMention = msg.mentions?.find((m) => m.startsWith("agent:"));
-      if (agentMention) {
-        const agentId = agentMention.slice("agent:".length);
+      if (patched("space-participation-v1")) {
+        const command = !msg.attachments?.length && !msg.mentions?.length && msg.text.trim().toLowerCase();
+        if (command === "/quiet" || command === "/participate") {
+          participation.muted = command === "/quiet";
+          participation.sinceSeq = seq;
+          delete participation.pending;
+          continue;
+        }
+        schedule(participation, messages, msg.userId, Date.now());
+      }
+
+      const follow = msg.mentions?.find((m) => m.startsWith("team:follow:"));
+      if (follow && patched("space-run-follow-v1")) {
+        // Never resolve a client-provided ID as a workflow until both thread and initiator match.
+        const target = activeRuns.get(follow.slice("team:follow:".length));
+        if (target && target.userId === msg.userId && target.agentId !== "harness" &&
+            !msg.attachments?.length && !results.some(r => r.taskId === target.runId)) {
+          try {
+            await getExternalWorkflowHandle(target.runId).signal(userMessageSignal, {
+              clientMessageId: msg.clientMessageId, text: "Уточнение автора задачи: " + msg.text,
+            });
+            continue;
+          } catch (e) {
+            if (isCancellation(e)) throw e;
+          }
+        }
+        delete participation.pending;
+        const text = "Уточнение не доставлено. Проверьте, что ваша задача ещё выполняется.";
+        const id = msg.clientMessageId.slice(0, 180) + "#undelivered";
+        const author = { kind: "agent" as const, id: "harness", name: "Оркестратор" };
+        const seq = ++nextSeq;
+        const ts = new Date(Date.now()).toISOString();
+        const entry = { spaceId: input.spaceId, threadId: input.threadId, author, text, seq, ts };
+        messages.push({ role: "assistant", id, ...entry });
+        await activities.publishStream({ streamKey: workflowId,
+          events: [{ type: "assistant.message", responseId: id, ...entry }],
+          threadMeta: { tenant: input.tenant, title: input.title } });
+        continue;
+      }
+      const requested = [...new Set((msg.mentions ?? [])
+        .filter((m) => m.startsWith("agent:") && m.length > 6)
+        .map((m) => m.slice(6)))];
+      // Old histories dispatched only the first mention. User mentions never start a run.
+      const teamEnabled = (requested.length > 1 || msg.mentions?.includes("team:auto")) && patched("space-agent-teams-v1");
+      const autoTeam = teamEnabled && msg.mentions?.includes("team:auto") && requested.length === 1 && requested[0] === "harness";
+      const agents = teamEnabled ? requested : requested.slice(0, 1);
+      if (!agents.length) continue;
+      const prompt = formatThreadPrompt(messages, msg);
+      const launches = await Promise.all(agents.map(async (agentId) => {
         try {
           const started = await activities.dispatchSpaceAgentRun({
             tenant: input.tenant,
@@ -420,9 +535,11 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
             threadWorkflowId: workflowId,
             userId: msg.userId,
             agentId,
-            prompt: formatThreadPrompt(messages, msg),
+            prompt,
             taskTitle: msg.text.trim() || (msg.attachments?.length ? msg.attachments.join(", ") : agentId),
             ...(msg.attachments?.length ? { attachments: msg.attachments } : {}),
+            ...(agents.length > 1 ? { parallel: true } : {}),
+            ...(autoTeam ? { autoTeam: true } : {}),
             clientMessageId: msg.clientMessageId,
           });
           activeRuns.set(started.runId, {
@@ -431,10 +548,20 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
             agentId: started.agentId,
             agentVersion: started.agentVersion,
             agentTitle: started.agentTitle,
+            taskTitle: msg.text.trim().slice(0, 120),
             othersJoinedTurn: false,
           });
         } catch (e) {
           if (isCancellation(e)) throw e;
+          return { agentId, error: e };
+        }
+      }));
+      // Publish failures in selection order, keeping a distinct message ID for each denial.
+      for (const failure of launches) {
+        if (failure) {
+          if (!activeRuns.size) delete participation.pending;
+          const { agentId, error: e } = failure;
+          const suffix = agents.length > 1 ? ":" + agents.indexOf(agentId) : "";
           const qe = extractSpaceQuotaExceeded(e);
           if (qe && patched(TOKEN_QUOTAS_PATCH)) {
             await activities.publishStream({
@@ -458,7 +585,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
           updatedAt = errTs;
           messages.push({
             role: "assistant",
-            id: `${msg.clientMessageId}#err`,
+            id: `${msg.clientMessageId.slice(0, 180)}#err${suffix}`,
             text: errText,
             spaceId: input.spaceId,
             threadId: input.threadId,
@@ -471,7 +598,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
             events: [
               {
                 type: "assistant.message",
-                responseId: `${workflowId}#err:${msg.clientMessageId}`,
+                responseId: `${workflowId}#err:${msg.clientMessageId}`.slice(0, 190) + suffix,
                 spaceId: input.spaceId,
                 threadId: input.threadId,
                 author: errAuthor,
@@ -493,11 +620,12 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
       const r = results.shift() as TaskResult;
       const runInfo = activeRuns.get(r.taskId);
       activeRuns.delete(r.taskId);
+      if (!runInfo || r.status !== "completed") delete participation.pending;
 
       const author: AuthorAttribution = {
         kind: "agent",
         id: r.agentId,
-        name: runInfo?.agentTitle ?? r.agentId,
+        name: runInfo?.agentTitle ?? r.agentTitle ?? r.agentId,
         ...(runInfo ? { agentVersion: runInfo.agentVersion } : {}),
       };
       const text =
@@ -520,6 +648,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
           ts,
           seq,
         });
+        if (participation.pending) schedule(participation, messages, participation.pending.userId, Date.now());
         await activities.publishStream({
           streamKey: workflowId,
           events: [
@@ -587,6 +716,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
         seenMessageIds: [...seenMessageIds].slice(-500),
         activeRuns: [...activeRuns.values()],
         archived,
+        ...(Object.keys(participation).length ? { participation } : {}),
         ...(lastSummarizedSeq > 0 ? { lastSummarizedSeq } : {}),
       };
       const next = makeContinueAsNewFunc<typeof spaceThreadWorkflow>(

@@ -44,6 +44,17 @@ describe("client-gateway: Потоковый ответ", () => {
 });
 
 describe("agent-workflow: Ход диалога", () => {
+  it("preserves a truncated plan's stop reason and usage without decoding or retrying partial JSON", async () => {
+    const fake = new FakeLanguageModel([{ text: ['{"assignments":'], finishReason: "length" }]);
+    const result = await new AiSdkModelPort(() => fake).call({
+      model: { provider: "fake", id: "x" }, messages: [{ role: "user", content: "plan" }],
+      responseSchema: { type: "object" }, tools: [],
+    });
+    expect(result.finishReason).toBe("length");
+    expect(result.usage.totalTokens).toBe(15);
+    expect(result.object).toBeUndefined();
+  });
+
   it("вызов инструмента возвращается с платформенным ключом, а провайдеру передаётся допустимое имя", async () => {
     const key = "mcp:erp/stock.get";
     const names = new ToolNameMap([key]);

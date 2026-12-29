@@ -1243,4 +1243,487 @@ describe("context-store unit", () => {
     expect(diskannQueries.some((q) => q.includes("CREATE EXTENSION IF NOT EXISTS vectorscale"))).toBe(true);
     expect(diskannQueries.some((q) => q.includes("USING diskann"))).toBe(true);
   });
+
+  it("validates 005_performance_indexes.sql DDL invariants (new indexes, duplicate drops, 0 cross-schema FKs)", () => {
+    const sqlPath = fileURLToPath(new URL("./migrations/context/005_performance_indexes.sql", import.meta.url));
+    const sql = readFileSync(sqlPath, "utf8");
+    expect(sql).toMatch(
+      /CREATE INDEX IF NOT EXISTS idx_context_snapshots_members_gin\s+ON mb_context\.context_snapshots USING GIN \(members_json\)/i,
+    );
+    expect(sql).toMatch(
+      /CREATE INDEX IF NOT EXISTS idx_chunks_conn_id\s+ON mb_context\.context_chunks \(tenant, split_part\(source_id, '\/', 1\)\)\s+WHERE source_kind = 'connection'/i,
+    );
+    expect(sql).toMatch(
+      /CREATE INDEX IF NOT EXISTS idx_indexed_sources_conn_id\s+ON mb_context\.indexed_sources \(tenant, split_part\(source_id, '\/', 1\)\)\s+WHERE source_kind = 'connection'/i,
+    );
+    expect(sql).toMatch(/DROP INDEX IF EXISTS mb_context\.idx_dataset_rows_dataset;/i);
+    expect(sql).toMatch(/DROP INDEX IF EXISTS mb_context\.idx_db_catalog_conn;/i);
+    expect(sql).not.toMatch(/REFERENCES\s+public\./i);
+  });
+
+  it("excludes body ILIKE from primary FTS SQL and skips fallback when FTS hits >= limit", async () => {
+    const { ContextDb, PostgresContextStore } = await import("./context-store.js");
+    const recorded: { sql: string; params: unknown[] | undefined }[] = [];
+    const makeRow = (id: number, title: string, body: string) => ({
+      id: String(id),
+      scope: "shared:spc_1",
+      origin_thread_id: null,
+      source_kind: "file",
+      source_id: `docs/f${id}.md`,
+      version_id: "v1",
+      chunk_index: 0,
+      parent_id: "p1",
+      modality: "text",
+      title,
+      section_path: "",
+      body,
+      anchor: { kind: "doc" },
+      verified: false,
+      sensitivity: "internal",
+      expires_at: null,
+      fts_score: 1.5,
+    });
+    const fakeClient = {
+      async query(sql: string, params?: unknown[]) {
+        recorded.push({ sql, params });
+        if (sql.includes("FROM mb_context.context_index_state")) {
+          return { rows: [{ active_generation: 0, active_dims: null, active_model: null, building_generation: null }] };
+        }
+        if (sql.includes("FROM mb_context.context_shares")) {
+          return { rows: [] };
+        }
+        if (sql.includes("FROM mb_context.context_chunks") && sql.includes("fts_score")) {
+          return {
+            rows: [
+              makeRow(1, "Doc 1", "contract terms alpha"),
+              makeRow(2, "Doc 2", "contract terms beta"),
+            ],
+          };
+        }
+        return { rows: [] };
+      },
+      release() {},
+    };
+    const fakePool = {
+      async connect() {
+        return fakeClient;
+      },
+      async end() {},
+    };
+    const db = new ContextDb({ writePool: fakePool as never, readPool: fakePool as never });
+    const store = new PostgresContextStore(db);
+    const plan = buildEffectiveContextPlan({
+      tenant: "acme",
+      userId: "user:1",
+      spaceId: "shared:spc_1",
+      excludeConfidential: true,
+    });
+
+    const res = await store.search({ plan, query: "contract terms", limit: 2, mode: "tool" });
+    expect(res.hits).toHaveLength(2);
+    const chunkQueries = recorded.filter((q) => q.sql.includes("FROM mb_context.context_chunks"));
+    expect(chunkQueries).toHaveLength(1);
+    expect(chunkQueries[0]!.sql).not.toMatch(/body\s+ILIKE/i);
+  });
+
+  it("runs bounded body ILIKE fallback with tenant/scope/is_current/excludeConfidential/dedup only when FTS hits < limit (native and grant paths)", async () => {
+    const { ContextDb, PostgresContextStore } = await import("./context-store.js");
+    const recorded: { sql: string; params: unknown[] | undefined }[] = [];
+    const makeRow = (id: number, title: string, body: string, extra?: Record<string, unknown>) => ({
+      id: String(id),
+      scope: "shared:spc_1",
+      origin_thread_id: null,
+      source_kind: "file",
+      source_id: `docs/f${id}.md`,
+      version_id: "v1",
+      chunk_index: 0,
+      parent_id: "p1",
+      modality: "text",
+      title,
+      section_path: "",
+      body,
+      anchor: { kind: "doc" },
+      verified: false,
+      sensitivity: "internal",
+      expires_at: null,
+      ...extra,
+    });
+    const fakeClient = {
+      async query(sql: string, params?: unknown[]) {
+        recorded.push({ sql, params });
+        if (sql.includes("FROM mb_context.context_index_state")) {
+          return { rows: [{ active_generation: 0, active_dims: null, active_model: null, building_generation: null }] };
+        }
+        if (sql.includes("FROM mb_context.context_shares")) {
+          return { rows: [] };
+        }
+        if (sql.includes("FROM mb_context.contexts")) {
+          return { rows: [{ id: "ctx_1", scope_id: "shared:spc_1" }] };
+        }
+        if (sql.includes("mb_context.context_members")) {
+          return { rows: [{ root_context_id: "ctx_1", share_id: null, ref_type: "file", ref_scope: "shared:spc_1", ref_id: "docs/f10.md", pinned_version: null }] };
+        }
+        if (sql.includes("FROM mb_context.context_chunks") && sql.includes("fts_score")) {
+          if (sql.includes("jsonb_to_recordset")) {
+            return { rows: [makeRow(10, "Grant FTS", "SKU-9988", { fts_score: 1.0, grant_context_id: "ctx_1", grant_share_id: null })] };
+          }
+          return { rows: [makeRow(1, "Native FTS", "SKU-9988", { fts_score: 1.0 })] };
+        }
+        if (sql.includes("FROM mb_context.context_chunks") && sql.includes("body ILIKE")) {
+          if (sql.includes("jsonb_to_recordset")) {
+            return {
+              rows: [
+                makeRow(10, "Grant FTS dup", "SKU-9988", { grant_context_id: "ctx_1", grant_share_id: null }),
+                makeRow(11, "Grant Fallback", "exact SKU-9988 match", { grant_context_id: "ctx_1", grant_share_id: null }),
+              ],
+            };
+          }
+          return {
+            rows: [
+              makeRow(1, "Native FTS dup", "SKU-9988"),
+              makeRow(2, "Native Fallback", "exact SKU-9988 match"),
+            ],
+          };
+        }
+        return { rows: [] };
+      },
+      release() {},
+    };
+    const fakePool = {
+      async connect() {
+        return fakeClient;
+      },
+      async end() {},
+    };
+    const db = new ContextDb({ writePool: fakePool as never, readPool: fakePool as never });
+    const store = new PostgresContextStore(db);
+
+    // 1. Native path: limit 3, primary FTS returns 1 hit -> fallback runs with LIMIT 2 and excludes [1]
+    const nativePlan = buildEffectiveContextPlan({
+      tenant: "acme",
+      userId: "user:1",
+      spaceId: "shared:spc_1",
+      excludeConfidential: true,
+    });
+    const nativeRes = await store.search({ plan: nativePlan, query: "SKU-9988", limit: 3, mode: "tool" });
+    expect(nativeRes.hits.map((h) => h.chunkId)).toEqual([1, 2]);
+    const nativeChunkQueries = recorded.filter((q) => q.sql.includes("FROM mb_context.context_chunks"));
+    expect(nativeChunkQueries).toHaveLength(2);
+    expect(nativeChunkQueries[0]!.sql).not.toMatch(/body\s+ILIKE/i);
+    expect(nativeChunkQueries[1]!.sql).toMatch(/body\s+ILIKE/i);
+    expect(nativeChunkQueries[1]!.sql).toContain("is_current = true");
+    expect(nativeChunkQueries[1]!.sql).toContain("sensitivity <> 'confidential'");
+    expect(nativeChunkQueries[1]!.sql).toContain("id <> ALL($8::bigint[])");
+    expect(nativeChunkQueries[1]!.params?.[6]).toBe(true); // excludeConfidential
+    expect(nativeChunkQueries[1]!.params?.[7]).toEqual([1]); // excluded already-found IDs
+    expect(nativeChunkQueries[1]!.params?.[8]).toBe(2); // remaining = 3 - 1
+
+    // 2. Grant path (contextIds filter): limit 3, primary grant FTS returns 1 hit -> grant fallback runs with LIMIT 2 and excludes [10]
+    recorded.length = 0;
+    const grantPlan = buildEffectiveContextPlan({
+      tenant: "acme",
+      userId: "user:1",
+      spaceId: "shared:spc_1",
+      contextIds: ["ctx_1"],
+      excludeConfidential: true,
+    });
+    const grantRes = await store.search({ plan: grantPlan, query: "SKU-9988", limit: 3, mode: "tool" });
+    expect(grantRes.hits.map((h) => h.chunkId)).toEqual([10, 11]);
+    const grantChunkQueries = recorded.filter((q) => q.sql.includes("FROM mb_context.context_chunks"));
+    expect(grantChunkQueries).toHaveLength(2);
+    expect(grantChunkQueries[0]!.sql).not.toMatch(/body\s+ILIKE/i);
+    expect(grantChunkQueries[1]!.sql).toMatch(/c\.body\s+ILIKE/i);
+    expect(grantChunkQueries[1]!.sql).toContain("c.sensitivity <> 'confidential'");
+    expect(grantChunkQueries[1]!.sql).toContain("c.id <> ALL($8::bigint[])");
+    expect(grantChunkQueries[1]!.params?.[6]).toBe(true);
+    expect(grantChunkQueries[1]!.params?.[7]).toEqual([10]);
+    expect(grantChunkQueries[1]!.params?.[8]).toBe(2);
+  });
+
+  it("enforces excludeConfidential in listDatasets, getDataset, queryDataset, and searchDbCatalog (InMemory & Postgres SQL)", async () => {
+    const mem = new InMemoryContextStore();
+    const secretDs = await mem.createDataset("acme", {
+      scope: "shared:spc_1",
+      name: "Secret DS",
+      columns: [{ name: "k", type: "text" }],
+      rows: [{ k: "top-secret" }],
+      createdBy: "u1",
+    });
+    const normalDs = await mem.createDataset("acme", {
+      scope: "shared:spc_1",
+      name: "Normal DS",
+      columns: [{ name: "k", type: "text" }],
+      rows: [{ k: "ok" }],
+      createdBy: "u1",
+    });
+    await mem.curateSource("acme", {
+      scope: "shared:spc_1",
+      sourceKind: "table",
+      sourceId: `dataset:${secretDs.id}`,
+      sensitivity: "confidential",
+    });
+
+    await mem.replaceDbCatalogForConnection("acme", "mcp:pg1", [
+      { scope: "shared:spc_1", engine: "postgres", title: "PG1", schemaName: "public", tableName: "secret_tbl", columns: [] },
+      { scope: "shared:spc_1", engine: "postgres", title: "PG1", schemaName: "public", tableName: "open_tbl", columns: [] },
+    ]);
+    await mem.replaceSourceChunks({
+      tenant: "acme",
+      scope: "shared:spc_1",
+      sourceKind: "connection",
+      sourceId: "mcp:pg1/public.secret_tbl",
+      versionId: "v1",
+      title: "secret_tbl",
+      embedModel: "lexical",
+      embedDims: 0,
+      embedGeneration: 0,
+      sensitivity: "confidential",
+      chunks: [{ chunkIndex: 0, parentId: "p1", modality: "db_schema", title: "secret_tbl", sectionPath: "", body: "secret_tbl", anchor: { kind: "doc" } }],
+    });
+
+    const restrictedPlan = buildEffectiveContextPlan({
+      tenant: "acme",
+      userId: "u1",
+      spaceId: "shared:spc_1",
+      excludeConfidential: true,
+    });
+    expect((await mem.listDatasets("acme", restrictedPlan)).map((d) => d.id)).toEqual([normalDs.id]);
+    expect(await mem.getDataset("acme", secretDs.id, restrictedPlan)).toBeNull();
+    expect(await mem.queryDataset("acme", { plan: restrictedPlan, datasetId: secretDs.id })).toBeNull();
+    const catRes = await mem.searchDbCatalog("acme", { plan: restrictedPlan, allowedConnections: ["mcp:pg1"] });
+    expect(catRes.matches.map((m) => m.tableName)).toEqual(["open_tbl"]);
+
+    // Verify PostgresContextStore passes excludeConfidential into SQL filters
+    const { ContextDb, PostgresContextStore } = await import("./context-store.js");
+    const pgQueries: { sql: string; params: unknown[] | undefined }[] = [];
+    const fakeClient = {
+      async query(sql: string, params?: unknown[]) {
+        pgQueries.push({ sql, params });
+        if (sql.includes("FROM mb_context.datasets d") && sql.includes("LEFT JOIN mb_context.indexed_sources")) {
+          return {
+            rows: [
+              {
+                id: secretDs.id,
+                scope: "shared:spc_1",
+                name: "Secret DS",
+                description: "",
+                schema_json: [],
+                row_count: 1,
+                version_id: "v1",
+                created_by: "u1",
+                updated_at: new Date(),
+                archived_at: null,
+                source_sensitivity: "confidential",
+              },
+            ],
+          };
+        }
+        return { rows: [] };
+      },
+      release() {},
+    };
+    const fakePool = { async connect() { return fakeClient; }, async end() {} };
+    const pgStore = new PostgresContextStore(new ContextDb({ writePool: fakePool as never, readPool: fakePool as never }));
+
+    await pgStore.listDatasets("acme", restrictedPlan);
+    const listSql = pgQueries.find((q) => q.sql.includes("FROM mb_context.datasets d"))!;
+    expect(listSql.sql).toContain("s.sensitivity = 'confidential'");
+    expect(listSql.params?.[3]).toBe(true);
+
+    expect(await pgStore.getDataset("acme", secretDs.id, restrictedPlan)).toBeNull();
+
+    await pgStore.searchDbCatalog("acme", { plan: restrictedPlan, allowedConnections: ["mcp:pg1"] });
+    const catSql = pgQueries.find((q) => q.sql.includes("FROM mb_context.db_catalog_entries e"))!;
+    expect(catSql.sql).toContain("s.sensitivity = 'confidential'");
+    expect(catSql.params?.[3]).toBe(true);
+  });
+
+  it("memoizes ContextDb.ensureGenerationIndex with in-flight deduplication, does not cache failures, and invalidates on dropGenerationIndex", async () => {
+    const { ContextDb } = await import("./context-store.js");
+    let connectCount = 0;
+    const ddlQueries: string[] = [];
+    let failNextCreate = true;
+
+    const fakeClient = {
+      async query(sql: string) {
+        if (sql.includes("CREATE INDEX CONCURRENTLY")) {
+          ddlQueries.push(sql);
+          await new Promise((r) => setTimeout(r, 10));
+          if (failNextCreate) {
+            failNextCreate = false;
+            throw new Error("transient DDL lock timeout");
+          }
+        }
+        return { rows: [] };
+      },
+      release() {},
+    };
+    const fakePool = {
+      async connect() {
+        connectCount += 1;
+        return fakeClient;
+      },
+      async end() {},
+    };
+
+    const db = new ContextDb({ writePool: fakePool as never });
+
+    // 1. Failed DDL attempt must NOT be cached
+    await expect(db.ensureGenerationIndex(2, 1024)).rejects.toThrow("transient DDL lock timeout");
+    expect(ddlQueries).toHaveLength(1);
+
+    // 2. Concurrent calls dedup to ровно 1 DDL execution
+    await Promise.all([
+      db.ensureGenerationIndex(2, 1024),
+      db.ensureGenerationIndex(2, 1024),
+      db.ensureGenerationIndex(2, 1024),
+    ]);
+    expect(ddlQueries).toHaveLength(2);
+    const connectsAfterFirstSuccess = connectCount;
+
+    // 3. Repeated sequential calls hit cache with 0 DB connections and 0 DDL
+    await db.ensureGenerationIndex(2, 1024);
+    await db.ensureGenerationIndex(2, 1024);
+    expect(ddlQueries).toHaveLength(2);
+    expect(connectCount).toBe(connectsAfterFirstSuccess);
+
+    // 4. Separate generation is cached independently
+    await db.ensureGenerationIndex(3, 1024);
+    expect(ddlQueries).toHaveLength(3);
+
+    // 5. dropGenerationIndex(2) clears only generation 2
+    await db.dropGenerationIndex(2);
+    await db.ensureGenerationIndex(3, 1024); // still cached
+    expect(ddlQueries).toHaveLength(3);
+    await db.ensureGenerationIndex(2, 1024); // re-runs DDL
+    expect(ddlQueries).toHaveLength(4);
+  });
+
+  it("batches replaceSourceChunks (500 chunks) and upsertDatasetRows (5000 rows) via UNNEST and batches expandContextMembersPg (10 live shares -> 1 WITH RECURSIVE)", async () => {
+    const { ContextDb, PostgresContextStore } = await import("./context-store.js");
+    const queries: Array<{ sql: string; params: unknown[] | undefined }> = [];
+
+    const fakeClient = {
+      async query(sql: string, params?: unknown[]) {
+        queries.push({ sql, params });
+        if (sql.includes("FROM mb_context.datasets") && sql.includes("FOR UPDATE")) {
+          return {
+            rows: [{ id: "ds_1", scope: "shared:spc_1", name: "Big", description: "", schema_json: [{ name: "n", type: "number" }], created_by: "u1" }],
+          };
+        }
+        if (sql.includes("SELECT COUNT(*) AS cnt FROM mb_context.dataset_rows")) {
+          return { rows: [{ cnt: "5000" }] };
+        }
+        if (sql.includes("UPDATE mb_context.datasets")) {
+          return { rows: [{ updated_at: new Date() }] };
+        }
+        if (sql.includes("FROM mb_context.context_index_state")) {
+          return { rows: [{ active_generation: 0, active_dims: null, active_model: null, building_generation: null }] };
+        }
+        if (sql.includes("FROM mb_context.context_shares")) {
+          return {
+            rows: Array.from({ length: 10 }, (_, i) => ({
+              id: `sh_${i}`,
+              context_id: `ctx_${i}`,
+              mode: "live",
+              snapshot_id: null,
+              members_json: null,
+            })),
+          };
+        }
+        if (sql.includes("WITH RECURSIVE roots AS")) {
+          return {
+            rows: Array.from({ length: 10 }, (_, i) => ({
+              root_context_id: `ctx_${i}`,
+              share_id: `sh_${i}`,
+              ref_type: "file",
+              ref_scope: "shared:spc_other",
+              ref_id: `docs/shared-${i}.md`,
+              pinned_version: null,
+            })),
+          };
+        }
+        return { rows: [] };
+      },
+      release() {},
+    };
+    const fakePool = { async connect() { return fakeClient; }, async end() {} };
+    const pgStore = new PostgresContextStore(new ContextDb({ writePool: fakePool as never, readPool: fakePool as never }));
+
+    // 1. replaceSourceChunks with 500 chunks => 1 UNNEST INSERT
+    queries.length = 0;
+    const chunks500 = Array.from({ length: 500 }, (_, i) => ({
+      chunkIndex: i,
+      parentId: "p0",
+      modality: "text" as const,
+      title: "Big Doc",
+      sectionPath: `Sec ${i}`,
+      body: `Chunk body ${i}`,
+      anchor: { kind: "doc" as const, paragraph: i },
+      embedding: null,
+    }));
+    await pgStore.replaceSourceChunks({
+      tenant: "acme",
+      scope: "shared:spc_1",
+      sourceKind: "file",
+      sourceId: "docs/big.pdf",
+      versionId: "v1",
+      title: "Big Doc",
+      embedModel: "lexical",
+      embedDims: 0,
+      embedGeneration: 0,
+      chunks: chunks500,
+    });
+    const chunkInserts = queries.filter((q) => q.sql.includes("INSERT INTO mb_context.context_chunks"));
+    expect(chunkInserts).toHaveLength(1);
+    expect(chunkInserts[0]!.sql).toContain("FROM UNNEST(");
+
+    // 2. upsertDatasetRows with 5 000 rows => 5 UNNEST INSERTs (<= 10) with sequential row_index 1..5000
+    queries.length = 0;
+    const rows5000 = Array.from({ length: 5000 }, (_, i) => ({ n: i }));
+    await pgStore.upsertDatasetRows("acme", "ds_1", "shared:spc_1", { mode: "replace", rows: rows5000 });
+    const rowInserts = queries.filter((q) => q.sql.includes("INSERT INTO mb_context.dataset_rows"));
+    expect(rowInserts).toHaveLength(5);
+    expect(rowInserts.every((q) => q.sql.includes("FROM UNNEST("))).toBe(true);
+    expect((rowInserts[0]!.params?.[2] as number[])[0]).toBe(1);
+    expect((rowInserts[4]!.params?.[2] as number[]).at(-1)).toBe(5000);
+
+    // 3. Search with 10 active live shares => 1 single WITH RECURSIVE query instead of 10!
+    queries.length = 0;
+    const plan = buildEffectiveContextPlan({ tenant: "acme", userId: "u1", spaceId: "shared:spc_1" });
+    await pgStore.search({ plan, query: "shared doc", limit: 5, mode: "tool" });
+    const recursiveQueries = queries.filter((q) => q.sql.includes("WITH RECURSIVE"));
+    expect(recursiveQueries).toHaveLength(1);
+  });
+
+  it("paginates >1 200 sources deterministically via listReadySourcesCursor without truncation", async () => {
+    const store = new InMemoryContextStore();
+    for (let i = 0; i < 1250; i += 1) {
+      await store.upsertSourceStatus({
+        tenant: "acme",
+        scope: i % 2 === 0 ? "shared:spc_a" : "shared:spc_b",
+        sourceKind: "file",
+        sourceId: `docs/f-${String(i).padStart(4, "0")}.md`,
+        versionId: "v1",
+        title: `f-${i}`,
+        status: "ready",
+        chunkCount: 1,
+      });
+    }
+    const seen = new Set<string>();
+    let cursor = null;
+    let pages = 0;
+    do {
+      const page = await store.listReadySourcesCursor("acme", cursor, 200);
+      pages += 1;
+      for (const s of page.items) {
+        const k = `${s.scope}:${s.sourceKind}:${s.sourceId}`;
+        expect(seen.has(k)).toBe(false);
+        seen.add(k);
+      }
+      cursor = page.nextCursor;
+    } while (cursor !== null);
+    expect(seen.size).toBe(1250);
+    expect(pages).toBe(7);
+  });
 });

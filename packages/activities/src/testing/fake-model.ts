@@ -10,6 +10,7 @@ export interface FakeUsage {
 export type FakeStep =
   | {
       readonly text?: readonly string[];
+      readonly finishReason?: "stop" | "tool-calls" | "content-filter" | "length";
       readonly toolCalls?: readonly { id: string; name: string; input: unknown }[];
       readonly delayMs?: number;
       readonly usage?: FakeUsage;
@@ -95,7 +96,7 @@ export class FakeLanguageModel implements LanguageModelV4 {
     parts.push({
       type: "finish",
       usage: buildFakeUsage(step.usage),
-      finishReason: { unified: step.toolCalls?.length ? "tool-calls" : "stop", raw: undefined },
+      finishReason: { unified: step.finishReason ?? (step.toolCalls?.length ? "tool-calls" : "stop"), raw: undefined },
     });
     const delayMs = step.delayMs ?? 0;
     const signal = options.abortSignal;

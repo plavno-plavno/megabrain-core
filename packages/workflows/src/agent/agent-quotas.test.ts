@@ -1,7 +1,7 @@
 import { ApplicationFailure } from "@temporalio/common";
 import type { QuotaExceededDetail, QuotaTokenBudget } from "@megabrain/contracts";
 import { describe, expect, it } from "vitest";
-import { cancelSignal, snapshotQuery, userMessageSignal } from "./messages.js";
+import { cancelSignal, permissionsChangedSignal, snapshotQuery, userMessageSignal } from "./messages.js";
 import { callTools, createAgentTestEnv, reply, runInput, tool } from "../testing/agent-env.js";
 
 const sessionExceeded: QuotaExceededDetail = {
@@ -99,8 +99,8 @@ describe("quota-enforcement: agentWorkflow hard-stop & fallback", () => {
     const env = await createAgentTestEnv({
       setup: { quota: initialBudget },
       tools: [tool("web.fetch@1")],
-      onPrepare: (input, base) => {
-        if (input.refresh && blocked) {
+      onCheckQuota: () => {
+        if (blocked) {
           throw ApplicationFailure.create({
             type: "QuotaExceededError",
             message: "quota exceeded",
@@ -108,7 +108,7 @@ describe("quota-enforcement: agentWorkflow hard-stop & fallback", () => {
             details: [sessionExceeded],
           });
         }
-        return base;
+        return { quota: initialBudget };
       },
       model: (_req, call) => {
         modelCallsCount += 1;
@@ -133,6 +133,8 @@ describe("quota-enforcement: agentWorkflow hard-stop & fallback", () => {
         });
 
         await waitFor(() => handle.query(snapshotQuery), (s) => s.ready && s.status === "idle");
+        // Initial setup calls prepareRun once (refresh is unset)
+        expect(env.prepareCalls).toHaveLength(1);
 
         // Turn 1: exhausts quota mid-turn before executing tool
         await handle.signal(userMessageSignal, { clientMessageId: "m1", text: "Первый запрос" });
@@ -143,8 +145,10 @@ describe("quota-enforcement: agentWorkflow hard-stop & fallback", () => {
         await waitFor(() => handle.query(snapshotQuery), (s) => s.status === "idle");
         expect(env.toolCalls).toHaveLength(0);
         expect(modelCallsCount).toBe(1);
+        expect(env.prepareCalls.filter((c) => c.refresh)).toHaveLength(0);
+        expect(env.checkQuotaCalls).toHaveLength(1);
 
-        // Turn 2 while still blocked: pre-turn prepareRun(refresh) rejects -> no model call, second quota.exceeded emitted
+        // Turn 2 while still blocked: lightweight checkQuota rejects -> 0 prepareRun(refresh), 0 model call, second quota.exceeded emitted
         await handle.signal(userMessageSignal, { clientMessageId: "m2", text: "Второй запрос до сброса" });
         await waitFor(
           () => env.published.filter((e) => e.type === "quota.exceeded").length,
@@ -152,8 +156,10 @@ describe("quota-enforcement: agentWorkflow hard-stop & fallback", () => {
         );
         await waitFor(() => handle.query(snapshotQuery), (s) => s.status === "idle");
         expect(modelCallsCount).toBe(1);
+        expect(env.prepareCalls.filter((c) => c.refresh)).toHaveLength(0);
+        expect(env.checkQuotaCalls).toHaveLength(2);
 
-        // Simulate window reset -> Turn 3 succeeds
+        // Simulate window reset -> Turn 3 succeeds via lightweight checkQuota with STILL 0 prepareRun(refresh) calls!
         blocked = false;
         await handle.signal(userMessageSignal, { clientMessageId: "m3", text: "Третий запрос после сброса" });
         await waitFor(
@@ -161,6 +167,18 @@ describe("quota-enforcement: agentWorkflow hard-stop & fallback", () => {
           (ok) => ok,
         );
         expect(modelCallsCount).toBe(2);
+        expect(env.prepareCalls.filter((c) => c.refresh)).toHaveLength(0);
+        expect(env.checkQuotaCalls).toHaveLength(3);
+
+        // When permissionsChangedSignal arrives (permissionsDirty = true), next turn DOES call prepareRun(refresh: true)
+        await handle.signal(permissionsChangedSignal, { eventId: "evt-roles-1" });
+        await handle.signal(userMessageSignal, { clientMessageId: "m4", text: "Четвёртый запрос после смены ролей" });
+        await waitFor(
+          () => env.published.filter((e) => e.type === "assistant.message").length,
+          (n) => n === 2,
+        );
+        expect(env.prepareCalls.filter((c) => c.refresh)).toHaveLength(1);
+        expect(env.checkQuotaCalls).toHaveLength(3);
 
         await handle.signal(cancelSignal, { reason: "test_done" });
         await handle.result();
@@ -258,6 +276,78 @@ describe("quota-enforcement: agentWorkflow hard-stop & fallback", () => {
           type: "quota.exceeded",
           quota: deptExceeded,
         });
+
+        await handle.signal(cancelSignal, { reason: "test_done" });
+        await handle.result();
+      });
+    } finally {
+      await env.teardown();
+    }
+  }, 30_000);
+
+  it("perf-commonize-stage-2 (3.3): executes pre-turn retrieveContext and user search-index publish in parallel under patched('preturn-parallel-v1')", async () => {
+    let retrieveCalls = 0;
+    const env = await createAgentTestEnv({
+      setup: { quota: initialBudget },
+      tools: [tool("context.search@1")],
+      onRetrieveContext: async () => {
+        retrieveCalls += 1;
+        await new Promise((r) => setTimeout(r, 30));
+        return { hits: [], degraded: false, containsSharedContext: false };
+      },
+      onReportUsage: () => ({ unitsCharged: 10, exhausted: false, quota: initialBudget }),
+      model: () => reply("Готово!"),
+    });
+
+    try {
+      await env.run(async () => {
+        const wfId = `harness/acme/user:parallel-${Date.now()}`;
+        const handle = await env.env.client.workflow.start("agentWorkflow", {
+          taskQueue: env.taskQueue,
+          workflowId: wfId,
+          args: [runInput({ runId: wfId, kind: "harness", agentId: "harness", task: undefined })],
+        });
+        await waitFor(() => handle.query(snapshotQuery), (s) => s.ready && s.status === "idle");
+
+        await handle.signal(userMessageSignal, { clientMessageId: "mp-par-1", text: "Найди договор" });
+        await waitFor(
+          () => env.published.some((e) => e.type === "assistant.message" && e.text === "Готово!"),
+          (ok) => ok,
+        );
+
+        expect(retrieveCalls).toBe(1);
+        expect(env.prepareCalls).toHaveLength(1);
+        expect(env.checkQuotaCalls).toHaveLength(1);
+        // Verify Temporal history scheduled turnTools, publishStream (user search index), and retrieveContext in the same workflow task!
+        const history = await handle.fetchHistory();
+        const scheduledNames = (history.events ?? [])
+          .map((e) => e.activityTaskScheduledEventAttributes?.activityType?.name)
+          .filter((n): n is string => Boolean(n));
+        expect(scheduledNames).toContain("checkQuota");
+        expect(scheduledNames).toContain("retrieveContext");
+        expect(scheduledNames).toContain("publishStream");
+        expect(scheduledNames.filter((n) => n === "prepareRun")).toHaveLength(1);
+
+        // Find the event indices for turnTools, publishStream (user index), and retrieveContext:
+        // under preturn-parallel-v1, all 3 are scheduled in the same workflow task BEFORE any of them completes!
+        const preturnEvents = (history.events ?? []).filter(
+          (e) =>
+            e.activityTaskScheduledEventAttributes?.activityType?.name === "turnTools" ||
+            e.activityTaskScheduledEventAttributes?.activityType?.name === "retrieveContext" ||
+            e.activityTaskScheduledEventAttributes?.activityType?.name === "publishStream",
+        );
+        const firstTurnToolsTask = preturnEvents.find(
+          (e) => e.activityTaskScheduledEventAttributes?.activityType?.name === "turnTools",
+        )?.activityTaskScheduledEventAttributes?.workflowTaskCompletedEventId;
+        const firstRetrieveTask = preturnEvents.find(
+          (e) => e.activityTaskScheduledEventAttributes?.activityType?.name === "retrieveContext",
+        )?.activityTaskScheduledEventAttributes?.workflowTaskCompletedEventId;
+        const firstPublishTask = preturnEvents.find(
+          (e) => e.activityTaskScheduledEventAttributes?.activityType?.name === "publishStream",
+        )?.activityTaskScheduledEventAttributes?.workflowTaskCompletedEventId;
+        expect(firstTurnToolsTask).toBeDefined();
+        expect(firstRetrieveTask).toEqual(firstTurnToolsTask);
+        expect(firstPublishTask).toEqual(firstTurnToolsTask);
 
         await handle.signal(cancelSignal, { reason: "test_done" });
         await handle.result();

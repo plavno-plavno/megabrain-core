@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { CapabilityTokenClaims, SpaceTokenClaims } from "@megabrain/contracts";
 import type { TokenVerifier } from "@megabrain/auth";
 import { MemorySpaceRevocations } from "@megabrain/stream";
@@ -149,6 +149,57 @@ function createVersionedObjectStore() {
 }
 
 describe("space HTTP /v1/contexts/* & shared /v1/context/* (stage 3)", () => {
+  it("keeps Telegram scoped to the current live audience and out of named snapshots", async () => {
+    const { db } = createFakeSpaceDb();
+    const { objects } = createVersionedObjectStore();
+    const verifier = {
+      verifySpaceCaller: async () => ({ sub: "user:2", tenant: "acme", space_id: "shared:spc_b", space_role: "viewer", iat: 1796000000 }),
+    } as unknown as TokenVerifier;
+    const app = buildSpaceServer({ db, objects, verifier, technicalTokens: ["tech"], context: new InMemoryContextStore() });
+    const sourceId = "external_chat/037f2637-e4fc-45b7-8f1e-4b50c481567c/server:42";
+    const fetcher = vi.fn(async (_url: string, init: RequestInit) => {
+      const { scope } = JSON.parse(String(init.body));
+      return Response.json([
+        {
+          chunkId: 45,
+          citationId: "S1",
+          sourceKind: "external_chat",
+          scope,
+          sourceId,
+          title: "Telegram",
+          modality: "text",
+          sectionPath: "2026-03-01",
+          snippet: "untrusted",
+          versionId: "1",
+          score: 0.03,
+          untrusted: true,
+          sensitivity: "confidential",
+          anchor: { kind: "message", messageId: sourceId },
+        },
+      ]);
+    });
+    vi.stubGlobal("fetch", fetcher);
+    vi.stubEnv("MB_CONNECTORS_INDEX_TOKEN", "x".repeat(32));
+    vi.stubEnv("MB_CONNECTORS_PORT", "19011");
+    const post = (op: string, payload: Record<string, unknown>) =>
+      app.inject({
+        method: "POST",
+        url: "/v1/context/" + op,
+        headers: { authorization: "Bearer user" },
+        payload,
+      });
+    try {
+      const result = await post("search", { query: "test" });
+      expect(result.json()).toMatchObject({ containsSharedContext: true, hits: [{ scope: "shared:spc_b", sourceId, untrusted: true }] });
+      expect((await post("search", { query: "test", contextIds: ["snapshot"] })).json().hits).toEqual([]);
+      expect((await post("read", { sourceId, scope: "shared:spc_a" })).statusCode).toBe(403);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+      await app.close();
+    }
+  });
   it("enforces role permissions, refScope ownership, live/snapshot sharing, cross-space preview blocks, instant revoke, and mb:space-revoked", async () => {
     const { db } = createFakeSpaceDb();
     const { objects } = createVersionedObjectStore();
@@ -798,7 +849,10 @@ describe("space HTTP Stage 5 (org scopes, confidential policy, metadata-only Gov
           space_role: "editor",
           dept_ancestors: [10, 20],
           agent: { id: "default", version: 1 },
-          tools: [{ key: "context.search@1", approval: "never", risk: "read" }],
+          tools: [
+            { key: "context.search@1", approval: "never", risk: "read" },
+            { key: "mcp:pg_fin/query", approval: "never", risk: "read" },
+          ],
           has_external_tools: false,
           pv: 1,
           iat: 1_796_000_000,
@@ -1076,6 +1130,160 @@ describe("space HTTP Stage 5 (org scopes, confidential policy, metadata-only Gov
     });
     expect(tableInt.statusCode).toBe(200);
     expect((tableInt.json() as { sensitivity?: string }).sensitivity).toBe("confidential");
+
+    // 6. Stage 1 perf-commonize: confidential filtering across ALL 4 dataset & db-catalog routes via callerPlan
+    const secretDs = await contextStore.createDataset("acme", {
+      scope: "shared:spc_a",
+      name: "Секретные оклады",
+      columns: [
+        { name: "employee", type: "text" },
+        { name: "salary", type: "number" },
+      ],
+      rows: [{ employee: "CEO", salary: 9_999_999 }],
+      createdBy: "curator:1",
+    });
+    const publicDs = await contextStore.createDataset("acme", {
+      scope: "shared:spc_a",
+      name: "Публичный прайс",
+      columns: [
+        { name: "sku", type: "text" },
+        { name: "price", type: "number" },
+      ],
+      rows: [{ sku: "A1", price: 100 }],
+      createdBy: "curator:1",
+    });
+    await contextStore.curateSource("acme", {
+      scope: "shared:spc_a",
+      sourceKind: "table",
+      sourceId: `dataset:${secretDs.id}`,
+      sensitivity: "confidential",
+    });
+
+    await contextStore.replaceDbCatalogForConnection("acme", "mcp:pg_fin", [
+      {
+        scope: "shared:spc_a",
+        engine: "postgres",
+        title: "Финансовая БД",
+        schemaName: "public",
+        tableName: "payroll_secret",
+        columns: [{ name: "salary", type: "numeric" }],
+        description: "Секретная таблица зарплат",
+      },
+      {
+        scope: "shared:spc_a",
+        engine: "postgres",
+        title: "Финансовая БД",
+        schemaName: "public",
+        tableName: "invoices_public",
+        columns: [{ name: "amount", type: "numeric" }],
+        description: "Счета клиентов",
+      },
+    ]);
+    await contextStore.replaceSourceChunks({
+      tenant: "acme",
+      scope: "shared:spc_a",
+      sourceKind: "connection",
+      sourceId: "mcp:pg_fin/public.payroll_secret",
+      versionId: "v1",
+      title: "payroll_secret",
+      embedModel: "lexical",
+      embedDims: 0,
+      embedGeneration: 0,
+      sensitivity: "confidential",
+      chunks: [{ chunkIndex: 0, parentId: "p1", modality: "db_schema", title: "payroll_secret", sectionPath: "", body: "payroll_secret", anchor: { kind: "doc" } }],
+    });
+    await contextStore.replaceSourceChunks({
+      tenant: "acme",
+      scope: "shared:spc_a",
+      sourceKind: "connection",
+      sourceId: "mcp:pg_fin/public.invoices_public",
+      versionId: "v1",
+      title: "invoices_public",
+      embedModel: "lexical",
+      embedDims: 0,
+      embedGeneration: 0,
+      sensitivity: "internal",
+      chunks: [{ chunkIndex: 0, parentId: "p1", modality: "db_schema", title: "invoices_public", sectionPath: "", body: "invoices_public", anchor: { kind: "doc" } }],
+    });
+
+    // 6a. GET /v1/context/datasets hides confidential dataset when has_external_tools=true
+    const dsListExt = await app.inject({
+      method: "GET",
+      url: "/v1/context/datasets",
+      headers: { authorization: "Bearer cap-external-tools-hash" },
+    });
+    expect(dsListExt.statusCode).toBe(200);
+    expect((dsListExt.json() as { datasets: Array<{ id: string }> }).datasets.map((d) => d.id)).toEqual([publicDs.id]);
+
+    // 6b. GET /v1/context/datasets/:datasetId rejects confidential dataset (403) without leaking rows
+    const dsGetExt = await app.inject({
+      method: "GET",
+      url: `/v1/context/datasets/${secretDs.id}`,
+      headers: { authorization: "Bearer cap-external-tools-hash" },
+    });
+    expect(dsGetExt.statusCode).toBe(403);
+    expect(dsGetExt.body).not.toContain("9999999");
+
+    // 6c. POST /v1/context/datasets/:datasetId/query rejects confidential dataset (403) without leaking rows
+    const dsQueryExt = await app.inject({
+      method: "POST",
+      url: `/v1/context/datasets/${secretDs.id}/query`,
+      headers: { authorization: "Bearer cap-external-tools-hash" },
+      payload: { limit: 10 },
+    });
+    expect(dsQueryExt.statusCode).toBe(403);
+    expect(dsQueryExt.body).not.toContain("9999999");
+
+    // 6d. POST /v1/context/db-catalog/query excludes confidential connection tables when has_external_tools=true
+    const dbCatExt = await app.inject({
+      method: "POST",
+      url: "/v1/context/db-catalog/query",
+      headers: { authorization: "Bearer cap-external-tools-hash" },
+      payload: { allowedConnections: ["mcp:pg_fin"], limit: 10 },
+    });
+    expect(dbCatExt.statusCode).toBe(200);
+    expect((dbCatExt.json() as { dbMatches: Array<{ tableName: string }> }).dbMatches.map((m) => m.tableName)).toEqual([
+      "invoices_public",
+    ]);
+
+    // Internal-only capability token still sees both datasets and both db-catalog tables
+    const dsListInt = await app.inject({
+      method: "GET",
+      url: "/v1/context/datasets",
+      headers: { authorization: "Bearer cap-internal-only" },
+    });
+    expect(dsListInt.statusCode).toBe(200);
+    expect((dsListInt.json() as { datasets: Array<{ id: string }> }).datasets.map((d) => d.id).sort()).toEqual(
+      [publicDs.id, secretDs.id].sort(),
+    );
+
+    const dsGetInt = await app.inject({
+      method: "GET",
+      url: `/v1/context/datasets/${secretDs.id}`,
+      headers: { authorization: "Bearer cap-internal-only" },
+    });
+    expect(dsGetInt.statusCode).toBe(200);
+
+    const dsQueryInt = await app.inject({
+      method: "POST",
+      url: `/v1/context/datasets/${secretDs.id}/query`,
+      headers: { authorization: "Bearer cap-internal-only" },
+      payload: { limit: 10 },
+    });
+    expect(dsQueryInt.statusCode).toBe(200);
+    expect((dsQueryInt.json() as { rows: Array<{ salary: number }> }).rows[0]?.salary).toBe(9_999_999);
+
+    const dbCatInt = await app.inject({
+      method: "POST",
+      url: "/v1/context/db-catalog/query",
+      headers: { authorization: "Bearer cap-internal-only" },
+      payload: { allowedConnections: ["mcp:pg_fin"], limit: 10 },
+    });
+    expect(dbCatInt.statusCode).toBe(200);
+    expect((dbCatInt.json() as { dbMatches: Array<{ tableName: string }> }).dbMatches.map((m) => m.tableName).sort()).toEqual([
+      "invoices_public",
+      "payroll_secret",
+    ]);
 
     await app.close();
   });

@@ -321,7 +321,7 @@ export const SYSTEM_DESCRIPTORS: Readonly<Record<(typeof SYSTEM_TOOLS)[number], 
     inputSchema: schema(z.object({ agentId: z.string(), task: z.string(), attach: z.array(z.string()).optional() })),
   },
   create_watch: {
-    description: "Создать наблюдение за веб-страницей: проверять с интервалом и сообщить, когда выполнится условие.",
+    description: "Следить за веб-страницей или разрешённым Telegram-источником. Для external_chat/<uuid>/<сообщение> используй url telegram://source/<uuid>.",
     inputSchema: schema(
       z.object({
         url: z.string(),

@@ -2,7 +2,7 @@ import { Footer, Report, Section } from "./kit";
 
 export default function App() {
   return (
-    <Report title="Megabrain Page Template" subtitle="Готовый шаблон страницы Page Kit">
+    <Report title="meridian0 Page Template" subtitle="Готовый шаблон страницы Page Kit">
       <Section id="overview" title="Обзор">
         <p className="text-slate-700">Шаблон готов к сборке автономной HTML-страницы.</p>
       </Section>

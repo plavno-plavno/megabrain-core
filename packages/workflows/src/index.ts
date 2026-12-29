@@ -65,6 +65,7 @@ export {
   type NeedsVisionExtraction,
   type ReindexContextInput,
   type ReindexContextResult,
+  type ReindexSourceCursor,
 } from "./context/ingest-workflow.js";
 export {
   summarizeThreadWorkflowId,

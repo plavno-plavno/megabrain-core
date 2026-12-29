@@ -110,10 +110,14 @@ export class AiSdkModelPort implements ModelPort {
           streamError = error;
         },
       });
-      for await (const part of result.fullStream) {
-        hooks.onProgress?.();
-        if (part.type === "text-delta" && part.text) await hooks.onDelta?.(part.text);
-        if (part.type === "error") throw part.error;
+      try {
+        for await (const part of result.fullStream) {
+          hooks.onProgress?.();
+          if (part.type === "text-delta" && part.text) await hooks.onDelta?.(part.text);
+          if (part.type === "error") throw part.error;
+        }
+      } finally {
+        await hooks.onFlush?.();
       }
       if (streamError) throw streamError;
       const toolCalls: ToolCallRequest[] = (await result.toolCalls).map((c) => ({
@@ -135,7 +139,7 @@ export class AiSdkModelPort implements ModelPort {
       return {
         text: await result.text,
         toolCalls,
-        ...(req.responseSchema ? { object: await result.output } : {}),
+        ...(req.responseSchema && finish === "stop" ? { object: await result.output } : {}),
         finishReason: finish === "stop" || finish === "tool-calls" || finish === "length" || finish === "content-filter" ? finish : "other",
         usage: {
           inputTokens,

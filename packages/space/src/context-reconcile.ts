@@ -4,7 +4,7 @@
  */
 import type pg from "pg";
 import { sourceKindForSpaceFile } from "@megabrain/contracts";
-import type { ContextStore } from "./context-store.js";
+import type { ContextSourceCursor, ContextStore, IndexedSourceRecord } from "./context-store.js";
 
 export interface ReconcileFileRow {
   readonly tenant: string;
@@ -20,6 +20,8 @@ export interface ReconcileDeps {
   readonly listActiveFiles: (tenant: string) => Promise<readonly ReconcileFileRow[]>;
   readonly contextStore: ContextStore;
   readonly enqueueIngest: (file: ReconcileFileRow) => Promise<void>;
+  /** Page size for cursor-based loading of indexed sources (default 500). */
+  readonly pageSize?: number;
 }
 
 export interface ReconcileStats {
@@ -30,16 +32,28 @@ export interface ReconcileStats {
 
 export async function reconcileSpaceContext(tenant: string, deps: ReconcileDeps): Promise<ReconcileStats> {
   const active = await deps.listActiveFiles(tenant);
+  const pageSize = Math.max(1, Math.min(deps.pageSize ?? 500, 1000));
+
+  // Load all non-deleted indexed sources via cursor pagination (0 per-file getSourceStatus queries, no 1 000-row truncation).
+  const indexedMap = new Map<string, IndexedSourceRecord>();
+  let cursor: ContextSourceCursor | null = null;
+  do {
+    const page = await deps.contextStore.listReadySourcesCursor(tenant, cursor, pageSize);
+    for (const src of page.items) {
+      indexedMap.set(`${src.scope}\0${src.sourceKind}\0${src.sourceId}`, src);
+    }
+    cursor = page.nextCursor;
+  } while (cursor !== null);
+
   const activeKeys = new Set<string>();
-  const scopes = new Set<string>();
   let enqueued = 0;
 
   for (const f of active) {
     if (f.path.startsWith(".derived/")) continue;
-    scopes.add(f.scope);
     const kind = sourceKindForSpaceFile(f.path, f.mediaType);
-    activeKeys.add(`${f.scope}\0${kind}\0${f.path}`);
-    const existing = await deps.contextStore.getSourceStatus(tenant, f.scope, kind, f.path);
+    const key = `${f.scope}\0${kind}\0${f.path}`;
+    activeKeys.add(key);
+    const existing = indexedMap.get(key);
     if (!existing || existing.status === "deleted" || existing.sha256 !== f.sha256) {
       await deps.enqueueIngest(f);
       enqueued += 1;
@@ -47,10 +61,9 @@ export async function reconcileSpaceContext(tenant: string, deps: ReconcileDeps)
   }
 
   let deletedOrphans = 0;
-  const indexed = await deps.contextStore.listReadySourcesForReindex(tenant, 1000, 0);
-  for (const src of indexed) {
+  for (const [key, src] of indexedMap.entries()) {
     if (src.sourceKind !== "file" && src.sourceKind !== "image") continue;
-    if (!activeKeys.has(`${src.scope}\0${src.sourceKind}\0${src.sourceId}`)) {
+    if (!activeKeys.has(key)) {
       await deps.contextStore.deleteSource(tenant, src.scope, src.sourceKind, src.sourceId);
       deletedOrphans += 1;
     }

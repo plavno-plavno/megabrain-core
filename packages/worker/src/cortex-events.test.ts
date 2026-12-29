@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { SPACE_REVOKED_CHANNEL } from "@megabrain/stream";
-import { handleCortexEvent, type CortexEventDeps } from "./cortex-events.js";
+import { AsyncCatalogSyncQueue, handleCortexEvent, type ConnectionCatalogChangedEvent, type CortexEventDeps } from "./cortex-events.js";
 
 function makeEventDeps() {
   const published: Array<{ channel: string; payload: unknown }> = [];
@@ -210,5 +210,82 @@ describe("workspace-search: cortex-events публикация user_disabled н�
     expect(deptRes).toEqual({ handled: true, affected: 2 });
     expect(deptCalls).toEqual([{ userIds: ["user:7", "user:8"], departmentId: 20 }]);
     expect(signals.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("perf-commonize-stage-2 (2.4): slow connection.catalog_changed never blocks user.disabled revocation and coalesces duplicate updates", async () => {
+    const { deps, published, signals } = makeEventDeps();
+
+    // Deferred promise simulating a slow (multi-second) MCP introspection + embedding call
+    let releaseFirstSync!: () => void;
+    const firstSyncDone = new Promise<void>((resolve) => {
+      releaseFirstSync = resolve;
+    });
+    const observed: Array<{ connectionId: string; action: string }> = [];
+    let firstCall = true;
+    const queue = new AsyncCatalogSyncQueue(async (ev: ConnectionCatalogChangedEvent) => {
+      observed.push({ connectionId: ev.connectionId, action: ev.action });
+      if (firstCall) {
+        firstCall = false;
+        await firstSyncDone;
+      }
+    }, 2);
+
+    const invalidated: Array<{ type: string; connectionId?: string; agentId?: string }> = [];
+    const eventDeps: CortexEventDeps = {
+      ...deps,
+      catalogSyncQueue: queue,
+      onRuntimeCacheInvalidate: (ev) => invalidated.push(ev),
+    };
+
+    // 1. Slow catalog_changed returns IMMEDIATELY without waiting for firstSyncDone
+    const catRes = await handleCortexEvent(
+      {
+        id: "evt-slow-cat-1",
+        type: "connection.catalog_changed",
+        time: "2026-12-17T01:00:00.000Z",
+        tenant: "acme",
+        pv: 30,
+        connectionId: "mcp:pg_slow",
+        kind: "database",
+        action: "upserted",
+      },
+      eventDeps,
+    );
+    expect(catRes).toEqual({ handled: true, affected: 0 });
+    expect(invalidated).toEqual([{ type: "connection.catalog_changed", connectionId: "mcp:pg_slow" }]);
+
+    // 2. While catalog sync is still blocked, user.disabled completes immediately!
+    const disRes = await handleCortexEvent(
+      {
+        id: "evt-user-dis-fast",
+        type: "user.disabled",
+        time: "2026-12-17T01:00:01.000Z",
+        tenant: "acme",
+        pv: 31,
+        userId: "user:7",
+      },
+      eventDeps,
+    );
+    expect(disRes).toEqual({ handled: true, affected: 1 });
+    expect(signals).toEqual([{ workflowId: "harness/acme/user:7", reason: "user disabled" }]);
+    expect(published).toEqual([
+      {
+        channel: SPACE_REVOKED_CHANNEL,
+        payload: { kind: "user_disabled", tenant: "acme", spaceId: "*", userId: "user:7" },
+      },
+    ]);
+
+    // 3. Multiple updates for the same connection while in-flight coalesce to the latest action
+    queue.enqueue({ tenant: "acme", connectionId: "mcp:pg_slow", kind: "database", action: "upserted" });
+    queue.enqueue({ tenant: "acme", connectionId: "mcp:pg_slow", kind: "database", action: "deleted" });
+
+    // Unblock first sync and drain background queue
+    releaseFirstSync();
+    await queue.drain();
+
+    expect(observed).toEqual([
+      { connectionId: "mcp:pg_slow", action: "upserted" },
+      { connectionId: "mcp:pg_slow", action: "deleted" },
+    ]);
   });
 });

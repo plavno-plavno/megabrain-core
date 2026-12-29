@@ -3,6 +3,7 @@ import { idempotencyKey, routeTool } from "@megabrain/contracts";
 import { CortexUnavailableError, RunRevokedError, type PermissionCache } from "@megabrain/auth";
 import { extractAllowedConnectionsFromTools } from "@megabrain/space";
 import type { BlobStore } from "../blob/store.js";
+import { writeClaimKey } from "./team-write.js";
 import { redactSecrets } from "./redact.js";
 import { ToolError, type ExecuteToolInput, type ToolHandler, type ToolOutcome } from "./types.js";
 
@@ -10,6 +11,7 @@ export const RUN_REVOKED_ERROR_TYPE = "RunRevoked";
 export const QUOTA_EXCEEDED_ERROR_TYPE = "QuotaExceededError";
 
 export interface ToolActivityDeps {
+  readonly claimTeamWrite?: (key: string, runId: string) => Promise<boolean>;
   readonly handlers: readonly ToolHandler[];
   /** Verifying a call against the authorization token (spec `run-authorization`, "Local token verification"). */
   readonly permissions: Pick<PermissionCache, "get">;
@@ -54,6 +56,14 @@ export function createToolActivities(deps: ToolActivityDeps) {
           const grant = await deps.permissions.get(input.runId);
           if (!grant.allows(input.tool)) {
             return { ok: false, error: { code: "denied", message: `tool ${input.tool} is not allowed for this run` } };
+          }
+          if (input.verificationOnly && grant.tool(input.tool)?.risk !== "read") {
+            return { ok: false, error: { code: "denied", message: "Team verification is read-only." } };
+          }
+          if (input.teamBatch && input.spaceId && grant.tool(input.tool)?.risk !== "read") {
+            if (!deps.claimTeamWrite || !(await deps.claimTeamWrite(writeClaimKey(input), input.runId))) {
+              return { ok: false, error: { code: "team_write_conflict", message: "Another specialist may already be changing this target. Stop this write and report the conflict." } };
+            }
           }
           if (grant.tools) {
             allowedConnections = extractAllowedConnectionsFromTools(Array.from(grant.tools.keys()));

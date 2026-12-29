@@ -102,7 +102,7 @@ export const UserMessage = z.object({
   /** Shared space and thread context; if omitted, the turn goes to the personal harness. */
   spaceId: id.optional(),
   threadId: id.optional(),
-  /** Mentions (`agent:{id}`, `user:{id}`) for thread routing and notifications. */
+  /** Recipients (`agent:{id}`, `user:{id}`) and Space routing markers (`team:auto`, `team:follow:{runId}`). */
   mentions: z.array(id).max(20).optional(),
 });
 
@@ -749,6 +749,7 @@ export const ApprovalResolved = z.object({
 
 export const TaskUpdate = z.object({
   type: z.literal("task.update"),
+  initiatedBy: id.optional(),
   ...streamed,
   ...spaceContext,
   taskId: id,

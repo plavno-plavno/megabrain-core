@@ -1,10 +1,14 @@
 /**
- * Watches (`watches` spec; concept 10). In stage 1, only web pages are supported as targets.
+ * Watches (`watches` spec; concept 10). Targets are web pages or explicitly authorized Telegram sources.
  */
 import { z } from "zod";
 import { Duration } from "./agent-spec.js";
 
-export const WatchTarget = z.discriminatedUnion("kind", [z.object({ kind: z.literal("web"), url: z.url({ protocol: /^https?$/ }) })]);
+export const ChatWatchUrl = z.string().regex(/^telegram:\/\/source\/[0-9a-f-]{36}$/);
+export const WatchTarget = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("external_chat"), url: ChatWatchUrl, scope: z.string().min(1) }),
+  z.object({ kind: z.literal("web"), url: z.url({ protocol: /^https?$/ }) }),
+]);
 
 export const WatchSpec = z.object({
   /** Matches the workflow ID: `watch/{tenant}/{id}`. */
@@ -55,7 +59,13 @@ export interface WatchQuotas {
   readonly defaultInterval: string;
 }
 
-export const DEFAULT_WATCH_QUOTAS: WatchQuotas = { maxActive: 20, minInterval: "15m", maxLifetimeDays: 90, maxLlmCalls: 50, defaultInterval: "1h" };
+export const DEFAULT_WATCH_QUOTAS: WatchQuotas = {
+  maxActive: 20,
+  minInterval: "15m",
+  maxLifetimeDays: 90,
+  maxLlmCalls: 50,
+  defaultInterval: "1h",
+};
 
 /** `create_watch` arguments shown to the user in the confirmation request. */
 export const CreateWatchInput = z.object({
@@ -65,7 +75,7 @@ export const CreateWatchInput = z.object({
   until: z.iso.date().or(z.iso.datetime()).optional(),
   title: z.string().max(200).optional(),
   channel: z.enum(["email", "whatsapp"]).optional(),
-  /** Target of another type — for explicit rejection: stage 1 supports web only. */
+  /** When specified, the target kind must match the URL. */
   kind: z.string().optional(),
 });
 export type CreateWatchInput = z.infer<typeof CreateWatchInput>;

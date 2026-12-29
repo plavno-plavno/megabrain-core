@@ -5,6 +5,7 @@ import type { TokenVerifier } from "@megabrain/auth";
 import { TokenError } from "@megabrain/auth";
 import type { SessionTokenClaims } from "@megabrain/contracts/cortex";
 import type { DeviceRevocations, SpaceRevocationMessage } from "@megabrain/stream";
+import { connectorsRoute } from "./connectors.js";
 import { ClientConnection, CLOSE_REVOKED, type ConnectionDeps } from "./connection.js";
 
 export interface GatewayOptions extends ConnectionDeps {
@@ -13,6 +14,98 @@ export interface GatewayOptions extends ConnectionDeps {
   readonly port?: number;
   readonly host?: string;
   readonly path?: string;
+  /** Max concurrent read-only WS requests per connection on the parallel read lane (default 4). */
+  readonly readLaneConcurrency?: number;
+}
+
+/**
+ * Idempotent read-only client WebSocket message types that execute on a bounded-parallel read lane
+ * so slow table/search/preview reads never head-of-line block chat messages, approvals, cancellations, or mutations.
+ */
+export const PARALLEL_READ_MESSAGE_TYPES: ReadonlySet<string> = new Set([
+  "context.table",
+  "search.query",
+  "search.context",
+  "context.blocks",
+  "context.list",
+  "contexts.list",
+  "contexts.active",
+  "contexts.get",
+  "files.list",
+  "spaces.list",
+  "spaces.unread.sync",
+  "threads.list",
+  "threads.read",
+  "thread.readers",
+  "conversations.list",
+  "conversations.read",
+]);
+
+export function classifyWsMessageLane(raw: string): "read" | "ordered" {
+  try {
+    const parsed = JSON.parse(raw) as { readonly type?: unknown };
+    if (parsed && typeof parsed === "object" && typeof parsed.type === "string" && PARALLEL_READ_MESSAGE_TYPES.has(parsed.type)) {
+      return "read";
+    }
+  } catch {
+    // Malformed frames remain on the ordered lane so standard error reporting preserves ordering.
+  }
+  return "ordered";
+}
+
+/**
+ * Dual-lane WebSocket message dispatcher per connection:
+ * - Ordered FIFO lane: chat messages, approvals, cancellations, subscriptions, and all mutations.
+ * - Bounded-parallel read lane: read-only table/search/blocks/listing requests with configurable concurrency limit.
+ */
+export class WsMessageDispatcher {
+  private orderedChain: Promise<void> = Promise.resolve();
+  private activeReads = 0;
+  private readonly readQueue: Array<() => void> = [];
+  readonly maxReadConcurrency: number;
+
+  constructor(
+    private readonly onMessage: (raw: string) => Promise<void>,
+    maxReadConcurrency = 4,
+  ) {
+    this.maxReadConcurrency = Math.max(1, Math.trunc(maxReadConcurrency));
+  }
+
+  dispatch(raw: string): Promise<void> {
+    if (classifyWsMessageLane(raw) === "read") {
+      return this.enqueueRead(raw);
+    }
+    const run = this.orderedChain.then(() => this.safeRun(raw));
+    this.orderedChain = run;
+    return run;
+  }
+
+  private async safeRun(raw: string): Promise<void> {
+    try {
+      await this.onMessage(raw);
+    } catch {
+      // `ClientConnection.onMessage` translates handler errors into protocol error frames; never stall the lane.
+    }
+  }
+
+  private enqueueRead(raw: string): Promise<void> {
+    return new Promise<void>((resolve) => {
+      const start = () => {
+        this.activeReads += 1;
+        void this.safeRun(raw).finally(() => {
+          this.activeReads -= 1;
+          const next = this.readQueue.shift();
+          if (next) next();
+          resolve();
+        });
+      };
+      if (this.activeReads < this.maxReadConcurrency) {
+        start();
+      } else {
+        this.readQueue.push(start);
+      }
+    });
+  }
 }
 
 export interface Gateway {
@@ -41,7 +134,9 @@ function tokenOf(req: IncomingMessage): string | undefined {
  */
 export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
   const connections = new Set<ClientConnection>();
+  const connectors = connectorsRoute(opts);
   const server = createServer((req, res) => {
+    if (connectors && req.url === "/v1/connectors") return void connectors(req,res);
     if (req.url === "/healthz") return void res.writeHead(200, { "content-type": "text/plain" }).end("ok");
     res.writeHead(404).end();
   });
@@ -76,10 +171,10 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
         opts,
       );
       connections.add(conn);
-      // Messages on a single connection are processed in order.
-      let chain: Promise<void> = Promise.resolve();
+      // Split frames into a strict FIFO ordered lane and a bounded-parallel read-only lane.
+      const dispatcher = new WsMessageDispatcher((raw) => conn.onMessage(raw), opts.readLaneConcurrency ?? 4);
       ws.on("message", (data) => {
-        chain = chain.then(() => conn.onMessage(data.toString()));
+        void dispatcher.dispatch(data.toString());
       });
       ws.on("close", () => {
         connections.delete(conn);

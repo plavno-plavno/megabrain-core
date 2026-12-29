@@ -177,7 +177,11 @@ describe("client-gateway: Два устройства", () => {
     expect(got2).toEqual(["one", "two", "three"]);
 
     sub1.unsubscribe();
+    expect(hub!.size).toBe(1);
+    expect(hub!.streamCount).toBe(1);
     sub2.unsubscribe();
+    expect(hub!.size).toBe(0);
+    expect(hub!.streamCount).toBe(0);
   });
 });
 
@@ -305,5 +309,16 @@ describe("client-gateway: TTL потока", () => {
     await port.publish(k, { type: "assistant.delta", responseId: "r1", text: "a" });
     const ttl = await port.redis.ttl(port.key(k));
     expect(ttl).toBeGreaterThan(0);
+  });
+
+  it("publishFast записывает доверенные дельты с монотонными курсорами и TTL", async () => {
+    const k = `fast-${randomUUID()}`;
+    const e1 = await port.publishFast(k, { type: "assistant.delta", responseId: "r1", text: "fast-1" });
+    const e2 = await port.publishFast(k, { type: "assistant.delta", responseId: "r1", text: "fast-2" });
+    expect(compareCursor(e1.cursor, e2.cursor)).toBeLessThan(0);
+    const ttl = await port.redis.ttl(port.key(k));
+    expect(ttl).toBeGreaterThan(0);
+    const res = await port.readAfter(k, undefined);
+    expect(res.records.map((r) => (r.event.type === "assistant.delta" ? r.event.text : ""))).toEqual(["fast-1", "fast-2"]);
   });
 });

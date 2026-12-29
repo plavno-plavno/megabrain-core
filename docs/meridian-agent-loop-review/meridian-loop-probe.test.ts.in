@@ -1,0 +1,126 @@
+import { appendFileSync } from "node:fs";
+import { it, expect } from "vitest";
+import {
+  createAgentTestEnv,
+  reply,
+  callTools,
+  tool,
+  runInput,
+} from "../testing/agent-env.js";
+const key = "mcp:erp/stock.get";
+for (const mode of [
+  "length",
+  "empty",
+  "budget",
+  "mixed",
+  "pair",
+  "stop",
+  "content-filter",
+]) {
+  it(
+    "observes " + mode,
+    async () => {
+      const t = await createAgentTestEnv({
+        setup: {
+          limits: {
+            maxTokens: mode === "budget" ? 15 : 100000,
+            maxSteps: 5,
+            timeoutMs: 30000,
+          },
+        },
+        tools: [tool(key)],
+        model: (req, n) => {
+          if (n > 0) return reply("Follow-up");
+          if (mode === "length")
+            return {
+              ...reply("Partial report: line one..."),
+              finishReason: "length",
+            };
+          if (mode === "empty") return reply("");
+          if (mode === "stop") return reply("Done.");
+          if (mode === "content-filter")
+            return { ...reply(""), finishReason: "content-filter" };
+          if (mode === "budget") return callTools([{ tool: key, id: "a" }], 20);
+          return callTools([
+            { tool: key, id: "a" },
+            { tool: key, id: "b" },
+          ]);
+        },
+        executeTool: ({ toolCallId }) =>
+          mode === "mixed" && toolCallId === "b"
+            ? { ok: false, error: { code: "missing", message: "missing" } }
+            : { ok: true, output: { value: 123 } },
+      });
+      try {
+        const result = await t.run(() =>
+          t.env.client.workflow.execute("agentWorkflow", {
+            workflowId: "probe-" + mode,
+            taskQueue: t.taskQueue,
+            args: [runInput({ kind: "farm" })],
+          }),
+        );
+        const obs = {
+          mode,
+          status: result.status,
+          text: result.text,
+          modelCalls: t.modelCalls.length,
+          toolCalls: t.toolCalls.length,
+          returned: t.modelCalls[1]?.request.messages
+            .filter((m) => m.role === "tool")
+            .map((m) => [m.toolCallId, !!m.isError]),
+        };
+        appendFileSync(process.env.OBS_LOG!, JSON.stringify(obs) + "\n");
+        expect(t.modelCalls.length).toBeGreaterThan(0);
+      } finally {
+        await t.teardown();
+      }
+    },
+    45000,
+  );
+}
+import { userMessageSignal, snapshotQuery } from "./messages.js";
+it("interactive history and stop reasons", async () => {
+  const t = await createAgentTestEnv({
+    model: (_req, n) =>
+      n === 0
+        ? { ...reply("Partial report: line one..."), finishReason: "length" }
+        : n === 1
+          ? reply("")
+          : reply("Done."),
+  });
+  try {
+    const h = await t.env.client.workflow.start("agentWorkflow", {
+      taskQueue: t.taskQueue,
+      workflowId: "interactive-probe",
+      args: [runInput({ kind: "harness", task: undefined })],
+    });
+    for (let i = 0; i < 3; i++) {
+      await h.signal(userMessageSignal, {
+        clientMessageId: "m" + i,
+        text: "Request " + i,
+      });
+      await expect
+        .poll(
+          () =>
+            t.published.filter((e) => e.type === "assistant.message").length,
+          { timeout: 12000 },
+        )
+        .toBeGreaterThan(i);
+    }
+    const snap = await h.query(snapshotQuery);
+    appendFileSync(
+      process.env.OBS_LOG!,
+      JSON.stringify({
+        mode: "interactive",
+        historyPerStep: t.modelCalls.map((c) => c.request.messages.length),
+        responses: t.published
+          .filter((e) => e.type === "assistant.message")
+          .map((e) => e.text),
+        status: snap.status,
+      }) + "\n",
+    );
+    await h.terminate();
+  } finally {
+    await t.teardown();
+  }
+}, 45000);

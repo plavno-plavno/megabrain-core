@@ -9,7 +9,7 @@ export const SPACE_EVENTS_TOPIC = "mb.space.events";
 export const IndexStatus = z.enum(["queued", "indexing", "ready", "failed"]);
 export type IndexStatus = z.infer<typeof IndexStatus>;
 
-export const ContextSourceKind = z.enum(["file", "audio", "image", "table", "thread", "connection"]);
+export const ContextSourceKind = z.enum(["file", "audio", "image", "table", "thread", "connection", "external_chat"]);
 export type ContextSourceKind = z.infer<typeof ContextSourceKind>;
 
 export const ContextModality = z.enum([
@@ -225,7 +225,20 @@ const spaceEventBase = {
   at: z.iso.datetime(),
 };
 
+export const ChatIndexEvent = z.strictObject({
+  event: z.literal("external_chat.changed"),
+  scope: z.literal("connectors"),
+  at: z.iso.datetime(),
+  sourceKind: z.literal("external_chat"),
+  tenant: z.string().regex(/^[\w-]{1,100}$/),
+  id: z.string().regex(/^[1-9]\d{0,18}$/),
+  bindingId: z.uuid(),
+  generation: z.number().int().positive(),
+});
+export type ChatIndexEvent = z.infer<typeof ChatIndexEvent>;
+
 export const SpaceEvent = z.discriminatedUnion("event", [
+  ChatIndexEvent,
   z.strictObject({
     event: z.literal("file.upserted"),
     ...spaceEventBase,
@@ -489,6 +502,7 @@ export const NamedContextSummary = z.object({
   verified: z.boolean().default(false),
   sensitivity: ContextSensitivity.optional(),
   expiresAt: z.iso.datetime().optional(),
+  expired: z.boolean().optional(),
   rules: z.record(z.string(), z.unknown()).optional(),
   departmentName: z.string().max(200).optional(),
   memberCount: z.number().int().nonnegative(),

@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { ApplicationFailure, defineSearchAttributeKey, SearchAttributeType } from "@temporalio/common";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { Worker } from "@temporalio/worker";
-import type { QuotaExceededDetail, ShownMessage } from "@megabrain/contracts";
+import type { QuotaExceededDetail, ShownMessage, ThreadDecision, ThreadReview } from "@megabrain/contracts";
 import { describe, expect, it } from "vitest";
 import { cancelSignal, taskResultSignal } from "../agent/messages.js";
 import { toolTaskQueue } from "../agent/dispatch.js";
@@ -23,8 +23,9 @@ const workflowsPath = fileURLToPath(
 async function createThreadEnv(opts?: {
   dispatchImpl?: SpaceThreadActivities["dispatchSpaceAgentRun"];
   dynamicConfig?: readonly string[];
+  review?: (input: ThreadReview) => Promise<ThreadDecision>;
 }) {
-  const env = await TestWorkflowEnvironment.createLocal({
+  const env = opts?.review ? await TestWorkflowEnvironment.createTimeSkipping() : await TestWorkflowEnvironment.createLocal({
     server: {
       searchAttributes: [
         "tenant",
@@ -38,6 +39,9 @@ async function createThreadEnv(opts?: {
     },
   });
 
+  if (opts?.review) await env.connection.operatorService.addSearchAttributes({
+    namespace: "default", searchAttributes: { status: 2 },
+  }).catch((e: Error) => { if (!e.message.includes("AlreadyExists")) throw e; });
   const published: StreamPublish[] = [];
   const dispatchCalls: Parameters<SpaceThreadActivities["dispatchSpaceAgentRun"]>[0][] = [];
   const summaryCalls: Parameters<NonNullable<SpaceThreadActivities["scheduleThreadSummary"]>>[0][] = [];
@@ -80,6 +84,8 @@ async function createThreadEnv(opts?: {
   const workers = await Promise.all([
     Worker.create({ connection: env.nativeConnection, taskQueue, workflowsPath }),
     Worker.create({ connection: env.nativeConnection, taskQueue: toolTaskQueue("system"), activities }),
+    ...(opts?.review ? [Worker.create({ connection: env.nativeConnection, taskQueue: toolTaskQueue("llm"),
+      activities: { reviewThreadParticipation: opts.review } })] : []),
   ]);
   const running = Promise.allSettled(workers.map((w) => w.run()));
 
@@ -257,7 +263,8 @@ describe("collaborative-spaces: SpaceThreadWorkflow", () => {
       await handle.signal(threadMessageSignal, { clientMessageId: "big-2", userId: "u2", userName: "Борис", text: bigChunk });
       await handle.signal(threadMessageSignal, { clientMessageId: "m-3", userId: "u1", userName: "Анна", text: "ok" });
 
-      await waitUntil(async () => testEnv.loadCalls.length >= 1);
+      // loadCalls records the activity start. The restored workflow still needs to process its result.
+      await waitUntil(async () => testEnv.loadCalls.length >= 1 && (await handle.query(threadSnapshotQuery)).ready);
       expect(testEnv.storeCalls.length).toBeGreaterThanOrEqual(1);
       expect(testEnv.loadCalls[0]).toBe(testEnv.storeCalls[0]);
 
@@ -478,4 +485,131 @@ describe("collaborative-spaces: SpaceThreadWorkflow", () => {
       await testEnv.teardown();
     }
   }, 30_000);
+});
+
+it("starts all unique mentions concurrently, shares context and isolates denials", async () => {
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  const t = await createThreadEnv({ dispatchImpl: async ({ agentId }) => {
+    if (agentId === "first") await blocked;
+    if (agentId.startsWith("denied")) throw ApplicationFailure.nonRetryable("refused", "RunRefused");
+    return { runId: "run-" + agentId, agentId, agentVersion: 1, agentTitle: agentId };
+  } });
+  try {
+    const handle = await t.env.client.workflow.start("spaceThreadWorkflow", {
+      workflowId: "thread/acme/s/t", taskQueue: t.taskQueue,
+      args: [{ tenant: "acme", spaceId: "s", threadId: "t", title: "Test", createdBy: "u" }],
+    });
+    const msg = { userId: "u", userName: "U", clientMessageId: "m", text: "Compare", attachments: ["docs/a.csv"],
+      mentions: ["agent:first", "user:user:2", "agent:denied1", "agent:second", "agent:denied2", "agent:first"] };
+    await handle.signal(threadMessageSignal, msg);
+    await handle.signal(threadMessageSignal, msg);
+    await waitUntil(async () => t.dispatchCalls.length === 4);
+    release();
+    await waitUntil(async () => (await handle.query(threadSnapshotQuery)).messageCount === 3);
+    const snap = await handle.query(threadSnapshotQuery);
+    expect(snap.activeRuns.map(a => a.agentId).sort()).toEqual(["first", "second"]);
+    expect(new Set(snap.messages.map(m => m.id)).size).toBe(3);
+    expect(t.dispatchCalls.every(d => d.prompt === t.dispatchCalls[0]!.prompt && d.attachments?.[0] === "docs/a.csv")).toBe(true);
+    expect(t.dispatchCalls).toHaveLength(4);
+  } finally {
+    release();
+    await t.teardown();
+  }
+}, 30000);
+
+describe("orchestrator participation", () => {
+  it("mediates a human discussion once, waits for tasks, nudges once and respects /quiet", async () => {
+    const calls: ThreadReview[] = [];
+    const t = await createThreadEnv({ review: async input => {
+      calls.push(input);
+      return calls.length === 1 ? { action: "mediate", version: 7, text: "Разделим запуск и доставку?" }
+        : input.stage === "idle" ? { action: "remind", version: 7, text: "Кто согласует макет?" }
+        : { action: "wait" };
+    } });
+    try {
+      const thread = await t.env.client.workflow.start("spaceThreadWorkflow", {
+        workflowId: "thread/acme/s/t", taskQueue: t.taskQueue,
+        args: [{ tenant: "acme", spaceId: "s", threadId: "t", title: "План", createdBy: "u" }],
+      });
+      let n = 0;
+      const send = (text: string, mentions?: string[]) => thread.signal(threadMessageSignal, {
+        text, clientMessageId: String(++n), userId: "user:" + (n % 2), userName: "Person", mentions,
+      });
+      const snap = () => thread.query(threadSnapshotQuery);
+      await send("Запуск в пятницу");
+      await send("Склад открывается в среду");
+      await waitUntil(async () => (await snap()).messageCount === 2);
+      await t.env.sleep("1 minute");
+      expect(calls).toHaveLength(0);
+      await t.env.sleep("1 minute");
+      await waitUntil(async () => (await snap()).messageCount === 3);
+      expect((await snap()).messages[2]).toMatchObject({ seq: 3, author: { id: "harness", agentVersion: 7 } });
+      expect(t.dispatchCalls).toHaveLength(0);
+      expect(calls[0]!.messages.map(m => m.speaker)).toEqual(["P1", "P2"]);
+      await t.env.sleep("1 day");
+      expect(calls).toHaveLength(1);
+      await send("Где макет?", ["agent:designer"]);
+      await waitUntil(async () => (await snap()).activeRuns.length === 1);
+      await t.env.sleep("5 hours");
+      expect(calls).toHaveLength(1);
+      await thread.signal(taskResultSignal, { taskId: "run-space-1", agentId: "designer", status: "completed",
+        title: "Макет", text: "Нужна проверка юриста", artifacts: [] });
+      await waitUntil(async () => (await snap()).messageCount === 5);
+      await t.env.sleep("3 minutes");
+      await waitUntil(async () => calls.length === 2);
+      expect(calls[1]!.messages.at(-1)?.kind).toBe("agent");
+      await t.env.sleep("5 hours");
+      await waitUntil(async () => (await snap()).messageCount === 6);
+      expect((await snap()).messages.at(-1)?.text).toBe("Кто согласует макет?");
+      await t.env.sleep("2 days");
+      expect(calls).toHaveLength(3);
+      await send("/quiet");
+      await send("Закрыто?");
+      await send("Уже всё.");
+      await waitUntil(async () => (await snap()).messageCount === 9);
+      await t.env.sleep("6 hours");
+      expect(calls).toHaveLength(3);
+      await send("/participate");
+      await send("Новая тема?");
+      await waitUntil(async () => (await snap()).messageCount === 11);
+      await t.env.sleep("5 hours");
+      await waitUntil(async () => calls.length === 4);
+      expect(calls[3]!.messages).toHaveLength(1);
+      await thread.signal(cancelSignal, { reason: "done" });
+      await thread.result();
+    } finally { await t.teardown(); }
+  }, 45000);
+
+  it("keeps publishing while the reviewer is thinking and discards a stale suggestion", async () => {
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    let started = false;
+    const t = await createThreadEnv({ review: async () => {
+      started = true;
+      await hold;
+      return { action: "mediate", text: "Stale", version: 1 };
+    } });
+    try {
+      const thread = await t.env.client.workflow.start("spaceThreadWorkflow", {
+        workflowId: "thread/acme/s/t", taskQueue: t.taskQueue,
+        args: [{ tenant: "acme", spaceId: "s", threadId: "t", title: "План", createdBy: "u" }],
+      });
+      const send = (text: string) => thread.signal(threadMessageSignal, {
+        text, clientMessageId: text, userId: "u", userName: "Alex",
+      });
+      await send("Пятница?");
+      await send("Среда?");
+      await waitUntil(async () => (await thread.query(threadSnapshotQuery)).messageCount === 2);
+      await t.env.sleep("91 seconds");
+      await waitUntil(async () => started);
+      await send("Решили!");
+      await waitUntil(async () => (await thread.query(threadSnapshotQuery)).messageCount === 3);
+      release();
+      await t.env.sleep("10 seconds");
+      await thread.signal(cancelSignal, { reason: "done" });
+      await thread.result();
+      expect(t.published.flatMap(p => p.events).map(e => e.type)).toEqual(Array(3).fill("thread.message"));
+    } finally { release(); await t.teardown(); }
+  }, 45000);
 });

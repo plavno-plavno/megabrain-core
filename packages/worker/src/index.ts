@@ -8,8 +8,25 @@ export {
   waitForDeploymentVersion,
   wakeWorkflowsOnVersion,
 } from "./deployment-admin.js";
-export { createRuntime, type Runtime, type RuntimeConfig, type RuntimeOverrides } from "./runtime.js";
-export { DEVICE_REVOKED_CHANNEL, handleCortexEvent, startCortexEventsConsumer, type CortexEventDeps } from "./cortex-events.js";
+export {
+  createRuntime,
+  createRuntimeCortexCaches,
+  createSharedRuntimeStores,
+  type Runtime,
+  type RuntimeCacheInvalidationEvent,
+  type RuntimeConfig,
+  type RuntimeCortexCaches,
+  type RuntimeOverrides,
+  type SharedRuntimeStores,
+} from "./runtime.js";
+export {
+  AsyncCatalogSyncQueue,
+  DEVICE_REVOKED_CHANNEL,
+  handleCortexEvent,
+  startCortexEventsConsumer,
+  type ConnectionCatalogChangedEvent,
+  type CortexEventDeps,
+} from "./cortex-events.js";
 export {
   createContextIngestActivities,
   createContextVisionActivities,

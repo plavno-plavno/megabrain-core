@@ -179,6 +179,7 @@ services:
     # Host network: cortex listens on 127.0.0.1, console on 127.0.0.1:${ADMIN_CONSOLE_PORT:-3200}.
     network_mode: host
     environment:
+      MERIDIAN_DEMO_DATA: "1"
       PORT: ${ADMIN_CONSOLE_PORT:-3200}
       HOSTNAME: 127.0.0.1
       CORTEX_URL: http://127.0.0.1:${CORTEX_PORT:-3100}

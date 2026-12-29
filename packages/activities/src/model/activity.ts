@@ -1,6 +1,7 @@
 import { ApplicationFailure, Context } from "@temporalio/activity";
 import type { HarnessEngine, HarnessEngines } from "@megabrain/contracts/cortex";
 import type { AuthorAttribution } from "@megabrain/contracts";
+import { withOrchestratorVoice } from "./orchestrator-voice.js";
 import { ModelError, type ModelPort, type ModelRequest, type ModelResponse } from "./port.js";
 
 export interface StreamMeta {
@@ -15,6 +16,8 @@ export interface DeltaSink {
   /** Discards the previous attempt's partial response: the client receives `assistant.reset`. */
   reset(streamKey: string, responseId: string, meta?: StreamMeta): Promise<void>;
   delta(streamKey: string, responseId: string, text: string, meta?: StreamMeta): Promise<void>;
+  /** Flushes any coalesced deltas for `(streamKey, responseId)` before step completion or reset. */
+  flush?(streamKey: string, responseId: string): Promise<void>;
 }
 
 export interface CallModelInput {
@@ -74,14 +77,21 @@ export function createModelActivities(deps: ModelActivityDeps) {
                   stream.meta
                     ? deps.sink?.delta(stream.key, stream.responseId, text, stream.meta)
                     : deps.sink?.delta(stream.key, stream.responseId, text),
+                ...(deps.sink.flush
+                  ? { onFlush: () => deps.sink?.flush?.(stream.key, stream.responseId) }
+                  : {}),
               }
             : {}),
         };
+        // Only visible orchestrator turns. Planning, evaluations and silent runs keep their own prompts.
+        const request = input.agentId === "harness" && stream && !input.request.responseSchema
+          ? withOrchestratorVoice(input.request, stream.meta?.spaceId ? "shared" : "private")
+          : input.request;
         if (engine === "deepseek") {
           const { deepseekStep } = await import("./deepseek-harness.js");
-          return { ...await deepseekStep(deps.port, input.request, hooks), engine };
+          return { ...await deepseekStep(deps.port, request, hooks), engine };
         }
-        const response = await deps.port.call(input.request, hooks);
+        const response = await deps.port.call(request, hooks);
         return engine ? { ...response, engine } : response;
       } catch (e) {
         if (e instanceof ModelError) {
@@ -94,6 +104,10 @@ export function createModelActivities(deps: ModelActivityDeps) {
           });
         }
         throw e;
+      } finally {
+        if (stream && deps.sink?.flush) {
+          await deps.sink.flush(stream.key, stream.responseId).catch(() => undefined);
+        }
       }
     },
   };

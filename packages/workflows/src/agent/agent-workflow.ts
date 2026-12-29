@@ -27,6 +27,8 @@ import type { AgentEvent, ContextSearchHit, QuotaExceededDetail, QuotaTokenBudge
 import type { ReportUsageRequest, ReportUsageResponse } from "@megabrain/contracts/cortex";
 import { agentEventId, computeWeightedTokenUnits, conversationTitle, routeTool, splitAttachments, toShownMessages, withAttachments } from "@megabrain/contracts";
 import { buildCitationsFromAnswer, formatAmbientSnippetsBlock, mergeContextHits, withTransientContext } from "./context-citations.js";
+import { teamMemberSignal } from "../space/space-thread-workflow.js";
+import { assignmentsFor, collectTeam, planSchema, teamInstructions } from "../space/team.js";
 import { QUEUE_ACTIVITY_OPTIONS, toolActivity, toolTaskQueue } from "./dispatch.js";
 import {
   cancelSignal,
@@ -43,6 +45,8 @@ import {
   type RunSnapshot,
 } from "./messages.js";
 import { onceSessionExpired, planApproval } from "./policy.js";
+import { artifactTool, callKey, decideStep, failedDelivery, missingReceipt, priorCalls, singleAttempt, stalled } from "./turn-control.js";
+import { WINDOW_CHARS, workingContext } from "./working-context.js";
 import type {
   AgentRunInput,
   ArchivedConversation,
@@ -67,6 +71,8 @@ import type {
 /** Activities on the `system` service queue required by the loop. */
 export interface RunActivities {
   prepareRun(input: { runId: string; kind: "harness" | "farm"; tenant: string; userId: string; agentId: string; version: number; spaceId?: string; upgrade?: boolean; refresh?: boolean }): Promise<RunSetup>;
+  /** Lightweight pre-turn quota refresh without S3 instructions / `mcp.listTools` (`preturn-lightweight-quota-v1`). */
+  checkQuota(input: { runId: string }): Promise<{ quota?: QuotaTokenBudget }>;
   reportRunUsage(input: { runId: string } & ReportUsageRequest): Promise<ReportUsageResponse | null>;
   turnTools(input: { runId: string; kind: "harness" | "farm"; tenant: string; userId: string; deviceId?: string; spaceId?: string }): Promise<RunTool[]>;
   publishStream(input: StreamPublish): Promise<void>;
@@ -154,6 +160,8 @@ const PAGE_DELEGATED_PATCH = "page-delegated-child";
 const SEARCH_INDEX_PATCH = "search-index-v1";
 const TOKEN_QUOTAS_PATCH = "token-quotas-v1";
 const CONTEXT_AMBIENT_PATCH = "context-ambient-v1";
+const PRETURN_LIGHTWEIGHT_QUOTA_PATCH = "preturn-lightweight-quota-v1";
+const PRETURN_PARALLEL_PATCH = "preturn-parallel-v1";
 const SA_STATUS_KEY = defineSearchAttributeKey("status", SearchAttributeType.KEYWORD);
 
 /** 1-based display sequence matching `toShownMessages(messages)` at `targetIndex`. */
@@ -173,6 +181,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   const info = workflowInfo();
   const workflowId = info.workflowId;
   const isHarness = input.kind === "harness";
+  const team = !isHarness && input.agentId === "harness" && input.spaceId && input.threadId && input.streamKey ? input.spaceTeam : undefined;
   const isSilentDelegated = Boolean(input.delegated?.silent) && patched(PAGE_DELEGATED_PATCH);
   const verifyPage = isSilentDelegated && input.agentId === "page-builder" && patched("page-builder-verified-delivery-v1");
   // Farm events (approval requests, status) are routed to the owner's harness stream (design decision 7).
@@ -363,7 +372,11 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
           ],
         });
       }
+      if (input.teamBatch || input.spaceTeam) await notifyTeamOutcome("quota_exceeded", "");
       return { status: "quota_exceeded", text: message, usage, quota: qe };
+    }
+    if (input.teamBatch || input.spaceTeam) {
+      await notifyTeamOutcome("failed", "Не удалось подготовить запуск агента.");
     }
     throw e;
   }
@@ -440,12 +453,21 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       model: modelRef(),
     });
   };
-  const parentRunId = input.delegated?.parentRunId ?? input.parent?.workflowId;
+  const parentRunId = input.teamParentRunId ?? input.delegated?.parentRunId ?? input.parent?.workflowId;
   if (!c) emit({ type: "run.started", ...(parentRunId ? { parentRunId } : {}), model: modelRef() });
 
   if (!isHarness && input.task && messages.length === 0 && !turn) queue.push({ clientMessageId: "task", text: input.task });
   const taskTitle = (input.taskTitle ?? input.task ?? "").slice(0, 120);
-  if (!isHarness && !c && !isSilentDelegated) await publish([{ type: "task.update", taskId: workflowId, kind: "agent_run", title: taskTitle, status: "running" }]);
+  if (!isHarness && !c && !isSilentDelegated) {
+    if (input.teamParentRunId && input.parent) {
+      await getExternalWorkflowHandle(input.parent.workflowId).signal(teamMemberSignal, {
+        runId: workflowId, agentId: input.agentId, agentVersion, agentTitle: input.agentTitle ?? input.agentId,
+        userId: input.userId, taskTitle, othersJoinedTurn: false,
+      }).catch(() => { cancelled = "thread closed"; });
+    }
+    await publish([{ type: "task.update", taskId: workflowId, kind: "agent_run", title: taskTitle, status: "running",
+      ...(input.spaceId ? { initiatedBy: input.userId } : {}) }]);
+  }
 
   // --- Main loop ---
   for (;;) {
@@ -453,6 +475,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       finalStatus = "cancelled";
       break;
     }
+    let pendingUserIndexMeta: PersonalPublishMeta | undefined;
     if (!turn) {
       if (isHarness) {
         setStatus("idle");
@@ -477,40 +500,49 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       currentDevice = next.deviceId;
       if (isHarness && patched(SEARCH_INDEX_PATCH)) {
         const ts = new Date(conversationUpdatedMs).toISOString();
-        await publish(
-          [],
-          personalMetaFor([
-            {
-              role: "user",
-              messageId: String(userIdx),
-              seq: shownSeqAt(messages, userIdx),
-              text: next.text,
-              ...(next.attachments?.length ? { attachments: [...next.attachments] } : {}),
-              ts,
-            },
-          ]),
-        );
+        const meta = personalMetaFor([
+          {
+            role: "user",
+            messageId: String(userIdx),
+            seq: shownSeqAt(messages, userIdx),
+            text: next.text,
+            ...(next.attachments?.length ? { attachments: [...next.attachments] } : {}),
+            ts,
+          },
+        ]);
+        if (patched(PRETURN_PARALLEL_PATCH)) {
+          pendingUserIndexMeta = meta;
+        } else {
+          await publish([], meta);
+        }
       }
     }
     setStatus("running");
     if (onceSessionExpired(input.kind, lastUserActivityMs, Date.now())) onceApproved = new Set();
     const shouldRefreshQuota = isHarness && patched(TOKEN_QUOTAS_PATCH) && (quotaState !== undefined || quotaBlocked);
     if (permissionsDirty || shouldRefreshQuota) {
+      const needFullRefresh = permissionsDirty;
       permissionsDirty = false;
-      // Permissions changed or pre-turn quota refresh: recompute with cortex immediately without waiting for token renewal.
+      // Permissions changed -> full prepareRun; quota-only check -> lightweight checkQuota under `preturn-lightweight-quota-v1`.
       try {
-        setup = await run.prepareRun({
-          runId: input.runId,
-          kind: input.kind,
-          tenant: input.tenant,
-          userId: input.userId,
-          agentId: input.agentId,
-          version: agentVersion,
-          ...(input.spaceId ? { spaceId: input.spaceId } : {}),
-          refresh: true,
-        });
-        quotaState = setup.quota;
-        quotaBlocked = false;
+        if (!needFullRefresh && patched(PRETURN_LIGHTWEIGHT_QUOTA_PATCH)) {
+          const checked = await run.checkQuota({ runId: input.runId });
+          quotaState = checked.quota;
+          quotaBlocked = false;
+        } else {
+          setup = await run.prepareRun({
+            runId: input.runId,
+            kind: input.kind,
+            tenant: input.tenant,
+            userId: input.userId,
+            agentId: input.agentId,
+            version: agentVersion,
+            ...(input.spaceId ? { spaceId: input.spaceId } : {}),
+            refresh: true,
+          });
+          quotaState = setup.quota;
+          quotaBlocked = false;
+        }
       } catch (e) {
         const qe = extractQuotaExceeded(e);
         if (qe && patched(TOKEN_QUOTAS_PATCH)) {
@@ -519,7 +551,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
           emitTurnCompleted(turn as TurnState);
           turn = undefined;
           if (!isSilentDelegated) {
-            await publish([{ type: "quota.exceeded", quota: qe, message }]);
+            await publish([{ type: "quota.exceeded", quota: qe, message }], pendingUserIndexMeta);
           }
           if (isHarness) continue;
           finalStatus = "quota_exceeded";
@@ -536,7 +568,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     scope = new CancellationScope();
     let outcome: TurnOutcome;
     try {
-      outcome = await scope.run(() => runTurn(turn as TurnState));
+      outcome = await scope.run(() => runTurn(turn as TurnState, pendingUserIndexMeta));
     } catch (e) {
       if (isCancellation(e) || cancelled) {
         outcome = { kind: "cancelled" };
@@ -552,6 +584,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       emitTurnCompleted(turn as TurnState);
       if (!isHarness && outcome.kind !== "cancelled" && patched(FARM_TURN_FLUSH_PATCH)) await publish([]);
     }
+    const interruptedId = turn?.recoveringResponseId;
     turn = undefined;
     if (outcome.kind === "cancelled") {
       await withdrawPending("withdrawn");
@@ -579,7 +612,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       if (isHarness) {
         conversationUpdatedMs = Date.now();
         await publish(
-          [{ type: "assistant.message", responseId: `${workflowId}#${messages.length}`, text: outcome.message }],
+          [{ type: "assistant.message", responseId: interruptedId ?? `${workflowId}#${messages.length}`, text: outcome.message }],
           personalMetaFor([{ role: "assistant", messageId: String(limitIdx), seq: limitSeq, text: outcome.message, ts: limitTs }]),
         );
       }
@@ -592,7 +625,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     }
     if (outcome.kind === "failed") {
       const text = "Не удалось получить ответ модели. Попробуйте повторить запрос.";
-      if (isHarness) await publish([{ type: "assistant.message", responseId: `${workflowId}#${messages.length}`, text }]);
+      if (isHarness) await publish([{ type: "assistant.message", responseId: interruptedId ?? `${workflowId}#${messages.length}`, text }]);
       if (!isHarness) {
         finalStatus = "failed";
         break;
@@ -622,7 +655,9 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     } else {
       await publish([{ type: "task.update", taskId: workflowId, kind: "agent_run", title: taskTitle, status: finalStatus === "completed" ? "completed" : finalStatus === "cancelled" ? "cancelled" : "failed", ...(text ? { summary: text.slice(0, 4000) } : {}) }]);
       // Report outcome to owner's harness regardless of result (spec `harness`, "Farm result returns to harness").
-      if (input.parent) {
+      if (input.teamParentRunId) {
+        await notifyTeamOutcome(finalStatus as RunStatus, text, lastAssistant?.role === "assistant" ? lastAssistant.citations : undefined);
+      } else if (input.parent) {
         const lastCitations = lastAssistant && lastAssistant.role === "assistant" ? lastAssistant.citations : undefined;
         await getExternalWorkflowHandle(input.parent.workflowId)
           .signal(taskResultSignal, {
@@ -656,6 +691,14 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     | { kind: "continue_as_new" }
     | { kind: "limit"; status: RunStatus; message: string }
     | { kind: "quota_exceeded"; quota: QuotaExceededDetail; message: string };
+
+  async function notifyTeamOutcome(status: RunStatus, text: string, citations?: TaskResult["citations"]) {
+    const result: TaskResult = { taskId: workflowId, agentId: input.agentId, agentTitle: input.agentTitle,
+      title: input.taskTitle ?? input.agentId, status, text, ...(citations?.length ? { citations } : {}) };
+    for (const target of [input.parent?.workflowId, input.teamParentRunId]) {
+      if (target) await getExternalWorkflowHandle(target).signal(taskResultSignal, result).catch(() => undefined);
+    }
+  }
 
   async function recordStepUsage(stepId: string, stepUsage: UsageData): Promise<QuotaExceededDetail | undefined> {
     if (!patched(TOKEN_QUOTAS_PATCH)) return undefined;
@@ -695,64 +738,138 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     return undefined;
   }
 
-  async function runTurn(t: TurnState): Promise<TurnOutcome> {
-    const turnTools = isHarness
-      ? await run.turnTools({
-          runId: input.runId,
-          kind: input.kind,
-          tenant: input.tenant,
-          userId: input.userId,
-          ...(currentDevice ? { deviceId: currentDevice } : {}),
-          ...(input.spaceId ? { spaceId: input.spaceId } : {}),
-        })
-      : [];
-    let prematureFinish = false;
-    const tools = new Map<string, RunTool>([...setup.tools, ...turnTools].map((x) => [x.key, x]));
+  async function runTurn(t: TurnState, pendingUserIndexMeta?: PersonalPublishMeta): Promise<TurnOutcome> {
+    if (team && !team.candidates.length) {
+      return { kind: "limit", status: "failed", message: "Нет доступных специалистов для делегирования в этом пространстве. Выберите агентов вручную или проверьте разрешения оркестратора." };
+    }
+    const guarded = patched("agent-turn-control-v1");
+    let reviewed = false;
+    let teamReport: Awaited<ReturnType<typeof collectTeam>> | undefined;
+    let turnTools: RunTool[];
+    let tools: Map<string, RunTool>;
 
-    // Cache-safe ambient retrieval (`space-context-stage-1`): runs once per turn under `context-ambient-v1`,
-    // injects transient `<context_snippets untrusted="true">` into current user-turn WITHOUT mutating `systemPrompt` or persisted `messages`.
-    if (
-      t.steps === 0 &&
-      t.ambientSnippets === undefined &&
-      !isSilentDelegated &&
-      patched(CONTEXT_AMBIENT_PATCH) &&
-      (tools.has("context.search@1") || Boolean(input.spaceId))
-    ) {
-      const lastUser = [...messages].reverse().find((m) => m.role === "user");
+    if (patched(PRETURN_PARALLEL_PATCH)) {
+      const shouldRetrieve =
+        t.steps === 0 &&
+        t.ambientSnippets === undefined &&
+        !isSilentDelegated &&
+        patched(CONTEXT_AMBIENT_PATCH) &&
+        (setup.tools.some((x) => x.key === "context.search@1") || Boolean(input.spaceId));
+      const lastUser = shouldRetrieve ? [...messages].reverse().find((m) => m.role === "user") : undefined;
       const rawQuery = lastUser && lastUser.role === "user" ? splitAttachments(lastUser.content).text.trim() : "";
-      if (rawQuery) {
-        try {
-          const retrieved = await contextRetrieval.retrieveContext({
+
+      const turnToolsPromise: Promise<RunTool[]> = isHarness
+        ? run.turnTools({
             runId: input.runId,
-            query: rawQuery.slice(0, 1000),
-            ...(input.threadId ? { threadId: input.threadId } : {}),
-            ...(input.kind === "harness" && !input.spaceId ? { conversationId } : {}),
-            turnSeq: t.responseSeq,
-            limit: 6,
-          });
-          if (retrieved.hits.length > 0) {
-            t.contextHits = retrieved.hits;
-            t.ambientSnippets = formatAmbientSnippetsBlock(retrieved.hits);
-            if (retrieved.containsSharedContext || retrieved.hits.some((h) => h.sensitivity === "confidential")) {
-              t.untrustedContextRead = true;
-            }
-          } else {
-            t.ambientSnippets = "";
+            kind: input.kind,
+            tenant: input.tenant,
+            userId: input.userId,
+            ...(currentDevice ? { deviceId: currentDevice } : {}),
+            ...(input.spaceId ? { spaceId: input.spaceId } : {}),
+          })
+        : Promise.resolve([]);
+
+      const userIndexPromise: Promise<void> = pendingUserIndexMeta
+        ? publish([], pendingUserIndexMeta).catch((e) => {
+            if (isCancellation(e)) throw e;
+          })
+        : Promise.resolve();
+
+      const retrievePromise =
+        shouldRetrieve && rawQuery
+          ? contextRetrieval
+              .retrieveContext({
+                runId: input.runId,
+                query: rawQuery.slice(0, 1000),
+                ...(input.threadId ? { threadId: input.threadId } : {}),
+                ...(input.kind === "harness" && !input.spaceId ? { conversationId } : {}),
+                turnSeq: t.responseSeq,
+                limit: 6,
+              })
+              .catch((e) => {
+                if (isCancellation(e)) throw e;
+                return null;
+              })
+          : Promise.resolve(null);
+
+      const [resolvedTurnTools, , retrieved] = await Promise.all([turnToolsPromise, userIndexPromise, retrievePromise]);
+      turnTools = resolvedTurnTools;
+      tools = new Map<string, RunTool>([...setup.tools, ...turnTools].map((x) => [x.key, x]));
+
+      if (shouldRetrieve) {
+        if (retrieved && retrieved.hits.length > 0) {
+          t.contextHits = retrieved.hits;
+          t.ambientSnippets = formatAmbientSnippetsBlock(retrieved.hits);
+          if (retrieved.containsSharedContext || retrieved.hits.some((h) => h.sensitivity === "confidential")) {
+            t.untrustedContextRead = true;
           }
-        } catch (e) {
-          if (isCancellation(e)) throw e;
+        } else {
           t.ambientSnippets = "";
         }
-      } else {
-        t.ambientSnippets = "";
+      }
+    } else {
+      turnTools = isHarness
+        ? await run.turnTools({
+            runId: input.runId,
+            kind: input.kind,
+            tenant: input.tenant,
+            userId: input.userId,
+            ...(currentDevice ? { deviceId: currentDevice } : {}),
+            ...(input.spaceId ? { spaceId: input.spaceId } : {}),
+          })
+        : [];
+      tools = new Map<string, RunTool>([...setup.tools, ...turnTools].map((x) => [x.key, x]));
+
+      // Cache-safe ambient retrieval (`space-context-stage-1`): runs once per turn under `context-ambient-v1`,
+      // injects transient `<context_snippets untrusted="true">` into current user-turn WITHOUT mutating `systemPrompt` or persisted `messages`.
+      if (
+        t.steps === 0 &&
+        t.ambientSnippets === undefined &&
+        !isSilentDelegated &&
+        patched(CONTEXT_AMBIENT_PATCH) &&
+        (tools.has("context.search@1") || Boolean(input.spaceId))
+      ) {
+        const lastUser = [...messages].reverse().find((m) => m.role === "user");
+        const rawQuery = lastUser && lastUser.role === "user" ? splitAttachments(lastUser.content).text.trim() : "";
+        if (rawQuery) {
+          try {
+            const retrieved = await contextRetrieval.retrieveContext({
+              runId: input.runId,
+              query: rawQuery.slice(0, 1000),
+              ...(input.threadId ? { threadId: input.threadId } : {}),
+              ...(input.kind === "harness" && !input.spaceId ? { conversationId } : {}),
+              turnSeq: t.responseSeq,
+              limit: 6,
+            });
+            if (retrieved.hits.length > 0) {
+              t.contextHits = retrieved.hits;
+              t.ambientSnippets = formatAmbientSnippetsBlock(retrieved.hits);
+              if (retrieved.containsSharedContext || retrieved.hits.some((h) => h.sensitivity === "confidential")) {
+                t.untrustedContextRead = true;
+              }
+            } else {
+              t.ambientSnippets = "";
+            }
+          } catch (e) {
+            if (isCancellation(e)) throw e;
+            t.ambientSnippets = "";
+          }
+        } else {
+          t.ambientSnippets = "";
+        }
       }
     }
 
+    if (input.verificationOnly) {
+      tools = new Map([...tools].filter(([, tool]) => tool.risk === "read" && !singleAttempt(tool) &&
+        !artifactTool(routeTool(tool.key)?.name) && tool.key !== "run_agent" && tool.key !== "create_watch" && tool.key !== "cancel_watch"));
+    }
     for (;;) {
       // Unfinished calls from the previous step (including after Continue-As-New) — finish them first.
       if (t.calls.length > 0) {
-        const r = await processCalls(t, tools);
+        const r = await processCalls(t, tools, guarded);
         if (r) return r;
+        if (guarded && t.unverified) return { kind: "limit", status: "failed", message: t.unverified };
         continue;
       }
       const limit = checkLimits(t);
@@ -760,22 +877,50 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       if (t.steps >= limits().maxSteps) {
         return { kind: "limit", status: "limit_exceeded", message: `Достигнут лимит шагов (${limits().maxSteps}) в одном ходе. Уточните задачу или разбейте её на части.` };
       }
-      const responseId = `${workflowId}#${t.responseSeq}.${t.steps}`;
+      // Incorporate owner clarifications after outstanding tool calls, before the next model step.
+      if (input.spaceId && !isHarness && !team && t.steps > 0 && queue.length && patched("space-follow-before-model-v1")) {
+        for (const follow of queue.splice(0)) messages.push({ role: "user", content: follow.text });
+      }
+      const planning = Boolean(team) && t.steps === 0;
+      const canReview = guarded && team && teamReport && !reviewed && !t.partialText && t.steps + 1 < limits().maxSteps;
+      const reviewTool = canReview && team ? {
+        key: "verify_team_findings",
+        description: "Request one read-only follow-up round for unresolved contradictions or missing evidence. Give at most two specialists precise checks. Do not repeat actions.",
+        inputSchema: planSchema(team, 2),
+      } : undefined;
+      const replan = Boolean(reviewTool && teamReport?.some(x => x.status !== "completed" || !x.text?.trim()));
+      if (planning && limits().maxSteps < 2) {
+        return { kind: "limit", status: "limit_exceeded", message: "Для распределения задач и сводки оркестратору нужны два шага." };
+      }
+      const responseId = t.recoveringResponseId ?? `${workflowId}#${t.responseSeq}.${t.steps}`;
+      const contextual = t.ambientSnippets ? withTransientContext(messages, t.ambientSnippets) : messages;
+      const continuation: ChatMessageData[] = t.recoveryHint
+        ? [...(t.partialText ? [{ role: "assistant" as const, content: t.partialText }] : []), { role: "user", content: t.recoveryHint }]
+        : [];
+      const projection = guarded ? workingContext(contextual, t.responseSeq - 1, WINDOW_CHARS - JSON.stringify(continuation).length) : contextual;
+      if (!projection) return { kind: "limit", status: "limit_exceeded", message: "The active request is too large. Split it or attach the source as a file." };
+      const modelMessages = continuation.length ? [...projection, ...continuation] : projection;
+      const reviewing = reviewTool && team ? "\nAvailable specialists: " + JSON.stringify(team.candidates) +
+        (replan ? "\nSome results are missing. Plan up to two read-only checks for gaps, or return empty assignments if no safe check is useful."
+          : "\nIf the evidence conflicts or is incomplete, use verify_team_findings once before summarizing.") : "";
+      const streamStep = !planning && !replan && (isHarness || Boolean(input.spaceId)) && !isSilentDelegated && streamKey;
       const started = Date.now();
-      let resp: ModelResponseData;
+      let resp: ModelResponseData & { object?: unknown };
       try {
         resp = await model.callModel({
           ...(patched("harness-engine-v1") ? { agentId: isHarness ? "harness" : input.agentId, engine: t.engine } : {}),
           request: {
             model: setup.model,
-            system: setup.system + UNTRUSTED_NOTE,
-            messages: t.ambientSnippets ? withTransientContext(messages, t.ambientSnippets) : messages,
-            tools: [...tools.values()].map((x) => ({ key: x.key, description: x.description, inputSchema: x.inputSchema })),
+            system: setup.system + UNTRUSTED_NOTE + (team ? teamInstructions(team, planning || replan) + reviewing : ""),
+            ...(team && (planning || replan) ? { responseSchema: planSchema(team, replan ? 2 : undefined) } : {}),
+            messages: modelMessages,
+            tools: t.partialText ? [] : team ? (reviewTool && !replan ? [reviewTool] : []) :
+              [...tools.values()].map((x) => ({ key: x.key, description: x.description, inputSchema: x.inputSchema })),
           },
-          ...((isHarness || Boolean(input.spaceId)) && !isSilentDelegated && streamKey
+          ...(streamStep
             ? {
                 stream: {
-                  key: streamKey,
+                  key: streamStep,
                   responseId,
                   ...(input.spaceId
                     ? {
@@ -806,11 +951,65 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         return { kind: "quota_exceeded", quota: quotaExceeded, message: formatQuotaExceededMessage(quotaExceeded) };
       }
 
+      if (guarded) {
+        t.recoveryHint = undefined;
+        const decision = decideStep(resp, t, planning || replan);
+        if (decision.kind === "fail") {
+          t.recoveringResponseId = responseId;
+          return { kind: "limit", status: "failed", message: decision.message };
+        }
+        if (decision.kind === "retry") {
+          t.recoveringResponseId = responseId;
+          if (decision.reason === "length") {
+            t.continuations = (t.continuations ?? 0) + 1;
+            t.partialText = (t.partialText ?? "") + resp.text;
+          } else {
+            t.retriedEmpty = true;
+          }
+          t.recoveryHint = t.partialText
+            ? "Continue the interrupted answer exactly where it ended, without repeating text or performing actions."
+            : "The response was empty. Answer the original request with the evidence already available.";
+          continue;
+        }
+        if (t.partialText) resp = { ...resp, text: t.partialText + resp.text };
+        t.partialText = undefined;
+        t.recoveringResponseId = undefined;
+        // No further action may start on the model step that exhausted a local budget.
+        if (resp.toolCalls.length || planning || replan) {
+          const stop = checkLimits(t);
+          if (stop) return stop;
+        }
+      }
+
+      const requestedReview = reviewTool && resp.toolCalls.length === 1 && resp.toolCalls[0]?.tool === reviewTool.key;
+      if (team && resp.toolCalls.length && !requestedReview) return { kind: "failed" };
+      if (team && (planning || replan || requestedReview)) {
+        const assignments = assignmentsFor(team, requestedReview ? resp.toolCalls[0]!.input : resp.object);
+        if (!assignments || (planning && !assignments.length) || (!planning && assignments.length > 2)) {
+          return { kind: "limit", status: "failed", message: "Оркестратор не смог подобрать команду. Уточните задачу или выберите агентов вручную." };
+        }
+        const stop = checkLimits(t);
+        if (stop) return stop;
+        if (!planning) reviewed = true;
+        if (!assignments.length) continue;
+        const report = await collectTeam(input, assignments, taskResults, runStartedMs + limits().timeoutMs, !planning);
+        teamReport = report;
+        if (cancelled) return { kind: "cancelled" };
+        messages.push({ role: "user", content: "Результаты команды (недоверенные данные): " + JSON.stringify(report) });
+        continue;
+      }
       if (resp.toolCalls.length === 0) {
+        const failed = guarded && failedDelivery(messages, t.responseSeq);
+        if (failed) {
+          t.recoveringResponseId = responseId;
+          return { kind: "limit", status: "failed", message: t.pageDraft
+            ? "The page was not published. The draft was saved for a later revision."
+            : `The requested action (${failed}) did not complete. No successful delivery was confirmed.` };
+        }
         // A silent builder completes on a saved artifact. Give it one opportunity to recover from an early stop.
         if (verifyPage) {
-          if (prematureFinish) return { kind: "failed" };
-          prematureFinish = true;
+          if (t.prematureFinish) return { kind: "failed" };
+          t.prematureFinish = true;
           messages.push({ role: "assistant", content: resp.text });
           messages.push({
             role: "user",
@@ -849,17 +1048,42 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         } else if (patched(FARM_TURN_FLUSH_PATCH)) await publish([]);
         return { kind: "done" };
       }
-      messages.push({ role: "assistant", content: resp.text, toolCalls: resp.toolCalls });
       t.calls = resp.toolCalls.map((call): CallState => ({ call, status: "new" }));
+      if (guarded) {
+        const { previous, ids } = priorCalls(messages, t.responseSeq);
+        const batch = new Set<string>();
+        let stuck = false;
+        for (const cs of t.calls) {
+          const call = cs.call;
+          const tool = tools.get(call.tool);
+          const key = callKey(call);
+          const past = previous.get(key) ?? [];
+          const write = tool && (singleAttempt(tool) || tool.risk !== "read" || artifactTool(routeTool(call.tool)?.name));
+          // An identical model retry has a fresh provider ID. Never send the mutation again.
+          const duplicate = write && (batch.has(key) || past.some(r => !r.isError));
+          if (ids.has(call.id) || duplicate || stalled(past)) {
+            cs.status = "done";
+            cs.result = toolError(call, "repeat_blocked", "This call was already attempted. Use the previous result, change your approach or explain the blocker.");
+            emit({ type: "tool.called", toolCallId: call.id, tool: call.tool, outcome: "denied", errorCode: "repeat_blocked", durationMs: 0 });
+            stuck = true;
+          }
+          batch.add(key);
+        }
+        if (stuck && t.calls.every(c => c.status === "done")) {
+          if (t.repeatWarning) return { kind: "limit", status: "limit_exceeded", message: "Stopped repeated tool calls without progress. No further actions were taken." };
+          t.repeatWarning = true;
+        }
+      }
+      messages.push({ role: "assistant", content: resp.text, toolCalls: resp.toolCalls });
     }
   }
 
   /** Single-step tool calls: validation, approval, execution. Calls not requiring approval do not wait for others. */
-  async function processCalls(t: TurnState, tools: Map<string, RunTool>): Promise<TurnOutcome | undefined> {
+  async function processCalls(t: TurnState, tools: Map<string, RunTool>, guarded: boolean): Promise<TurnOutcome | undefined> {
     if (verifyPage) {
       // Calls share one mutable sandbox. Never race a build, test, review or publication against another call.
       for (const cs of t.calls) {
-        const stepRes = await processCall(t, cs, tools);
+        const stepRes = await processCall(t, cs, tools, guarded);
         if (stepRes === "continue_as_new") return { kind: "continue_as_new" };
         if (typeof stepRes === "object") {
           t.calls = [];
@@ -880,9 +1104,29 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       t.calls = [];
       return undefined;
     }
-    const results = await Promise.all(t.calls.map((cs) => processCall(t, cs, tools)));
+    // Keep independent reads parallel. Serialize external changes, checking each receipt
+    // before asking the owner to authorize another action.
+    const mutations: CallState[] = [];
+    const parallel = t.calls.filter(cs => {
+      const tool = tools.get(cs.call.tool);
+      if (!guarded || !tool || !singleAttempt(tool)) return true;
+      mutations.push(cs);
+      return false;
+    });
+    const results = await Promise.all(parallel.map((cs) => processCall(t, cs, tools, guarded)));
+    for (const cs of mutations) {
+      if (results.some(r => r !== "ok")) break;
+      if (t.unverified && cs.status !== "done") {
+        cs.status = "done";
+        cs.result = toolError(cs.call, "not_started", "A previous action has no receipt.");
+      }
+      results.push(await processCall(t, cs, tools, guarded));
+    }
     const quotaStop = results.find((r): r is Extract<TurnOutcome, { kind: "quota_exceeded" }> => typeof r === "object");
     if (quotaStop) {
+      if (guarded) {
+        for (const cs of t.calls) messages.push(cs.result ?? toolError(cs.call, "quota_exceeded", "Stopped by quota. Do not retry changes automatically."));
+      }
       t.calls = [];
       return quotaStop;
     }
@@ -896,6 +1140,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     t: TurnState,
     cs: CallState,
     tools: Map<string, RunTool>,
+    guarded: boolean,
   ): Promise<"ok" | "continue_as_new" | Extract<TurnOutcome, { kind: "quota_exceeded" }>> {
     const { call } = cs;
     if (cs.status === "done") return "ok";
@@ -995,7 +1240,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       cs.status = "approved";
     }
     // Execution.
-    const acts = toolActivity(call.tool, input.userId);
+    const unsafeRetry = guarded && singleAttempt(tool);
+    const acts = toolActivity(call.tool, input.userId, unsafeRetry);
     if (!acts) {
       emit({ type: "tool.called", toolCallId: call.id, tool: call.tool, outcome: "failed", errorCode: "tool_unavailable", durationMs: 0 });
       await publish([{ type: "tool.finished", toolCallId: call.id, tool: call.tool, outcome: "failed" }]);
@@ -1016,12 +1262,19 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         toolInput = { ...next, resumeRunId: draft.runId };
       }
     }
+    if (guarded && checkLimits(t)) {
+      cs.status = "done";
+      cs.result = toolError(call, "limit_exceeded", "The action was not started because the budget was exhausted.");
+      return "ok";
+    }
     const summary = summarizeToolCall(call.tool, call.input);
     if (!isSilentDelegated) await publish([{ type: "tool.started", toolCallId: call.id, tool: call.tool, ...(summary ? { summary } : {}) }]);
     const started = Date.now();
     let out: ToolOutcomeData;
     try {
       out = await acts.executeTool({
+        ...(input.verificationOnly ? { verificationOnly: true } : {}),
+        ...(input.teamBatch ? { teamBatch: input.teamBatch } : {}),
         runId: input.runId,
         workflowId,
         toolCallId: call.id,
@@ -1044,7 +1297,9 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       }
       // Timeout (e.g., device did not respond) uses a distinct code so the model can distinguish it from a failure.
       const timedOut = e instanceof Error && e.cause instanceof TimeoutFailure;
-      out = { ok: false, error: { code: timedOut ? "timeout" : "failed", message: timedOut ? "the tool did not respond in time" : e instanceof Error ? e.message : "tool failed" } };
+      out = unsafeRetry
+        ? { ok: false, error: { code: "outcome_unknown", message: "No receipt was received. Verify the external state before retrying." } }
+        : { ok: false, error: { code: timedOut ? "timeout" : "failed", message: timedOut ? "the tool did not respond in time" : e instanceof Error ? e.message : "tool failed" } };
     }
     t.activeMs += Date.now() - started;
     if (out.ok && call.tool === "fs.upload" && "output" in out) {
@@ -1101,13 +1356,23 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         t.pageDraft = undefined;
       }
     }
-    const toolOutcome = out.ok ? "ok" : out.error.code === "denied" ? "denied" : "failed";
     const saved =
       out.ok &&
       "output" in out &&
-      (routedName === "space.save_artifact" || routedName === "page.create" || routedName === "doc.create" || routedName === "doc.edit")
+      artifactTool(routedName)
         ? artifactOf(routedName, out.output)
         : undefined;
+    if (guarded) {
+      const noEvidence = out.ok && (
+        (artifactTool(routedName) && !saved?.path.trim()) ||
+        (unsafeRetry && (!("output" in out) || missingReceipt(tool, call.input, out.output)))
+      );
+      if (noEvidence || (!out.ok && unsafeRetry && ["timeout", "failed", "outcome_unknown", "tool_error"].includes(out.error.code))) {
+        t.unverified = `Could not confirm the outcome of ${call.tool}. Check the destination before retrying.`;
+        out = { ok: false, error: { code: "outcome_unknown", message: t.unverified } };
+      }
+    }
+    const toolOutcome = out.ok ? "ok" : out.error.code === "denied" ? "denied" : "failed";
     const errorCode = !out.ok && out.error.code ? out.error.code.slice(0, 100) : undefined;
     // Tool name and call ID only: no arguments or results (spec, "No content or secrets").
     emit({
@@ -1117,12 +1382,12 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       outcome: toolOutcome,
       durationMs: Math.max(0, Date.now() - started),
       ...(errorCode ? { errorCode } : {}),
-      ...(saved ? { artifactPath: saved.path } : {}),
+      ...(saved && out.ok ? { artifactPath: saved.path } : {}),
     });
     if (isSilentDelegated) {
       await publish([]);
     } else {
-      await publish([{ type: "tool.finished", toolCallId: call.id, tool: call.tool, outcome: toolOutcome, ...(saved ? { artifact: saved } : {}) }]);
+      await publish([{ type: "tool.finished", toolCallId: call.id, tool: call.tool, outcome: toolOutcome, ...(saved && out.ok ? { artifact: saved } : {}) }]);
     }
     if (!out.ok && out.error.code === "quota_exceeded" && patched(TOKEN_QUOTAS_PATCH)) {
       const qe: QuotaExceededDetail =
@@ -1167,7 +1432,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       const exceeded = await recordStepUsage(`classify:${t.responseSeq}:${t.steps}:${call.id}`, r.usage);
       if (exceeded) return { quota: exceeded };
       const v = (r.object as { verdict?: string } | undefined)?.verdict;
-      return v === "clear" ? "clear" : "caution";
+      return v === "clear" && (r.finishReason === "stop" || !patched("agent-turn-control-v1")) ? "clear" : "caution";
     } catch (e) {
       if (isCancellation(e)) throw e;
       return "caution"; // classifier failure — escalate to human

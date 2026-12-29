@@ -246,104 +246,114 @@ export class PostgresWorkspaceSearchStore implements WorkspaceSearchStore {
       // Align pg_trgm word_similarity threshold so `<%` uses the GIN `gin_trgm_ops` index.
       await client.query("SELECT set_config('pg_trgm.word_similarity_threshold', '0.35', true)");
 
-      const matchCte = `
-        WITH q AS (
-          SELECT
-            websearch_to_tsquery('russian', $3) AS q_ru,
-            websearch_to_tsquery('english', $3) AS q_en,
-            websearch_to_tsquery('simple', $3)  AS q_simple,
-            CASE WHEN $4::text IS NOT NULL THEN to_tsquery('russian', $4) ELSE NULL END AS q_pref_ru,
-            CASE WHEN $4::text IS NOT NULL THEN to_tsquery('english', $4) ELSE NULL END AS q_pref_en,
-            CASE WHEN $4::text IS NOT NULL THEN to_tsquery('simple', $4)  ELSE NULL END AS q_pref_simple
-        )
-      `;
-
-      const matchWhere = `
-        d.tenant = $1
-        AND d.scope = ANY($2::text[])
-        AND (d.entity_type <> 'file' OR COALESCE(d.file_path, d.entity_id) NOT LIKE '.derived/%')
-        AND (
-          (q.q_ru <> ''::tsquery AND d.tsv_ru @@ q.q_ru)
-          OR (q.q_en <> ''::tsquery AND d.tsv_en @@ q.q_en)
-          OR (q.q_simple <> ''::tsquery AND d.tsv_simple @@ q.q_simple)
-          OR (q.q_pref_ru IS NOT NULL AND q.q_pref_ru <> ''::tsquery AND d.tsv_ru @@ q.q_pref_ru)
-          OR (q.q_pref_en IS NOT NULL AND q.q_pref_en <> ''::tsquery AND d.tsv_en @@ q.q_pref_en)
-          OR (q.q_pref_simple IS NOT NULL AND q.q_pref_simple <> ''::tsquery AND d.tsv_simple @@ q.q_pref_simple)
-          OR ($6::boolean AND (d.title % $3 OR d.body % $3 OR $3 <% d.title OR $3 <% d.body))
-          OR d.title ILIKE $5 ESCAPE '\\'
-          OR d.body ILIKE $5 ESCAPE '\\'
-        )
-      `;
-
-      const countRes = await client.query<{ entity_type: IndexedEntityType; cnt: number }>(
-        `${matchCte}
-         SELECT d.entity_type, COUNT(*)::int AS cnt
-         FROM search_documents d
-         CROSS JOIN q
-         WHERE ${matchWhere}
-         GROUP BY d.entity_type`,
-        [q.tenant, scopes, norm, prefixTs, likePattern, useTrgm],
-      );
-
-      const totals = { spaces: 0, chats: 0, threads: 0, files: 0 };
-      let filteredTotal = 0;
-      const typeSet = types ? new Set(types) : null;
-      for (const r of countRes.rows) {
-        const cat = categoryOfEntityType(r.entity_type);
-        totals[cat] += r.cnt;
-        if (!typeSet || typeSet.has(r.entity_type)) {
-          filteredTotal += r.cnt;
-        }
-      }
-
-      if (filteredTotal <= offset) {
-        return { hits: [], totalByCategory: totals, filteredTotal, hasMore: false };
-      }
-
-      const rowsRes = await client.query<PgSearchRow>(
-        `${matchCte}
+      // Single-pass CTE: materializes matched rows once, computes category counts and ranked page in 1 SQL round-trip,
+      // and uses `ts_filter(tsv_*, '{a}')` on the stored tsvector columns instead of 4× runtime `to_tsvector(..., d.title)`.
+      const combinedRes = await client.query<{
+        counts_json: Record<string, number> | null;
+        rows_json: PgSearchRow[] | null;
+      }>(
+        `WITH q AS (
+           SELECT
+             websearch_to_tsquery('russian', $3) AS q_ru,
+             websearch_to_tsquery('english', $3) AS q_en,
+             websearch_to_tsquery('simple', $3)  AS q_simple,
+             CASE WHEN $4::text IS NOT NULL THEN to_tsquery('russian', $4) ELSE NULL END AS q_pref_ru,
+             CASE WHEN $4::text IS NOT NULL THEN to_tsquery('english', $4) ELSE NULL END AS q_pref_en,
+             CASE WHEN $4::text IS NOT NULL THEN to_tsquery('simple', $4)  ELSE NULL END AS q_pref_simple
+         ),
+         matched AS MATERIALIZED (
+           SELECT
+             d.tenant, d.scope, d.entity_type, d.entity_id,
+             d.space_id, d.conversation_id, d.thread_id, d.message_id, d.message_seq,
+             d.file_path, d.media_type, d.report_path,
+             d.title, d.body,
+             d.author_kind, d.author_id, d.author_name,
+             d.updated_at,
+             d.tsv_ru, d.tsv_en, d.tsv_simple
+           FROM search_documents d
+           CROSS JOIN q
+           WHERE d.tenant = $1
+             AND d.scope = ANY($2::text[])
+             AND (d.entity_type <> 'file' OR COALESCE(d.file_path, d.entity_id) NOT LIKE '.derived/%')
+             AND (
+               (q.q_ru <> ''::tsquery AND d.tsv_ru @@ q.q_ru)
+               OR (q.q_en <> ''::tsquery AND d.tsv_en @@ q.q_en)
+               OR (q.q_simple <> ''::tsquery AND d.tsv_simple @@ q.q_simple)
+               OR (q.q_pref_ru IS NOT NULL AND q.q_pref_ru <> ''::tsquery AND d.tsv_ru @@ q.q_pref_ru)
+               OR (q.q_pref_en IS NOT NULL AND q.q_pref_en <> ''::tsquery AND d.tsv_en @@ q.q_pref_en)
+               OR (q.q_pref_simple IS NOT NULL AND q.q_pref_simple <> ''::tsquery AND d.tsv_simple @@ q.q_pref_simple)
+               OR ($6::boolean AND (d.title % $3 OR d.body % $3 OR $3 <% d.title OR $3 <% d.body))
+               OR d.title ILIKE $5 ESCAPE '\\'
+               OR d.body ILIKE $5 ESCAPE '\\'
+             )
+         ),
+         counts AS (
+           SELECT entity_type, COUNT(*)::int AS cnt
+           FROM matched
+           GROUP BY entity_type
+         ),
+         ranked AS (
+           SELECT
+             m.tenant, m.scope, m.entity_type, m.entity_id,
+             m.space_id, m.conversation_id, m.thread_id, m.message_id, m.message_seq,
+             m.file_path, m.media_type, m.report_path,
+             m.title, m.body,
+             m.author_kind, m.author_id, m.author_name,
+             m.updated_at,
+             (
+               GREATEST(
+                 CASE WHEN q.q_ru <> ''::tsquery THEN ts_rank_cd(m.tsv_ru, q.q_ru) ELSE 0 END,
+                 CASE WHEN q.q_en <> ''::tsquery THEN ts_rank_cd(m.tsv_en, q.q_en) ELSE 0 END,
+                 CASE WHEN q.q_simple <> ''::tsquery THEN ts_rank_cd(m.tsv_simple, q.q_simple) ELSE 0 END,
+                 CASE WHEN q.q_pref_ru IS NOT NULL AND q.q_pref_ru <> ''::tsquery THEN ts_rank_cd(m.tsv_ru, q.q_pref_ru) * 0.9 ELSE 0 END,
+                 CASE WHEN q.q_pref_en IS NOT NULL AND q.q_pref_en <> ''::tsquery THEN ts_rank_cd(m.tsv_en, q.q_pref_en) * 0.9 ELSE 0 END,
+                 CASE WHEN q.q_pref_simple IS NOT NULL AND q.q_pref_simple <> ''::tsquery THEN ts_rank_cd(m.tsv_simple, q.q_pref_simple) * 0.9 ELSE 0 END
+               ) * 2.0
+               + CASE
+                   WHEN m.title ILIKE $5 ESCAPE '\\' THEN 2.0
+                   WHEN (q.q_ru <> ''::tsquery AND ts_filter(m.tsv_ru, '{a}') @@ q.q_ru)
+                     OR (q.q_en <> ''::tsquery AND ts_filter(m.tsv_en, '{a}') @@ q.q_en)
+                     OR (q.q_simple <> ''::tsquery AND ts_filter(m.tsv_simple, '{a}') @@ q.q_simple)
+                     OR (q.q_pref_simple IS NOT NULL AND q.q_pref_simple <> ''::tsquery AND ts_filter(m.tsv_simple, '{a}') @@ q.q_pref_simple)
+                     OR ($6::boolean AND $3 <% m.title)
+                   THEN 1.2
+                   ELSE 0.0
+                 END
+               + GREATEST(
+                   CASE WHEN $6::boolean THEN word_similarity($3, m.title) * 1.5 ELSE 0 END,
+                   CASE WHEN $6::boolean THEN word_similarity($3, m.body) ELSE 0 END
+                 )
+               + (0.15 / (1.0 + GREATEST(0.0, EXTRACT(EPOCH FROM (now() - m.updated_at)) / 86400.0) / 30.0))
+             )::float8 AS score
+           FROM matched m
+           CROSS JOIN q
+           WHERE ($7::text[] IS NULL OR m.entity_type = ANY($7::text[]))
+           ORDER BY score DESC, m.updated_at DESC
+           LIMIT $8 OFFSET $9
+         )
          SELECT
-           d.tenant, d.scope, d.entity_type, d.entity_id,
-           d.space_id, d.conversation_id, d.thread_id, d.message_id, d.message_seq,
-           d.file_path, d.media_type, d.report_path,
-           d.title, d.body,
-           d.author_kind, d.author_id, d.author_name,
-           d.updated_at,
-           (
-             GREATEST(
-               CASE WHEN q.q_ru <> ''::tsquery THEN ts_rank_cd(d.tsv_ru, q.q_ru) ELSE 0 END,
-               CASE WHEN q.q_en <> ''::tsquery THEN ts_rank_cd(d.tsv_en, q.q_en) ELSE 0 END,
-               CASE WHEN q.q_simple <> ''::tsquery THEN ts_rank_cd(d.tsv_simple, q.q_simple) ELSE 0 END,
-               CASE WHEN q.q_pref_ru IS NOT NULL AND q.q_pref_ru <> ''::tsquery THEN ts_rank_cd(d.tsv_ru, q.q_pref_ru) * 0.9 ELSE 0 END,
-               CASE WHEN q.q_pref_en IS NOT NULL AND q.q_pref_en <> ''::tsquery THEN ts_rank_cd(d.tsv_en, q.q_pref_en) * 0.9 ELSE 0 END,
-               CASE WHEN q.q_pref_simple IS NOT NULL AND q.q_pref_simple <> ''::tsquery THEN ts_rank_cd(d.tsv_simple, q.q_pref_simple) * 0.9 ELSE 0 END
-             ) * 2.0
-             + CASE
-                 WHEN d.title ILIKE $5 ESCAPE '\\' THEN 2.0
-                 WHEN (q.q_ru <> ''::tsquery AND to_tsvector('russian', d.title) @@ q.q_ru)
-                   OR (q.q_en <> ''::tsquery AND to_tsvector('english', d.title) @@ q.q_en)
-                   OR (q.q_simple <> ''::tsquery AND to_tsvector('simple', d.title) @@ q.q_simple)
-                   OR (q.q_pref_simple IS NOT NULL AND q.q_pref_simple <> ''::tsquery AND to_tsvector('simple', d.title) @@ q.q_pref_simple)
-                   OR ($6::boolean AND $3 <% d.title)
-                 THEN 1.2
-                 ELSE 0.0
-               END
-             + GREATEST(
-                 CASE WHEN $6::boolean THEN word_similarity($3, d.title) * 1.5 ELSE 0 END,
-                 CASE WHEN $6::boolean THEN word_similarity($3, d.body) ELSE 0 END
-               )
-             + (0.15 / (1.0 + GREATEST(0.0, EXTRACT(EPOCH FROM (now() - d.updated_at)) / 86400.0) / 30.0))
-           )::float8 AS score
-         FROM search_documents d
-         CROSS JOIN q
-         WHERE ${matchWhere}
-           AND ($7::text[] IS NULL OR d.entity_type = ANY($7::text[]))
-         ORDER BY score DESC, d.updated_at DESC
-         LIMIT $8 OFFSET $9`,
+           COALESCE((SELECT jsonb_object_agg(entity_type, cnt) FROM counts), '{}'::jsonb) AS counts_json,
+           COALESCE((SELECT jsonb_agg(to_jsonb(r)) FROM ranked r), '[]'::jsonb) AS rows_json`,
         [q.tenant, scopes, norm, prefixTs, likePattern, useTrgm, types, limit, offset],
       );
 
-      const hits = rowsRes.rows.map((r) => buildSearchHit(toDocRow(r), norm, Number(r.score)));
+      const row = combinedRes.rows[0];
+      const countsObj = row?.counts_json ?? {};
+      const totals = { spaces: 0, chats: 0, threads: 0, files: 0 };
+      let filteredTotal = 0;
+      const typeSet = types ? new Set(types) : null;
+      for (const [entityType, rawCnt] of Object.entries(countsObj)) {
+        const cnt = Number(rawCnt ?? 0);
+        const et = entityType as IndexedEntityType;
+        const cat = categoryOfEntityType(et);
+        totals[cat] += cnt;
+        if (!typeSet || typeSet.has(et)) {
+          filteredTotal += cnt;
+        }
+      }
+
+      const rawRows = Array.isArray(row?.rows_json) ? row.rows_json : [];
+      const hits = rawRows.map((r) => buildSearchHit(toDocRow(r), norm, Number(r.score)));
       return {
         hits,
         totalByCategory: totals,

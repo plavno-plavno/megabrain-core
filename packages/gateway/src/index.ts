@@ -1,7 +1,14 @@
 /** Client↔platform WebSocket gateway (spec `client-gateway`). */
 export const PACKAGE_NAME = "@megabrain/gateway";
 export { ClientConnection, CLOSE_AUTH_EXPIRED, CLOSE_REVOKED, type ClientSocket, type ConnectionDeps } from "./connection.js";
-export { startGateway, type Gateway, type GatewayOptions } from "./server.js";
+export {
+  classifyWsMessageLane,
+  PARALLEL_READ_MESSAGE_TYPES,
+  startGateway,
+  WsMessageDispatcher,
+  type Gateway,
+  type GatewayOptions,
+} from "./server.js";
 export { ApprovalRejectedError, ConversationError, type RuntimePort } from "./runtime-port.js";
 export { TemporalRuntime } from "./temporal-runtime.js";
 export { followDeviceRevocations, followSpaceRevocations, type RevocationSubscriber } from "./revocation-feed.js";

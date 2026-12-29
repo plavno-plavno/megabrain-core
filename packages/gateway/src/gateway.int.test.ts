@@ -703,4 +703,14 @@ describe("collaborative-spaces: Мультиплексирование подп�
     await viewer.close();
     await outsider.close();
   });
+
+  it("perf-commonize-stage-2: параллельная полоса чтения не блокирует user.message в том же WS-соединении", async () => {
+    const c = await t.connect(await t.sessionToken("user:42"));
+    c.send({ type: "threads.list", requestId: "tl-fast", spaceId: "spc_team" });
+    c.send({ type: "user.message", clientMessageId: "um-nonblock", text: "привет без блокировки" });
+    const listing = await c.waitFor((m) => m.type === "threads.listing" && m.requestId === "tl-fast");
+    expect(listing.type).toBe("threads.listing");
+    expect(t.runtime.messages.some((m) => m.clientMessageId === "um-nonblock")).toBe(true);
+    await c.close();
+  });
 });

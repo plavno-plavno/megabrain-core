@@ -56,6 +56,18 @@ describe("tool-execution: Повтор после сбоя воркера", () =
 });
 
 describe("run-authorization: Инструмент вне токена", () => {
+  it("rechecks the current grant for a verification-only specialist before executing MCP", async () => {
+    const execute = vi.fn(async () => "changed");
+    const acts = createToolActivities({
+      handlers: [{ name: "mcp:erp", execute }],
+      permissions: { get: async () => ({ allows: () => true, tool: () => ({ risk: "write" }) }) },
+      blobs: new MemoryBlobStore(),
+    });
+    const result = await new MockActivityEnvironment().run(acts.executeTool, { ...baseInput, verificationOnly: true });
+    expect(result).toMatchObject({ ok: false, error: { code: "denied" } });
+    expect(execute).not.toHaveBeenCalled();
+  });
+
   it("инструмент вне разрешённого списка -> denied, handler не вызывается", async () => {
     const handler: ToolHandler = {
       name: "mcp:erp",
@@ -234,4 +246,28 @@ describe("tool-execution: Вызов с секретом", () => {
   it("секреты короче 6 символов не маскируются", () => {
     expect(redactSecrets("x abc y", ["abc"])).toBe("x abc y");
   });
+});
+
+it("reserves a team write per record across runs, allows retries, other targets, reads and later requests", async () => {
+  const owners = new Map<string, string>();
+  const execute = vi.fn(async () => "saved");
+  const acts = createToolActivities({
+    handlers: [{ name: "mcp:erp", execute }],
+    permissions: { get: async () => ({ allows: () => true, tool: (key: string) => ({ risk: key.endsWith("read") ? "read" : "write" }) }) },
+    blobs: new MemoryBlobStore(),
+    claimTeamWrite: async (key, run) => {
+      if (!owners.has(key)) owners.set(key, run);
+      return owners.get(key) === run;
+    },
+  });
+  const env = new MockActivityEnvironment();
+  const input = { ...baseInput, teamBatch: "m1", spaceId: "s", threadId: "t", input: { orderId: 1, qty: 2 } };
+  const other = { ...input, runId: "r2", input: { orderId: 1, qty: 5 } };
+  expect((await env.run(acts.executeTool, input)).ok).toBe(true);
+  expect((await env.run(acts.executeTool, input)).ok).toBe(true);
+  expect(await env.run(acts.executeTool, other)).toMatchObject({ ok: false, error: { code: "team_write_conflict" } });
+  expect((await env.run(acts.executeTool, { ...other, tool: "mcp:erp/po.read" })).ok).toBe(true);
+  expect((await env.run(acts.executeTool, { ...other, input: { orderId: 2 } })).ok).toBe(true);
+  expect((await env.run(acts.executeTool, { ...other, teamBatch: "m2" })).ok).toBe(true);
+  expect(execute).toHaveBeenCalledTimes(5);
 });

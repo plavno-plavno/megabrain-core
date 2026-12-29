@@ -66,6 +66,8 @@ export interface ModelCallHooks {
   readonly signal?: AbortSignal;
   /** Response text delta as it is generated. */
   readonly onDelta?: (text: string) => void | Promise<void>;
+  /** Flushes any buffered/coalesced text deltas when the stream ends or aborts. */
+  readonly onFlush?: () => void | Promise<void>;
   /** Liveness signal: invoked on every stream chunk. */
   readonly onProgress?: () => void;
 }

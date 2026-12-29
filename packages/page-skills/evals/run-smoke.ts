@@ -58,7 +58,7 @@ import { Slide, SlideDeck } from "./kit";
 
 export default function App() {
   return (
-    <SlideDeck title="Платформа генерации страниц Megabrain" footer="Техревью Q2 2026">
+    <SlideDeck title="Платформа генерации страниц meridian0" footer="Техревью Q2 2026">
       <Slide variant="title" title="Конструктор страниц" subtitle="6-фазный цикл в air-gap песочнице Electron 45.7.0" notes="Представьте цель презентации за 30 секунд." />
       <Slide title="Почему не плоский Markdown" notes="Сравните читаемость длинных отчётов и интерактивных дашбордов.">
         <ul className="space-y-4">

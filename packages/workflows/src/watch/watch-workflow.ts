@@ -26,8 +26,17 @@ export const resumeWatchSignal = defineSignal("resume");
 export const watchStateQuery = defineQuery<WatchState>("watchState");
 
 export interface WatchActivities {
-  checkWatchTarget(input: { watchId: string; url: string; check: number }): Promise<{ ok: boolean; hash?: string; ref?: string; error?: string; retryAfterMs?: number }>;
-  evaluateWatchCondition(input: { condition: string; ref: string; model: { provider: string; id: string } }): Promise<{ matched: boolean; evidence: string }>;
+  checkWatchTarget(input: {
+    watchId: string;
+    url: string;
+    chat?: { tenant: string; owner: string; scope: string };
+    check: number;
+  }): Promise<{ ok: boolean; hash?: string; ref?: string; error?: string; retryAfterMs?: number }>;
+  evaluateWatchCondition(input: {
+    condition: string;
+    ref: string;
+    model: { provider: string; id: string };
+  }): Promise<{ matched: boolean; evidence: string }>;
 }
 export interface NotifyActivities {
   notifyOwner(input: { tenant: string; userId: string; notificationId: string; title: string; body: string; channel?: "email" | "whatsapp" }): Promise<{ delivered: string }>;
@@ -169,7 +178,12 @@ export async function watchWorkflow(input: WatchInput): Promise<WatchState> {
 
     let snap: Awaited<ReturnType<WatchActivities["checkWatchTarget"]>>;
     try {
-      snap = await web.checkWatchTarget({ watchId: spec.id, url: spec.target.url, check: checks + 1 });
+      snap = await web.checkWatchTarget({
+        watchId: spec.id,
+        url: spec.target.url,
+        ...(spec.target.kind === "external_chat" ? { chat: { tenant: spec.owner.tenant, owner: spec.owner.userId, scope: spec.target.scope } } : {}),
+        check: checks + 1,
+      });
     } catch (e) {
       // Failure of the activity itself (timeout, worker unavailable) is a check error, not the end of the watch.
       snap = { ok: false, error: e instanceof Error ? e.message : "check failed" };

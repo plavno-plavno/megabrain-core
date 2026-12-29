@@ -7,6 +7,7 @@
  * (`MB_EMBEDDING_URL`, `MB_EMBEDDING_MODEL`, `MB_EMBEDDING_API_KEY`, `MB_EMBEDDING_DIMS`), and batches
  * inputs by `batchSize`.
  */
+import { Context as ActivityContext } from "@temporalio/activity";
 import type { InternalEmbeddingConfig } from "@megabrain/contracts/cortex";
 import type { SecretReader } from "../secrets/vault.js";
 
@@ -41,6 +42,10 @@ export interface EmbeddingClientOptions {
   readonly timeoutMs?: number;
   readonly now?: () => number;
   readonly fetch?: typeof fetch;
+}
+
+export interface EmbedBatchOptions {
+  readonly onBatchComplete?: (progress: { readonly done: number; readonly total: number }) => void;
 }
 
 export interface EmbedBatchResult {
@@ -165,7 +170,7 @@ export class EmbeddingClient {
    * Computes embeddings for a list of strings in batches of `batchSize`.
    * Returns `null` when embeddings are disabled (lexical-only fallback mode).
    */
-  async embedBatch(texts: readonly string[]): Promise<EmbedBatchResult | null> {
+  async embedBatch(texts: readonly string[], opts?: EmbedBatchOptions): Promise<EmbedBatchResult | null> {
     const rt = await this.resolveRuntime();
     if (!rt) return null;
     if (texts.length === 0) {
@@ -194,6 +199,7 @@ export class EmbeddingClient {
         }
         allEmbeddings.push(vec);
       }
+      opts?.onBatchComplete?.({ done: allEmbeddings.length, total: texts.length });
     }
 
     return {
@@ -264,25 +270,86 @@ export class EmbeddingClient {
   }
 }
 
+export interface StagingObjectStore {
+  getOptional(key: string): Promise<{ readonly bytes: Uint8Array } | undefined>;
+  put(key: string, body: Buffer | Uint8Array, mediaType: string): Promise<unknown>;
+  remove?(key: string): Promise<void>;
+}
+
 export interface EmbedTextsInput {
-  readonly texts: readonly string[];
+  readonly texts?: readonly string[];
+  /** S3 staging key holding JSON array of `{ embeddingInput: string }` or `string[]` (`ingest-s3-staging-v1`). */
+  readonly stagingKey?: string;
+  /** S3 staging key where computed embeddings JSON (`number[][]`) will be written (`ingest-s3-staging-v1`). */
+  readonly embeddingsKey?: string;
 }
 
 export interface EmbedTextsOutput {
   readonly enabled: boolean;
   readonly embeddings: number[][];
+  readonly embeddingsKey?: string;
   readonly model: string;
   readonly dimensions: number;
   readonly generation: number;
 }
 
-/** Temporal activities served on the `tools-embed` task queue (`space-context-stage-1`). */
-export function createEmbedActivities(client: EmbeddingClient) {
+/** Temporal activities served on the `tools-embed` task queue (`space-context-stage-1` + `perf-commonize-stage-2`). */
+export function createEmbedActivities(client: EmbeddingClient, stagingObjects?: StagingObjectStore) {
   return {
     async embedTexts(input: EmbedTextsInput): Promise<EmbedTextsOutput> {
-      const res = await client.embedBatch(input.texts);
+      let texts: readonly string[];
+      if (input.stagingKey) {
+        if (!stagingObjects) {
+          throw new EmbeddingError("staging object store is not configured for S3-staged embedTexts", false);
+        }
+        const staged = await stagingObjects.getOptional(input.stagingKey);
+        if (!staged) {
+          throw new EmbeddingError(`staged chunks object not found: ${input.stagingKey}`, true);
+        }
+        const parsed = JSON.parse(Buffer.from(staged.bytes).toString("utf8")) as unknown;
+        if (!Array.isArray(parsed)) {
+          throw new EmbeddingError(`invalid staged chunks payload at ${input.stagingKey}`, false);
+        }
+        texts = parsed.map((item) => {
+          if (typeof item === "string") return item;
+          if (item && typeof item === "object" && typeof (item as { embeddingInput?: unknown }).embeddingInput === "string") {
+            return (item as { embeddingInput: string }).embeddingInput;
+          }
+          if (item && typeof item === "object" && typeof (item as { body?: unknown }).body === "string") {
+            return (item as { body: string }).body;
+          }
+          return "";
+        });
+      } else {
+        texts = input.texts ?? [];
+      }
+
+      const res = await client.embedBatch(texts, {
+        onBatchComplete: (progress) => {
+          try {
+            ActivityContext.current().heartbeat(progress);
+          } catch {
+            // Outside Temporal activity context (direct call or unit test).
+          }
+        },
+      });
       if (!res) {
         return { enabled: false, embeddings: [], model: "", dimensions: 0, generation: 0 };
+      }
+      if (input.stagingKey && input.embeddingsKey && stagingObjects) {
+        await stagingObjects.put(
+          input.embeddingsKey,
+          Buffer.from(JSON.stringify(res.embeddings), "utf8"),
+          "application/json",
+        );
+        return {
+          enabled: true,
+          embeddings: [],
+          embeddingsKey: input.embeddingsKey,
+          model: res.model,
+          dimensions: res.dimensions,
+          generation: res.generation,
+        };
       }
       return {
         enabled: true,

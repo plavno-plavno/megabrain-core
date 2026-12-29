@@ -84,7 +84,7 @@ export function mailboxSender(opts: { gmailBaseUrl?: string; graphBaseUrl?: stri
       const text = `${n.body}${n.link ? `\n\n${n.link}` : ""}`;
       if (box.provider === "google") {
         const raw = [
-          `From: megabrain <${box.address}>`,
+          `From: meridian0 <${box.address}>`,
           `To: ${box.address}`,
           `Subject: ${mimeWord(n.title)}`,
           `Message-ID: <${encodeURIComponent(n.notificationId)}@megabrain>`,

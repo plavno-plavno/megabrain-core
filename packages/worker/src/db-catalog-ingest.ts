@@ -355,22 +355,25 @@ export async function syncDbCatalogForConnection(
     ];
   }
 
+  // Build `T` unique table chunks once (independent of scope) and deduplicate embeddings across `S` scopes!
+  const uniqueTableEntries: UpsertDbCatalogEntryInput[] = parsedTables.map((tbl) => ({
+    connectionId: normConn,
+    scope: scopes[0]!,
+    engine: db.engine,
+    title: db.title,
+    schemaName: tbl.schemaName,
+    tableName: tbl.tableName,
+    columns: tbl.columns,
+    foreignKeys: tbl.foreignKeys,
+    description: tbl.description,
+    sampleQueries: buildSampleQueries(db.engine, tbl.schemaName, tbl.tableName, tbl.columns),
+    allowedTools,
+  }));
+
   const entries: UpsertDbCatalogEntryInput[] = [];
   for (const scope of scopes) {
-    for (const tbl of parsedTables) {
-      entries.push({
-        connectionId: normConn,
-        scope,
-        engine: db.engine,
-        title: db.title,
-        schemaName: tbl.schemaName,
-        tableName: tbl.tableName,
-        columns: tbl.columns,
-        foreignKeys: tbl.foreignKeys,
-        description: tbl.description,
-        sampleQueries: buildSampleQueries(db.engine, tbl.schemaName, tbl.tableName, tbl.columns),
-        allowedTools,
-      });
+    for (const template of uniqueTableEntries) {
+      entries.push({ ...template, scope });
     }
   }
 
@@ -378,11 +381,11 @@ export async function syncDbCatalogForConnection(
   await deps.contextStore.deleteDbCatalogForConnection(input.tenant, normConn);
   await deps.contextStore.replaceDbCatalogForConnection(input.tenant, normConn, entries);
 
-  const chunks = entries.map((e) => buildCatalogChunk(e));
+  const uniqueChunks = uniqueTableEntries.map((e) => buildCatalogChunk(e));
   let embedRes: { readonly embeddings: number[][]; readonly model: string; readonly dims: number; readonly generation: number } | null = null;
-  if (deps.embedTexts && chunks.length > 0) {
+  if (deps.embedTexts && uniqueChunks.length > 0) {
     try {
-      embedRes = await deps.embedTexts(chunks.map((c) => c.body));
+      embedRes = await deps.embedTexts(uniqueChunks.map((c) => c.body));
     } catch {
       embedRes = null;
     }
@@ -390,23 +393,25 @@ export async function syncDbCatalogForConnection(
 
   const state = await deps.contextStore.getIndexState(input.tenant);
   const versionId = `cat-${Date.now()}`;
-  for (let i = 0; i < entries.length; i += 1) {
-    const entry = entries[i]!;
-    const chunk = chunks[i]!;
-    const embedding = embedRes?.embeddings[i] ?? null;
-    await deps.contextStore.replaceSourceChunks({
-      tenant: input.tenant,
-      scope: entry.scope,
-      sourceKind: "connection",
-      sourceId: `${normConn}/${entry.schemaName}.${entry.tableName}`,
-      versionId,
-      title: chunk.title,
-      mediaType: "application/vnd.megabrain.db-catalog+json",
-      embedModel: embedRes?.model ?? state.activeModel ?? "lexical-only",
-      embedDims: embedding ? (embedRes?.dims ?? embedding.length) : 0,
-      embedGeneration: embedding ? (embedRes?.generation ?? state.activeGeneration) : state.activeGeneration,
-      chunks: [{ ...chunk, embedding }],
-    });
+  for (const scope of scopes) {
+    for (let t = 0; t < uniqueTableEntries.length; t += 1) {
+      const entry = uniqueTableEntries[t]!;
+      const chunk = uniqueChunks[t]!;
+      const embedding = embedRes?.embeddings[t] ?? null;
+      await deps.contextStore.replaceSourceChunks({
+        tenant: input.tenant,
+        scope,
+        sourceKind: "connection",
+        sourceId: `${normConn}/${entry.schemaName}.${entry.tableName}`,
+        versionId,
+        title: chunk.title,
+        mediaType: "application/vnd.megabrain.db-catalog+json",
+        embedModel: embedRes?.model ?? state.activeModel ?? "lexical-only",
+        embedDims: embedding ? (embedRes?.dims ?? embedding.length) : 0,
+        embedGeneration: embedding ? (embedRes?.generation ?? state.activeGeneration) : state.activeGeneration,
+        chunks: [{ ...chunk, embedding }],
+      });
+    }
   }
 
   return {

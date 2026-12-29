@@ -1,27 +1,36 @@
-# Стек для ручной проверки с десктоп-клиентом
+# Локальный запуск meridian0 с десктоп-клиентом
 
-`packages/worker/scripts/dev-stack.ts` поднимает в одном процессе шлюз и исполняющий контур на стенде:
+Инструкция рассчитана на настроенный стенд с Node.js 24, установленными зависимостями и заполненными файлами `.env` и `.env.local`. Каталоги репозиториев сохранили прежние имена. Из корня meridian0-core запустите инфраструктуру и соберите пакеты.
 
-- шлюз `ws://127.0.0.1:18443/v1/connect` проверяет сессионные токены по ключам **настоящего** megabrain-cortex (`MB_CORTEX_URL`, по умолчанию `http://127.0.0.1:3100`);
-- агенты, права и токены полномочий пока выдаёт заглушка cortex (внутренний API runtime в cortex ещё не готов, его группы 4–8); пользователи из `MB_DEV_USERS` (по умолчанию `user:1,user:2`) получают права пользователя `user:42` фикстуры заглушки;
-- события cortex (`device.revoked` и др.) читаются из Redpanda стенда: отзыв устройства в cortex закрывает его соединение со шлюзом;
-- модель — DeepSeek, ключ из `.env.local` (`DEEPSEEK_API_KEY`).
+```bash
+COMPOSE_PROFILES=connectors,context-db pnpm stand:up
+pnpm build
+docker compose -f infra/stand/compose.yaml --profile cortex up -d --build cortex-admin
+```
 
-Порядок запуска:
+Для входа в [консоль](http://localhost:3200) в файле `../megabrain-cortex/.env` задайте `CORTEX_ADMIN_REDIRECT_URI=http://localhost:3200/auth/callback`. Если включён Active Directory, дополнительно запустите `docker compose -f infra/stand/compose.yaml --profile directory up -d directory`. OpenBao на стенде работает в режиме разработки и теряет секреты при перезапуске. Проверьте ключ модели и пароль чтения каталога в настройках Cortex.
 
-1. Стенд: `pnpm stand:up`.
-2. megabrain-cortex на `127.0.0.1:3100` с `CORTEX_KAFKA_BROKERS=127.0.0.1:19092` (см. README cortex).
-3. `pnpm build`, затем из `packages/worker`:
+## Запуск приложений
+
+Выполните команды в отдельных терминалах из корня meridian0-core.
+
+1. Запустите API Cortex и дождитесь ответа [Swagger](http://127.0.0.1:3100/docs).
+
    ```bash
-   node --env-file=../../.env.local --experimental-strip-types scripts/dev-stack.ts
+   cd ../megabrain-cortex
+   npm run build && npm run migration:run && npm run start:prod
    ```
-4. Проверка без клиента:
-   ```bash
-   MB_SMOKE_EMAIL=… MB_SMOKE_PASSWORD=… node --experimental-strip-types scripts/dev-smoke.ts
-   ```
-   Скрипт входит в cortex, регистрирует устройство, открывает соединение и ждёт ответа модели.
-5. Десктоп-клиент: `MB_CORTEX_URL=http://127.0.0.1:3100 MB_GATEWAY_URL=ws://127.0.0.1:18443/v1/connect pnpm start` (megabrain-client).
 
-Хранилище пространства (`fs.upload`) в стек не входит.
+2. Запустите шлюз, Space и воркеры командой `infra/stand/scripts/dev-stack.sh`. Скрипт обновляет токены служебных учётных записей стенда. При успешном запуске в журнале появятся адрес шлюза `ws://127.0.0.1:18443/v1/connect` и адрес Cortex `http://127.0.0.1:3100`.
+3. Запустите Electron командой `../megabrain-client/scripts/stand.sh`. Скрипт собирает изменённые исходники и использует сохранённый профиль стенда.
+
+## Проверка без клиента
+
+Скрипт входит в Cortex, регистрирует тестовое устройство и отправляет модели сообщение. Задайте `MB_SMOKE_EMAIL` и `MB_SMOKE_PASSWORD` в окружении.
+
+```bash
+cd packages/worker
+node --experimental-strip-types scripts/dev-smoke.ts
+```
 
 Для локальной отладки генерации страниц (`page-builder`) воркер поднимает очередь `tools-sandbox` в режиме `MB_SANDBOX_MODE=process` (используется установленный `packages/page-sandbox` с headless Electron `45.7.0`, `--no-sandbox --ozone-platform=headless`); для проверки в air-gap контейнере задайте `MB_SANDBOX_MODE=container` и `MB_SANDBOX_RUNTIME=runsc-sandbox`.

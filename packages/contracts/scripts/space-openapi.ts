@@ -64,7 +64,7 @@ const technical = [{ technicalToken: [] }];
 const doc = {
   openapi: "3.1.0",
   info: {
-    title: "megabrain Space-сервис",
+    title: "meridian0 Space-сервис",
     version: "1.0.0",
     description:
       "Пространство пользователя: каталог, файлы, загрузка с устройства, артефакты агентов и гранты на запуск. " +

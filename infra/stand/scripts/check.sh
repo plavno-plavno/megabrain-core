@@ -8,7 +8,7 @@ fail=0
 ok() { printf '  %-28s ok\n' "$1"; }
 bad() { printf '  %-28s FAIL %s\n' "$1" "$2"; fail=1; }
 
-echo "megabrain stand (tenant=${MB_TENANT})"
+echo "meridian0 stand (tenant=${MB_TENANT})"
 $DC exec -T postgres pg_isready -U temporal >/dev/null 2>&1 && ok postgres || bad postgres "not ready"
 dbs=$($DC exec -T postgres psql -U temporal -Atc "select datname from pg_database" 2>/dev/null)
 for db in temporal temporal_visibility megabrain; do

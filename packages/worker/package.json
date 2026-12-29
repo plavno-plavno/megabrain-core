@@ -42,6 +42,7 @@
     "@megabrain/cortex-stub": "workspace:*",
     "@megabrain/docx-kit": "workspace:*",
     "@megabrain/gateway": "workspace:*",
+    "@temporalio/testing": "1.27.0",
     "undici": "^8.14.1"
   }
 }

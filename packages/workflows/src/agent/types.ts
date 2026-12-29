@@ -93,6 +93,15 @@ export interface CallState {
 
 /** Unfinished turn — carried over if Continue-As-New occurred while awaiting approval. */
 export interface TurnState {
+  /** Recovery hints never become user utterances in the durable transcript. */
+  continuations?: number;
+  retriedEmpty?: boolean;
+  partialText?: string;
+  recoveringResponseId?: string;
+  recoveryHint?: string;
+  repeatWarning?: boolean;
+  prematureFinish?: boolean;
+  unverified?: string;
   engine?: HarnessEngine;
   pageDraft?: { runId: string; brief: string; retried: boolean };
   steps: number;
@@ -173,6 +182,16 @@ export interface AgentRunInput {
   readonly streamKey?: string;
   /** Parent run (harness or SpaceThreadWorkflow) to report the outcome to. */
   readonly parent?: { readonly workflowId: string; readonly taskId: string };
+  /** Explicit Space team requests only. Normal @harness turns keep their existing tools. */
+  readonly spaceTeam?: {
+    readonly candidates: readonly { id: string; title: string; description: string }[];
+    readonly attachments?: readonly string[];
+  };
+  /** Also report this specialist's outcome to the coordinator. */
+  readonly teamParentRunId?: string;
+  /** A second round may only collect evidence. */
+  readonly verificationOnly?: boolean;
+  readonly teamBatch?: string;
   /** Platform-delegated silent child run (e.g., `page-builder` started by `page.create@1`). */
   readonly delegated?: { readonly parentRunId: string; readonly silent?: boolean };
   readonly carried?: CarriedState;

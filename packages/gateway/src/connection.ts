@@ -294,7 +294,11 @@ export class ClientConnection {
         threadId: m.threadId,
         messages,
         pendingApprovals: [],
-        tasks: [],
+        tasks: (snap?.activeRuns ?? []).slice(-500).map((run) => ({
+          taskId: run.runId, kind: "agent_run", status: "running", initiatedBy: run.userId,
+          title: run.taskTitle ?? run.agentTitle,
+          author: { kind: "agent", id: run.agentId, name: run.agentTitle, agentVersion: run.agentVersion },
+        })),
         ...(meta ? { lastReadSeq: meta.lastReadSeq, otherReadWatermark: meta.otherReadWatermark } : {}),
       });
       sub = await this.deps.hub.subscribe(streamKey, last, send);

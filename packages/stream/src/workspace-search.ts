@@ -359,8 +359,24 @@ export function buildSearchSnippet(
 
   const prefix = winStart > 0 ? "…" : "";
   const suffix = winEnd < clean.length ? "…" : "";
-  const snippet = `${prefix}${clean.slice(winStart, winEnd).trim()}${suffix}`;
-  return { snippet, snippetHighlights: findHighlightSpans(snippet, query) };
+  const rawWindow = clean.slice(winStart, winEnd);
+  const leadingTrim = rawWindow.length - rawWindow.trimStart().length;
+  const trimmedWindow = rawWindow.trim();
+  const effectiveStart = winStart + leadingTrim;
+  const effectiveEnd = effectiveStart + trimmedWindow.length;
+  const snippet = `${prefix}${trimmedWindow}${suffix}`;
+  const prefixOffset = prefix.length;
+
+  // Project precomputed `allSpans` onto `[effectiveStart, effectiveEnd)` instead of re-scanning with regex.
+  const projected: SearchHighlightSpan[] = [];
+  for (const s of allSpans) {
+    if (s.end <= effectiveStart) continue;
+    if (s.start >= effectiveEnd) break;
+    const start = Math.max(s.start, effectiveStart) - effectiveStart + prefixOffset;
+    const end = Math.min(s.end, effectiveEnd) - effectiveStart + prefixOffset;
+    if (end > start) projected.push({ start, end });
+  }
+  return { snippet, snippetHighlights: mergeHighlightSpans(projected, snippet.length, 100) };
 }
 
 export function inferFileSection(filePath: string | null | undefined): SearchFileSection | undefined {

@@ -3,6 +3,7 @@
 // (MB_BUILD_ID) from env; full list in docs/runbook/deploy.md, "Environment Variables".
 import { DeviceRevocations, SpaceRevocations } from "@megabrain/stream";
 import { loadProcessConfig } from "./config.js";
+import { startChatRelay } from "./chat-index.js";
 import { startSpaceEventsConsumer } from "./context-ingest.js";
 import { startCortexEventsConsumer } from "./cortex-events.js";
 import { createRuntime } from "./runtime.js";
@@ -28,16 +29,19 @@ const events =
           rt.invalidateDepartmentsCache();
         },
         onConnectionCatalogChanged: (ev) => rt.syncDbCatalog(ev),
+        onRuntimeCacheInvalidate: (ev) => rt.invalidateRuntimeCaches(ev),
       })
     : undefined;
 const spaceEvents =
   config.kafkaBrokers && config.roles.includes("tools")
     ? await startSpaceEventsConsumer([...config.kafkaBrokers], { client: rt.client })
     : undefined;
+const chatRelay = spaceEvents ? startChatRelay(config.namespace, [...config.kafkaBrokers!]) : undefined;
 let stopping = false;
 const stop = async () => {
   if (stopping) return;
   stopping = true;
+  await chatRelay?.close();
   await spaceEvents?.close();
   await events?.close();
   await rt.shutdown();

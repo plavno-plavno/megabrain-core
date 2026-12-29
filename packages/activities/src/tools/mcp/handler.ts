@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { ConnectionInfo } from "@megabrain/contracts/cortex";
@@ -46,7 +47,7 @@ export function mcpTool(opts: McpToolOptions): ToolHandler & { close(): Promise<
     const transport = new StreamableHTTPClientTransport(new URL(info.url), {
       requestInit: { headers: secret ? { authorization: `Bearer ${secret}` } : {} },
     });
-    const client = new Client({ name: "megabrain-core", version: "0.1.0" });
+    const client = new Client({ name: "meridian0-core", version: "0.1.0" });
     await client.connect(transport);
     pooled = { client, secret, lastUsed: Date.now(), refs: 0 };
     return pooled;
@@ -70,7 +71,11 @@ export function mcpTool(opts: McpToolOptions): ToolHandler & { close(): Promise<
       }
       conn.refs += 1;
       try {
-        const res = await conn.client.callTool({ name: toolName, arguments: (input ?? {}) as Record<string, unknown> }, undefined, {
+        const res = await conn.client.callTool({
+          name: toolName,
+          arguments: (input ?? {}) as Record<string, unknown>,
+          _meta: { "meridian0.dev/idempotency-key": createHash("sha256").update(ctx.idempotencyKey).digest("hex") },
+        }, undefined, {
           signal: ctx.signal,
         });
         const text = (Array.isArray(res.content) ? res.content : [])

@@ -14,17 +14,115 @@ import {
 import type { DeltaSink, StreamMeta } from "../model/activity.js";
 import type { NotifyInput } from "../notify/notify.js";
 
+export interface StreamDeltaSinkOptions {
+  /** Coalescing window in ms for sequential `assistant.delta` chunks (default 40ms). */
+  readonly coalesceMs?: number;
+  /** Immediate flush threshold in UTF-8 bytes (default 4096 bytes). */
+  readonly maxBufferBytes?: number;
+}
+
 /**
  * Dialog stream for activities (design, decision 3): model response chunks and workflow events are written
  * directly to Redis Streams; workflow code does not write to Redis and publishes events via the `publishStream` activity.
+ * Sequential `assistant.delta` chunks for the same `(streamKey, responseId)` are coalesced in a 30–50 ms window
+ * (flushed on threshold, before `reset()`, and on step completion) and written via `publishFast` without re-validating Zod.
  */
-export function streamDeltaSink(port: RedisStreamPort): DeltaSink {
+export function streamDeltaSink(port: RedisStreamPort, opts?: StreamDeltaSinkOptions): DeltaSink {
+  const coalesceMs = Math.max(0, opts?.coalesceMs ?? 40);
+  const maxBufferBytes = Math.max(1, opts?.maxBufferBytes ?? 4096);
+
+  interface PendingDelta {
+    readonly streamKey: string;
+    readonly responseId: string;
+    text: string;
+    bytes: number;
+    meta?: StreamMeta;
+    timer: ReturnType<typeof setTimeout> | null;
+    inFlight: Promise<void>;
+  }
+
+  const buffers = new Map<string, PendingDelta>();
+  const keyOf = (streamKey: string, responseId: string): string => `${streamKey}\0${responseId}`;
+
+  const publishDelta = (streamKey: string, responseId: string, text: string, meta?: StreamMeta): Promise<unknown> => {
+    const draft: StreamEventDraft = { type: "assistant.delta", responseId, text, ...(meta ?? {}) };
+    return typeof port.publishFast === "function" ? port.publishFast(streamKey, draft) : port.publish(streamKey, draft);
+  };
+
+  const flushByKey = (bufKey: string): Promise<void> => {
+    const entry = buffers.get(bufKey);
+    if (!entry) return Promise.resolve();
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    const text = entry.text;
+    const meta = entry.meta;
+    entry.text = "";
+    entry.bytes = 0;
+
+    if (!text) {
+      return entry.inFlight.finally(() => {
+        const cur = buffers.get(bufKey);
+        if (cur === entry && cur.text === "" && !cur.timer) {
+          buffers.delete(bufKey);
+        }
+      });
+    }
+
+    const write = entry.inFlight
+      .catch(() => undefined)
+      .then(async () => {
+        await publishDelta(entry.streamKey, entry.responseId, text, meta);
+      });
+    entry.inFlight = write;
+    return write.finally(() => {
+      const cur = buffers.get(bufKey);
+      if (cur === entry && cur.text === "" && !cur.timer && cur.inFlight === write) {
+        buffers.delete(bufKey);
+      }
+    });
+  };
+
   return {
     async reset(streamKey, responseId, meta?: StreamMeta) {
+      await flushByKey(keyOf(streamKey, responseId));
       await port.publish(streamKey, { type: "assistant.reset", responseId, ...(meta ?? {}) });
     },
     async delta(streamKey, responseId, text, meta?: StreamMeta) {
-      await port.publish(streamKey, { type: "assistant.delta", responseId, text, ...(meta ?? {}) });
+      if (!text) return;
+      const bufKey = keyOf(streamKey, responseId);
+      let entry = buffers.get(bufKey);
+      if (!entry) {
+        entry = {
+          streamKey,
+          responseId,
+          text: "",
+          bytes: 0,
+          ...(meta ? { meta } : {}),
+          timer: null,
+          inFlight: Promise.resolve(),
+        };
+        buffers.set(bufKey, entry);
+      }
+      entry.text += text;
+      entry.bytes += Buffer.byteLength(text, "utf8");
+      if (meta) entry.meta = meta;
+
+      if (coalesceMs === 0 || entry.bytes >= maxBufferBytes) {
+        await flushByKey(bufKey);
+        return;
+      }
+      if (!entry.timer) {
+        entry.timer = setTimeout(() => {
+          entry!.timer = null;
+          void flushByKey(bufKey).catch(() => undefined);
+        }, coalesceMs);
+        entry.timer.unref?.();
+      }
+    },
+    async flush(streamKey, responseId) {
+      await flushByKey(keyOf(streamKey, responseId));
     },
   };
 }

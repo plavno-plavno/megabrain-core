@@ -190,4 +190,21 @@ describe("workspace-search: MemoryWorkspaceSearchStore и matchSpacesInMemory", 
       spaceRole: "owner",
     });
   });
+
+  it("buildSearchSnippet точно проецирует предвычисленные highlight-спаны на окно с троеточием и пробелами", () => {
+    const prefixText = "Вводный абзац без ключевых слов ".repeat(12);
+    const body = `${prefixText}   Договор поставки с ООО Ромашка содержит скидку 7% при полной предоплате.   ${"Хвостовой текст документа ".repeat(12)}`;
+    const { snippet, snippetHighlights } = buildSearchSnippet(body, "договор ромашка", 140);
+    expect(snippet.startsWith("…")).toBe(true);
+    expect(snippet.endsWith("…")).toBe(true);
+    expect(snippetHighlights.length).toBeGreaterThanOrEqual(2);
+    const extracted = snippetHighlights.map((s) => {
+      expect(s.start).toBeGreaterThanOrEqual(0);
+      expect(s.end).toBeLessThanOrEqual(snippet.length);
+      expect(s.end).toBeGreaterThan(s.start);
+      return snippet.slice(s.start, s.end).toLowerCase();
+    });
+    expect(extracted).toContain("договор");
+    expect(extracted).toContain("ромашка");
+  });
 });

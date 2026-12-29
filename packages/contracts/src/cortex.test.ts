@@ -13,6 +13,8 @@ import {
   EXAMPLE_CAPABILITY_CLAIMS_LIST,
   EXAMPLE_GRANTED_TOOLS,
   GrantedTool,
+  InternalEmbeddingConfig,
+  InternalRerankerConfig,
   InternalSpaceInfo,
   InternalSpaceMember,
   InternalUserSpaces,
@@ -514,5 +516,34 @@ describe("token-quotas: контракты квот, взвешенных еди
     expect(computeWeightedTokenUnits({ inputTokens: 40_000, cachedInputTokens: 0, outputTokens: 0 }, { ...weights, modelMultiplier: 3.0 })).toBe(30_000);
     expect(computeWeightedTokenUnits({ inputTokens: 100, cachedInputTokens: 500, outputTokens: 0 }, weights)).toBe(25);
     expect(computeWeightedTokenUnits({ inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 }, weights)).toBe(0);
+  });
+
+  it("фиксирует канонические границы InternalRerankerConfig.topN, InternalEmbeddingConfig.batchSize и QuotaExceededDetail.remaining", () => {
+    // InternalRerankerConfig.topN: min(1), max(50), default(25)
+    expect(InternalRerankerConfig.parse({ enabled: true }).topN).toBe(25);
+    expect(InternalRerankerConfig.safeParse({ enabled: true, topN: 1 }).success).toBe(true);
+    expect(InternalRerankerConfig.safeParse({ enabled: true, topN: 50 }).success).toBe(true);
+    expect(InternalRerankerConfig.safeParse({ enabled: true, topN: 0 }).success).toBe(false);
+    expect(InternalRerankerConfig.safeParse({ enabled: true, topN: 51 }).success).toBe(false);
+
+    // InternalEmbeddingConfig.batchSize: min(1), max(512), default(64)
+    expect(InternalEmbeddingConfig.parse({ enabled: true, generation: 1 }).batchSize).toBe(64);
+    expect(InternalEmbeddingConfig.safeParse({ enabled: true, generation: 1, batchSize: 1 }).success).toBe(true);
+    expect(InternalEmbeddingConfig.safeParse({ enabled: true, generation: 1, batchSize: 512 }).success).toBe(true);
+    expect(InternalEmbeddingConfig.safeParse({ enabled: true, generation: 1, batchSize: 0 }).success).toBe(false);
+    expect(InternalEmbeddingConfig.safeParse({ enabled: true, generation: 1, batchSize: 513 }).success).toBe(false);
+
+    // QuotaExceededDetail.remaining: strictly 0
+    const baseDetail = {
+      scope: "user" as const,
+      window: "session" as const,
+      limit: 1000,
+      used: 1000,
+      remaining: 0 as const,
+      resetsAt: "2026-12-17T12:00:00.000Z",
+    };
+    expect(QuotaExceededDetail.safeParse(baseDetail).success).toBe(true);
+    expect(QuotaExceededDetail.safeParse({ ...baseDetail, remaining: 1 }).success).toBe(false);
+    expect(QuotaExceededDetail.safeParse({ ...baseDetail, remaining: -1 }).success).toBe(false);
   });
 });

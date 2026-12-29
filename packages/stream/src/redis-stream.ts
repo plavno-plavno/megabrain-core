@@ -27,17 +27,54 @@ export type ReadResult =
 
 const FIELD = "e";
 
-function parseId(id: string): [bigint, bigint] {
-  const [ms, seq] = id.split("-");
-  return [BigInt(ms ?? "0"), BigInt(seq ?? "0")];
+export type ParsedCursor = readonly [ms: number, seq: number];
+
+/** Parses a Redis Streams entry ID (`ms-seq`) into numeric `[ms, seq]` without allocating BigInt. */
+export function parseCursor(id: string): ParsedCursor {
+  const dash = id.indexOf("-");
+  if (dash < 0) {
+    const ms = Number(id);
+    return [Number.isFinite(ms) ? ms : 0, 0];
+  }
+  const ms = Number(id.slice(0, dash));
+  const seq = Number(id.slice(dash + 1));
+  return [Number.isFinite(ms) ? ms : 0, Number.isFinite(seq) ? seq : 0];
 }
 
-/** Compares two Redis Streams entry IDs. */
+export function compareParsedCursor(a: ParsedCursor, b: ParsedCursor): number {
+  if (a[0] !== b[0]) return a[0] < b[0] ? -1 : 1;
+  if (a[1] !== b[1]) return a[1] < b[1] ? -1 : 1;
+  return 0;
+}
+
+/** Compares two Redis Streams entry IDs without BigInt allocation for standard numeric cursors. */
 export function compareCursor(a: string, b: string): number {
-  const [am, as] = parseId(a);
-  const [bm, bs] = parseId(b);
-  if (am !== bm) return am < bm ? -1 : 1;
-  if (as !== bs) return as < bs ? -1 : 1;
+  if (a === b) return 0;
+  const da = a.indexOf("-");
+  const db = b.indexOf("-");
+  const amStr = da < 0 ? a : a.slice(0, da);
+  const asStr = da < 0 ? "0" : a.slice(da + 1);
+  const bmStr = db < 0 ? b : b.slice(0, db);
+  const bsStr = db < 0 ? "0" : b.slice(db + 1);
+  if (amStr.length <= 15 && bmStr.length <= 15 && asStr.length <= 15 && bsStr.length <= 15) {
+    const am = Number(amStr);
+    const bm = Number(bmStr);
+    if (Number.isFinite(am) && Number.isFinite(bm)) {
+      if (am !== bm) return am < bm ? -1 : 1;
+      const as = Number(asStr);
+      const bs = Number(bsStr);
+      if (Number.isFinite(as) && Number.isFinite(bs)) {
+        if (as !== bs) return as < bs ? -1 : 1;
+        return 0;
+      }
+    }
+  }
+  const amB = BigInt(amStr || "0");
+  const bmB = BigInt(bmStr || "0");
+  if (amB !== bmB) return amB < bmB ? -1 : 1;
+  const asB = BigInt(asStr || "0");
+  const bsB = BigInt(bsStr || "0");
+  if (asB !== bsB) return asB < bsB ? -1 : 1;
   return 0;
 }
 
@@ -62,6 +99,7 @@ export class RedisStreamPort {
   private readonly retentionSec: number;
   private readonly prefix: string;
   private readonly owned: boolean;
+  private readonly ttlRefreshedAt = new Map<string, number>();
 
   constructor(opts: StreamPortOptions) {
     this.owned = !(opts.redis instanceof Redis);
@@ -85,7 +123,46 @@ export class RedisStreamPort {
       .expire(key, this.retentionSec)
       .exec()) as [[Error | null, string]];
     if (addErr) throw addErr;
+    this.recordTtlRefresh(key);
     return StreamEvent.parse({ ...draft, cursor: id });
+  }
+
+  /**
+   * Fast trusted publish path for high-frequency internal deltas (`assistant.delta`):
+   * skips redundant `StreamEvent.parse` and avoids `MULTI + EXPIRE` on every chunk by refreshing TTL periodically.
+   */
+  async publishFast(streamKey: string, draft: StreamEventDraft): Promise<StreamEvent> {
+    const key = this.key(streamKey);
+    const body = JSON.stringify(draft);
+    const now = Date.now();
+    const lastRefresh = this.ttlRefreshedAt.get(key) ?? 0;
+    const refreshIntervalMs = Math.min(this.retentionSec * 500, 60_000);
+
+    let id: string;
+    if (now - lastRefresh >= refreshIntervalMs) {
+      const [[addErr, addedId]] = (await this.redis
+        .multi()
+        .xadd(key, "MAXLEN", "~", String(this.maxLength), "*", FIELD, body)
+        .expire(key, this.retentionSec)
+        .exec()) as [[Error | null, string]];
+      if (addErr) throw addErr;
+      id = addedId;
+      this.recordTtlRefresh(key, now);
+    } else {
+      const addedId = await this.redis.xadd(key, "MAXLEN", "~", String(this.maxLength), "*", FIELD, body);
+      if (typeof addedId !== "string") {
+        throw new Error(`Redis XADD returned unexpected id for ${key}`);
+      }
+      id = addedId;
+    }
+    return { ...draft, cursor: id } as StreamEvent;
+  }
+
+  private recordTtlRefresh(key: string, now = Date.now()): void {
+    if (this.ttlRefreshedAt.size >= 10_000 && !this.ttlRefreshedAt.has(key)) {
+      this.ttlRefreshedAt.clear();
+    }
+    this.ttlRefreshedAt.set(key, now);
   }
 
   /** Cursor of the latest event in the stream, or `undefined` if the stream is empty. */

@@ -8,6 +8,7 @@ export interface TestMcpServer {
   readonly url: string;
   /** Number of times `po.create` was called — for idempotency checks. */
   readonly calls: Map<string, number>;
+  readonly operationKeys: unknown[];
   close(): Promise<void>;
 }
 
@@ -17,6 +18,7 @@ export interface TestMcpServer {
  */
 export async function startTestMcpServer(expectedSecret: string): Promise<TestMcpServer> {
   const calls = new Map<string, number>();
+  const operationKeys: unknown[] = [];
   const http: Server = createServer(async (req, res) => {
     const auth = req.headers.authorization ?? "";
     if (auth !== `Bearer ${expectedSecret}`) {
@@ -27,7 +29,8 @@ export async function startTestMcpServer(expectedSecret: string): Promise<TestMc
     mcp.registerTool(
       "stock.get",
       { description: "Остаток позиции", inputSchema: { sku: z.string() } },
-      async ({ sku }) => {
+      async ({ sku }, extra) => {
+        operationKeys.push(extra._meta?.["meridian0.dev/idempotency-key"]);
         calls.set("stock.get", (calls.get("stock.get") ?? 0) + 1);
         return { content: [{ type: "text", text: JSON.stringify({ sku, qty: 5 }) }], structuredContent: { sku, qty: 5 } };
       },
@@ -49,6 +52,7 @@ export async function startTestMcpServer(expectedSecret: string): Promise<TestMc
   return {
     url: `http://127.0.0.1:${port}/mcp`,
     calls,
+    operationKeys,
     close: () => new Promise((resolve) => http.close(() => resolve())),
   };
 }

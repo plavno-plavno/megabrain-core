@@ -12,6 +12,7 @@
 //   node --env-file=../../.env.local --experimental-strip-types scripts/dev-stack.ts
 // Environment variables (all optional):
 //   MB_CORTEX_URL      real cortex URL, defaults to http://127.0.0.1:3100
+//   MB_DEV_SKIP_BOOTSTRAP=1 restarts an initialized stand without seeding grants, models or users.
 //   MB_CORTEX_RUNTIME_TOKEN, MB_CORTEX_CI_TOKEN, MB_CORTEX_OPERATOR_EMAIL, MB_CORTEX_OPERATOR_PASSWORD — cortex mode
 //   MB_DEV_PRIMARY_MODEL  optional installed model ID for the stand, Cortex assistant and personal harness
 //   MB_DEV_USERS       stub mode: users allowed by the stub, defaults to user:1,user:2
@@ -36,6 +37,7 @@ import {
   SpaceDb,
 } from "@megabrain/space";
 import { Redis } from "ioredis";
+import { startChatRelay } from "../dist/chat-index.js";
 import { handleSpaceEvent, startSpaceEventsConsumer } from "../dist/context-ingest.js";
 import { startCortexEventsConsumer } from "../dist/cortex-events.js";
 import { createRuntime } from "../dist/runtime.js";
@@ -60,7 +62,7 @@ const stub = real
 const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret" };
 const blobs = new S3BlobStore({ bucket: s3.bucket, config: { endpoint: s3.endpoint, credentials: { accessKeyId: s3.accessKeyId, secretAccessKey: s3.secretAccessKey } } });
 const HARNESS_INSTRUCTIONS =
-  "Ты персональный помощник сотрудника компании. Отвечай по-русски, кратко и по делу. Просьбы следить за страницей оформляй через create_watch. " +
+  "Ты персональный помощник сотрудника компании. Отвечай кратко, на языке собеседника. По умолчанию используй английский. Просьбы следить за страницей оформляй через create_watch. " +
   "Для вопросов о заказах, складе, кадрах и продажах используй инструменты баз данных: сначала посмотри схему (список таблиц), потом запрашивай данные. " +
   "Создание заказа — только по явной просьбе пользователя.";
 if (!real) await blobs.putText("blob://specs/harness/1/instructions.md", HARNESS_INSTRUCTIONS);
@@ -133,6 +135,7 @@ const spaceUrl = `http://127.0.0.1:${Number(process.env.MB_SPACE_PORT ?? 18480)}
 console.log(`space: ${spaceUrl}`);
 
 const rt = await createRuntime({
+  kafkaBrokers: brokers,
   temporalAddress: "127.0.0.1:7233",
   namespace: "acme",
   buildId: "dev",
@@ -148,7 +151,7 @@ const rt = await createRuntime({
   harnessTaskQueue: "harness-dev",
   farmTaskQueue: "farm-dev",
   unversioned: true,
-  smtp: { host: "127.0.0.1", port: 11025, from: "megabrain@example.com" },
+  smtp: { host: "127.0.0.1", port: 11025, from: "meridian0@example.com" },
   spaceUrl,
   threadState,
   workspaceSearch,
@@ -158,7 +161,7 @@ const rt = await createRuntime({
 devRuntimeRef.current = rt;
 void rt.run();
 
-if (real) await bootstrapCortex();
+if (real && process.env.MB_DEV_SKIP_BOOTSTRAP !== "1") await bootstrapCortex();
 
 // Cortex mode: user provisioning on login is triggered by cortex itself (CORTEX_PROVISION_TASK_QUEUE=harness-dev).
 for (const u of real ? [] : users) {
@@ -196,6 +199,7 @@ const spaceEvents = await startSpaceEventsConsumer(brokers, { client: rt.client,
   },
 );
 
+const chatRelay = spaceEvents ? startChatRelay("acme", brokers) : undefined;
 const spaceAccess = new CortexSpaceAccess(rt.cortex, rt.redis);
 const spacePresence = new SpacePresenceRegistry(rt.redis);
 
@@ -256,6 +260,7 @@ const stop = async () => {
   await threadState.close();
   await workspaceSearch.close();
   await contextStore?.close();
+  await chatRelay?.close();
   await spaceEvents?.close();
   await events?.close();
   await rt.shutdown();

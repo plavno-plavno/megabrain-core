@@ -1,0 +1,33 @@
+name: meridian-connectors-stand
+services:
+  connectors:
+    image: meridian-connectors:stand
+    network_mode: host
+    restart: unless-stopped
+    init: true
+    user: "${STAND_UID:?}:${STAND_GID:?}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 768m
+    cpus: 1.5
+    stop_grace_period: 45s
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777
+    volumes:
+      - ${CONNECTORS_STATE:?}/auth:/run/meridian:ro
+      - ${CONNECTORS_STATE:?}/sessions:/var/lib/meridian
+    environment:
+      MB_TENANT: ${MB_TENANT:?}
+      MB_CONNECTORS_PORT: ${MB_CONNECTORS_PORT:?}
+      MB_CONNECTORS_CORTEX_URL: http://127.0.0.1:${APP_PORT:?}
+      MB_VAULT_ADDR: http://127.0.0.1:${OPENBAO_PORT:?}
+      MB_CONNECTORS_LOCKED: "1"
+      MB_CONNECTORS_BOT: "0"
+      MB_CONNECTORS_LOCAL_MODELS: "0"
+    logging:
+      driver: local
+      options:
+        max-size: 5m
+        max-file: "3"

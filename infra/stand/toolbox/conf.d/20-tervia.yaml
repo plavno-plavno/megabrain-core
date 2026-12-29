@@ -1,0 +1,167 @@
+# Тервия Фарма · генерируется scripts/pharma-demo/feeds.mjs, только чтение
+{
+  "kind": "tool",
+  "name": "tv_orders",
+  "type": "postgres-sql",
+  "source": "erp-read",
+  "description": "SAP SD. Заказы и цепочка поставка → фактура. Дата отгрузки плановая для открытых строк. Выборка документов, не весь оборот.",
+  "parameters": [],
+  "statement": "SELECT \"заказ\",\"клиент\",\"sku\",\"запрошено\",\"подтверждено\",\"дата\",\"статус\",\"поставка\",\"фактура\" FROM tervia.tv_orders ORDER BY pos;"
+}
+---
+{
+  "kind": "tool",
+  "name": "tv_lots",
+  "type": "postgres-sql",
+  "source": "erp-read",
+  "description": "SAP MM. Запасы в упаковках на 22.12 по сериям. Резерв входит в остаток. Блоки и возвраты недоступны.",
+  "parameters": [],
+  "statement": "SELECT \"sku\",\"серия\",\"склад\",\"годен_до\",\"остаток\",\"резерв\",\"статус\" FROM tervia.tv_lots ORDER BY pos;"
+}
+---
+{
+  "kind": "tool",
+  "name": "tv_credit",
+  "type": "postgres-sql",
+  "source": "erp-read",
+  "description": "SAP FI. Просроченная задолженность в рублях и статус решения кредитного контролёра.",
+  "parameters": [],
+  "statement": "SELECT \"клиент\",\"заказ\",\"долг_до\",\"платёж\",\"просрочено_сейчас\",\"решение\" FROM tervia.tv_credit ORDER BY pos;"
+}
+---
+{
+  "kind": "tool",
+  "name": "tv_plan",
+  "type": "postgres-sql",
+  "source": "erp-read",
+  "description": "S&OP. Продажи по SKU. Факт отгрузок и аптечная панель 1–21 декабря, база касс 1–21 ноября, полный план и прогноз декабря. Январь без тендера.",
+  "parameters": [],
+  "statement": "SELECT \"sku\",\"товар\",\"план_дек\",\"отгружено_21дек\",\"прогноз_дек\",\"кассы_01_21ноя\",\"кассы_01_21дек\",\"спрос_янв\" FROM tervia.tv_plan ORDER BY pos;"
+}
+---
+{
+  "kind": "tool",
+  "name": "tv_channel",
+  "type": "postgres-sql",
+  "source": "erp-read",
+  "description": "EDI дистрибуторов. Sell-in и вторичные продажи в упаковках, остатки, числитель и знаменатель OTIF за 1–21 декабря.",
+  "parameters": [],
+  "statement": "SELECT \"партнёр\",\"отгрузки_01_21дек\",\"вторичные_01_21дек\",\"запас_01дек\",\"запас_21дек\",\"otif_в_срок_полностью\",\"поставок_по_плану\" FROM tervia.tv_channel ORDER BY pos;"
+}
+---
+{
+  "kind": "tool",
+  "name": "tv_panel",
+  "type": "postgres-sql",
+  "source": "erp-read",
+  "description": "POS аптечных сетей. Сопоставимая панель, sell-out за 1–21 декабря и ноября в упаковках.",
+  "parameters": [],
+  "statement": "SELECT \"сеть\",\"кассы_01_21ноя\",\"кассы_01_21дек\",\"точек_в_панели\" FROM tervia.tv_panel ORDER BY pos;"
+}
+---
+{
+  "kind": "tool",
+  "name": "tv_gaps",
+  "type": "postgres-sql",
+  "source": "erp-read",
+  "description": "CRM. Все 18 исходных нулей из 120 аптек Листва в Казани. Сопоставь поле feed и проверенный остаток, затем проверь заказы.",
+  "parameters": [],
+  "statement": "SELECT \"точка\",\"сеть\",\"город\",\"sku\",\"feed_21дек\",\"проверено\",\"заказ\",\"действие\" FROM tervia.tv_gaps ORDER BY pos;"
+}
+---
+{
+  "kind": "tool",
+  "name": "tv_visits",
+  "type": "postgres-sql",
+  "source": "erp-read",
+  "description": "CRM. Маршрут на 23 декабря, Казань. Статус и цель по четырём приоритетным точкам.",
+  "parameters": [],
+  "statement": "SELECT \"аптека\",\"время_мск\",\"менеджер\",\"задача\" FROM tervia.tv_visits ORDER BY pos;"
+}
+---
+{
+  "kind": "tool",
+  "name": "tv_terms",
+  "type": "postgres-sql",
+  "source": "erp-read",
+  "description": "CRM. Коммерческие условия и подтверждающие документы. Суммы без НДС.",
+  "parameters": [],
+  "statement": "SELECT \"контрагент\",\"документ\",\"заявлено_руб\",\"подтверждено_руб\",\"открыто_руб\",\"условие\" FROM tervia.tv_terms ORDER BY pos;"
+}
+---
+{
+  "kind": "tool",
+  "name": "tv_tender",
+  "type": "postgres-sql",
+  "source": "erp-read",
+  "description": "Реестр тендеров. Плановая экономика без НДС и статус, даты МСК.",
+  "parameters": [],
+  "statement": "SELECT \"лот\",\"sku\",\"упаковок\",\"цена_руб\",\"переменные_на_уп\",\"рейсы\",\"рейс_руб\",\"порог_проц\",\"подать_до\",\"график\",\"статус\" FROM tervia.tv_tender ORDER BY pos;"
+}
+---
+{
+  "kind": "tool",
+  "name": "tv_cases",
+  "type": "postgres-sql",
+  "source": "erp-read",
+  "description": "QMS. Журнал логистических отклонений. Статусы только для чтения. Решение принимает отдел качества.",
+  "parameters": [],
+  "statement": "SELECT \"дело\",\"sku\",\"серия\",\"шт\",\"причина\",\"статус\",\"владелец\",\"срок\" FROM tervia.tv_cases ORDER BY pos;"
+}
+---
+{
+  "kind": "tool",
+  "name": "tv_launch",
+  "type": "postgres-sql",
+  "source": "erp-read",
+  "description": "MDM. Готовность к запуску Витара №30, TF-630. Плановый старт 01.02.2027.",
+  "parameters": [],
+  "statement": "SELECT \"этап\",\"критерий\",\"статус\",\"владелец\",\"срок\" FROM tervia.tv_launch ORDER BY pos;"
+}
+---
+{
+  "kind": "toolset",
+  "name": "tv-sap",
+  "tools": [
+    "tv_orders",
+    "tv_lots",
+    "tv_credit"
+  ]
+}
+---
+{
+  "kind": "toolset",
+  "name": "tv-ibp",
+  "tools": [
+    "tv_plan"
+  ]
+}
+---
+{
+  "kind": "toolset",
+  "name": "tv-edi",
+  "tools": [
+    "tv_channel",
+    "tv_panel"
+  ]
+}
+---
+{
+  "kind": "toolset",
+  "name": "tv-crm",
+  "tools": [
+    "tv_gaps",
+    "tv_visits",
+    "tv_terms",
+    "tv_tender"
+  ]
+}
+---
+{
+  "kind": "toolset",
+  "name": "tv-qms",
+  "tools": [
+    "tv_cases",
+    "tv_launch"
+  ]
+}

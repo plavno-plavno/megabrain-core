@@ -9,6 +9,10 @@
  *    read-only SQL `SELECT` subset — guaranteed fallback in every container and test suite.
  */
 import { execFile as nodeExecFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type {
   ContextAnchor,
   TabularAggregate,
@@ -150,6 +154,8 @@ export function validateReadOnlySql(rawSql: string): string {
   return trimmed;
 }
 
+const SCALAR_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
 function compareScalar(a: TabularCellValue | undefined, b: TabularCellValue | undefined): number {
   const aNull = a === null || a === undefined;
   const bNull = b === null || b === undefined;
@@ -160,7 +166,7 @@ function compareScalar(a: TabularCellValue | undefined, b: TabularCellValue | un
   const an = typeof a === "number" ? a : typeof a === "string" && a !== "" && Number.isFinite(Number(a)) ? Number(a) : NaN;
   const bn = typeof b === "number" ? b : typeof b === "string" && b !== "" && Number.isFinite(Number(b)) ? Number(b) : NaN;
   if (!Number.isNaN(an) && !Number.isNaN(bn)) return an - bn;
-  return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: "base" });
+  return SCALAR_COLLATOR.compare(String(a), String(b));
 }
 
 function matchesFilter(row: TabularRow, f: TabularFilter): boolean {
@@ -669,9 +675,166 @@ export async function runDuckDbTabularQuery(
   };
 }
 
+export interface ParquetCache {
+  get(sheetName: string): Promise<Uint8Array | undefined>;
+  put?(sheetName: string, parquetBytes: Uint8Array): Promise<void>;
+}
+
+/** Deterministic `.derived/{path}.{sheetHash}.parquet` relative key for a tabular sheet. */
+export function tabularSheetParquetKey(path: string, sheetName: string): string {
+  const sheetHash = createHash("sha256").update(sheetName, "utf8").digest("hex").slice(0, 12);
+  return `.derived/${path}.${sheetHash}.parquet`;
+}
+
+function parseDuckDbJsonRows(stdout: string): TabularRow[] {
+  if (!stdout) return [];
+  const raw = JSON.parse(stdout) as unknown;
+  if (!Array.isArray(raw)) return [];
+  return raw.map((item) => {
+    const out: TabularRow = {};
+    if (item && typeof item === "object") {
+      for (const [k, v] of Object.entries(item as Record<string, unknown>)) {
+        if (v === null || v === undefined) out[k] = null;
+        else if (typeof v === "number" || typeof v === "boolean" || typeof v === "string") out[k] = v;
+        else out[k] = String(v);
+      }
+    }
+    return out;
+  });
+}
+
+function sqlLiteralPath(p: string): string {
+  return `'${p.replace(/'/g, "''")}'`;
+}
+
 /**
- * Unified hybrid query entrypoint: tries isolated DuckDB when `sql` is supplied and DuckDB is configured/present,
- * otherwise executes deterministically via `InProcessTabularEngine`.
+ * Exports a parsed tabular sheet to a compressed Parquet buffer using DuckDB CLI inside an isolated temp dir.
+ * Returns `null` when DuckDB binary is not installed (`ENOENT`).
+ */
+export async function exportSheetToParquet(
+  sheet: ParsedTabularSheet,
+  opts?: {
+    readonly duckdbBin?: string;
+    readonly timeoutMs?: number;
+    readonly execRunner?: ExecCommandRunner;
+  },
+): Promise<Buffer | null> {
+  if (sheet.columns.length === 0) return null;
+  const bin = opts?.duckdbBin ?? process.env.MB_DUCKDB_BIN ?? "duckdb";
+  const timeoutMs = opts?.timeoutMs ?? 10_000;
+  const runner = opts?.execRunner ?? defaultExecRunner;
+  const dir = await mkdtemp(join(tmpdir(), "mb-parquet-exp-"));
+  const outPath = join(dir, "sheet.parquet");
+  try {
+    const colDefs = sheet.columns
+      .map((c) => `${sqlIdent(c)} ${inferDuckDbType(c, sheet.rows)}`)
+      .join(", ");
+    const tableName = sqlIdent(sheet.name);
+    const lines: string[] = [
+      "SET memory_limit = '256MB';",
+      "SET threads = 2;",
+      `CREATE TEMP TABLE ${tableName} (${colDefs});`,
+    ];
+    const batchSize = 500;
+    for (let i = 0; i < sheet.rows.length; i += batchSize) {
+      const batch = sheet.rows.slice(i, i + batchSize);
+      const tuples = batch.map(
+        (r) => `(${sheet.columns.map((c) => sqlValueForDuckDb(r[c])).join(", ")})`,
+      );
+      lines.push(`INSERT INTO ${tableName} VALUES ${tuples.join(", ")};`);
+    }
+    lines.push(`COPY ${tableName} TO ${sqlLiteralPath(outPath)} (FORMAT PARQUET, COMPRESSION ZSTD);`);
+    await runner(bin, [":memory:"], { timeoutMs, stdin: lines.join("\n") });
+    return await readFile(outPath);
+  } catch (e) {
+    const err = e as NodeJS.ErrnoException;
+    if (err.code === "ENOENT" || /ENOENT|not found/i.test(err.message ?? "")) {
+      return null;
+    }
+    return null;
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+/**
+ * Runs a validated read-only SQL query directly against a cached `.derived/*.parquet` buffer inside an isolated temp dir,
+ * locking `SET enable_external_access = false` immediately after loading the Parquet file and before executing user SQL.
+ */
+export async function runDuckDbParquetQuery(
+  parquetBytes: Uint8Array,
+  sheetName: string,
+  totalRows: number,
+  spec: TabularQuerySpec,
+  opts?: {
+    readonly duckdbBin?: string;
+    readonly timeoutMs?: number;
+    readonly execRunner?: ExecCommandRunner;
+    readonly fallbackColumns?: readonly string[];
+  },
+): Promise<TabularQueryResult> {
+  if (!spec.sql) {
+    throw new TabularQueryError("invalid_args", "DuckDB engine requires validated SQL");
+  }
+  const cleanSql = validateReadOnlySql(spec.sql);
+  const limit = Math.min(Math.max(spec.limit ?? 50, 1), 200);
+  const bin = opts?.duckdbBin ?? process.env.MB_DUCKDB_BIN ?? "duckdb";
+  const timeoutMs = opts?.timeoutMs ?? 5_000;
+  const runner = opts?.execRunner ?? defaultExecRunner;
+  const dir = await mkdtemp(join(tmpdir(), "mb-parquet-q-"));
+  const filePath = join(dir, "data.parquet");
+  try {
+    await writeFile(filePath, parquetBytes);
+    const tableName = sqlIdent(sheetName);
+    const lines = [
+      "SET memory_limit = '256MB';",
+      "SET threads = 2;",
+      `CREATE TEMP TABLE ${tableName} AS SELECT * FROM read_parquet(${sqlLiteralPath(filePath)});`,
+      `CREATE TEMP VIEW data AS SELECT * FROM ${tableName};`,
+      `CREATE TEMP VIEW sheet AS SELECT * FROM ${tableName};`,
+      "SET enable_external_access = false;",
+      `SELECT * FROM (${cleanSql}) AS _mb_q LIMIT ${limit + 1};`,
+    ];
+    let stdout: string;
+    try {
+      const res = await runner(bin, [":memory:", "-json", "-noheader"], {
+        timeoutMs,
+        stdin: lines.join("\n"),
+      });
+      stdout = res.stdout.trim();
+    } catch (e) {
+      const err = e as NodeJS.ErrnoException & { killed?: boolean };
+      if (err.killed) {
+        throw new TabularQueryError("timeout", "DuckDB query timed out");
+      }
+      throw e;
+    }
+    const parsedRows = parseDuckDbJsonRows(stdout);
+    const truncated = parsedRows.length > limit;
+    const page = truncated ? parsedRows.slice(0, limit) : parsedRows;
+    const columns = page[0] ? Object.keys(page[0]) : [...(opts?.fallbackColumns ?? [])];
+    return {
+      engine: "duckdb",
+      sheet: sheetName,
+      columns,
+      rows: page,
+      totalMatched: page.length,
+      truncated,
+      anchor: {
+        kind: "table",
+        sheet: sheetName,
+        rowStart: 1,
+        rowEnd: Math.max(1, totalRows),
+      },
+    };
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+/**
+ * Unified hybrid query entrypoint: tries isolated DuckDB (preferring cached `.derived/*.parquet` when available)
+ * when `sql` is supplied and DuckDB is configured/present, otherwise executes deterministically via `InProcessTabularEngine`.
  */
 export async function executeTabularQuery(
   sheets: readonly ParsedTabularSheet[],
@@ -681,6 +844,7 @@ export async function executeTabularQuery(
     readonly preferDuckDb?: boolean;
     readonly timeoutMs?: number;
     readonly execRunner?: ExecCommandRunner;
+    readonly parquetCache?: ParquetCache;
   },
 ): Promise<TabularQueryResult> {
   if (spec.sql) {
@@ -689,6 +853,24 @@ export async function executeTabularQuery(
   const tryDuckDb = Boolean(spec.sql && (opts?.preferDuckDb || opts?.execRunner || process.env.MB_DUCKDB_BIN));
   if (tryDuckDb) {
     try {
+      if (opts?.parquetCache) {
+        const targetSheet = selectSheet(sheets, spec.sheet);
+        const cached = await opts.parquetCache.get(targetSheet.name).catch(() => undefined);
+        if (cached && cached.byteLength > 0) {
+          return await runDuckDbParquetQuery(cached, targetSheet.name, targetSheet.totalRows, spec, {
+            ...opts,
+            fallbackColumns: targetSheet.columns,
+          });
+        }
+        const res = await runDuckDbTabularQuery(sheets, spec, opts);
+        if (opts.parquetCache.put) {
+          const exported = await exportSheetToParquet(targetSheet, opts).catch(() => null);
+          if (exported) {
+            await opts.parquetCache.put(targetSheet.name, exported).catch(() => undefined);
+          }
+        }
+        return res;
+      }
       return await runDuckDbTabularQuery(sheets, spec, opts);
     } catch (e) {
       if (e instanceof TabularQueryError) throw e;

@@ -1,0 +1,8 @@
+{"mode":"length","status":"completed","text":"Partial report: line one...","modelCalls":1,"toolCalls":0}
+{"mode":"empty","status":"completed","text":"","modelCalls":1,"toolCalls":0}
+{"mode":"budget","status":"limit_exceeded","text":"Исчерпан лимит токенов запуска.","modelCalls":1,"toolCalls":1}
+{"mode":"mixed","status":"completed","text":"Follow-up","modelCalls":2,"toolCalls":2,"returned":[["a",false],["b",true]]}
+{"mode":"pair","status":"completed","text":"Follow-up","modelCalls":2,"toolCalls":2,"returned":[["a",false],["b",false]]}
+{"mode":"stop","status":"completed","text":"Done.","modelCalls":1,"toolCalls":0}
+{"mode":"content-filter","status":"completed","text":"","modelCalls":1,"toolCalls":0}
+{"mode":"interactive","historyPerStep":[1,3,5],"responses":["Partial report: line one...","","Done."],"status":"idle"}

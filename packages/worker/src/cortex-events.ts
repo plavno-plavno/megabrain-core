@@ -14,6 +14,94 @@ import { DEPLOYMENTS } from "./deployments.js";
 
 export { DEVICE_REVOKED_CHANNEL, SPACE_REVOKED_CHANNEL };
 
+export interface ConnectionCatalogChangedEvent {
+  readonly tenant: string;
+  readonly connectionId: string;
+  readonly kind: "database";
+  readonly action: "upserted" | "deleted";
+}
+
+/**
+ * Bounded asynchronous background queue for `db-catalog-ingest` tasks (`perf-commonize-stage-2`, Task 2.4):
+ * - Decouples slow MCP table introspection & embeddings from the latency-critical `mb.cortex.events` consumer.
+ * - Coalesces duplicate updates per `(tenant, connectionId)` to the latest action while a job is queued/running.
+ */
+export class AsyncCatalogSyncQueue {
+  private readonly maxConcurrency: number;
+  private active = 0;
+  private readonly inFlightKeys = new Set<string>();
+  private readonly pendingByKey = new Map<string, ConnectionCatalogChangedEvent>();
+  private readonly order: string[] = [];
+  private readonly idleWaiters: Array<() => void> = [];
+
+  constructor(
+    private readonly handler: (ev: ConnectionCatalogChangedEvent) => Promise<void> | void,
+    maxConcurrency = 2,
+  ) {
+    this.maxConcurrency = Math.max(1, Math.trunc(maxConcurrency));
+  }
+
+  enqueue(ev: ConnectionCatalogChangedEvent): void {
+    const key = `${ev.tenant}\0${ev.connectionId}`;
+    const alreadyQueued = this.pendingByKey.has(key);
+    this.pendingByKey.set(key, ev);
+    if (!alreadyQueued && !this.inFlightKeys.has(key)) {
+      this.order.push(key);
+    }
+    this.pump();
+  }
+
+  private pump(): void {
+    while (this.active < this.maxConcurrency && this.order.length > 0) {
+      const key = this.order.shift()!;
+      const ev = this.pendingByKey.get(key);
+      if (!ev) continue;
+      this.pendingByKey.delete(key);
+      this.inFlightKeys.add(key);
+      this.active += 1;
+
+      const finish = () => {
+        this.active -= 1;
+        this.inFlightKeys.delete(key);
+        if (this.pendingByKey.has(key)) {
+          this.order.push(key);
+        }
+        this.pump();
+        if (this.active === 0 && this.order.length === 0 && this.pendingByKey.size === 0) {
+          while (this.idleWaiters.length > 0) {
+            this.idleWaiters.shift()?.();
+          }
+        }
+      };
+
+      try {
+        const res = this.handler(ev);
+        if (res && typeof (res as Promise<void>).then === "function") {
+          void (res as Promise<void>)
+            .catch((err) => {
+              console.warn(`[cortex-events] async db-catalog sync failed for ${ev.connectionId}: ${err instanceof Error ? err.message : String(err)}`);
+            })
+            .finally(finish);
+        } else {
+          finish();
+        }
+      } catch (err) {
+        console.warn(`[cortex-events] async db-catalog sync failed for ${ev.connectionId}: ${err instanceof Error ? err.message : String(err)}`);
+        finish();
+      }
+    }
+  }
+
+  drain(): Promise<void> {
+    if (this.active === 0 && this.order.length === 0 && this.pendingByKey.size === 0) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      this.idleWaiters.push(resolve);
+    });
+  }
+}
+
 export interface CortexEventDeps {
   readonly client: Client;
   readonly redis: Redis;
@@ -42,13 +130,12 @@ export interface CortexEventDeps {
     readonly userIds: readonly string[];
     readonly departmentId?: number | null;
   }) => Promise<void> | void;
-  /** Called when Cortex publishes `connection.catalog_changed` (or `connection.closed`) to sync DB catalog metadata. */
-  readonly onConnectionCatalogChanged?: (ev: {
-    readonly tenant: string;
-    readonly connectionId: string;
-    readonly kind: "database";
-    readonly action: "upserted" | "deleted";
-  }) => Promise<void> | void;
+  /** Called asynchronously (non-blocking) when Cortex publishes `connection.catalog_changed` (or `connection.closed`). */
+  readonly onConnectionCatalogChanged?: (ev: ConnectionCatalogChangedEvent) => Promise<void> | void;
+  /** Optional bounded async queue for `onConnectionCatalogChanged` (auto-created by `startCortexEventsConsumer`). */
+  readonly catalogSyncQueue?: AsyncCatalogSyncQueue;
+  /** Optional callback invoked on `connection.opened`/`connection.closed`/`connection.catalog_changed`/`agent.*` to invalidate 30s caches. */
+  readonly onRuntimeCacheInvalidate?: (ev: { readonly type: string; readonly connectionId?: string; readonly agentId?: string }) => void;
   /** Sends the phone verification code and trial notification; without it, such events are ignored. */
   readonly notifications?: {
     sendPhoneCode(tenant: string, userId: string, verificationId: string): Promise<void>;
@@ -81,6 +168,24 @@ async function signalAll(client: Client, query: string, send: (workflowId: strin
   return n;
 }
 
+function dispatchCatalogSyncAsync(deps: CortexEventDeps, ev: ConnectionCatalogChangedEvent): void {
+  if (deps.catalogSyncQueue) {
+    deps.catalogSyncQueue.enqueue(ev);
+    return;
+  }
+  if (!deps.onConnectionCatalogChanged) return;
+  try {
+    const res = deps.onConnectionCatalogChanged(ev);
+    if (res && typeof (res as Promise<void>).catch === "function") {
+      void (res as Promise<void>).catch((err) => {
+        console.warn(`[cortex-events] async db-catalog sync failed for ${ev.connectionId}: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    }
+  } catch (err) {
+    console.warn(`[cortex-events] async db-catalog sync failed for ${ev.connectionId}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 /**
  * Runtime reaction to a cortex event (spec `run-authorization`, "Reaction to revocation events"; design, decision 8).
  * Affected workflows are found via search attributes. Duplicate event delivery is a no-op:
@@ -106,11 +211,13 @@ export async function handleCortexEvent(raw: unknown, deps: CortexEventDeps): Pr
       return { handled: true, affected };
     }
     case "agent.stopped":
+      deps.onRuntimeCacheInvalidate?.({ type: e.type, agentId: e.agentId });
       return { handled: true, affected: await signalAll(client, `${tenant} AND agent = ${quote(e.agentId)}`, (id) => client.workflow.getHandle(id).signal(cancelSignal, { reason: "agent stopped" })) };
     case "user.roles_changed":
       return { handled: true, affected: await signalAll(client, `${tenant} AND owner = ${quote(e.userId)}`, (id) => client.workflow.getHandle(id).signal(permissionsChangedSignal, { eventId: e.id })) };
     case "connection.closed": {
-      await deps.onConnectionCatalogChanged?.({
+      deps.onRuntimeCacheInvalidate?.({ type: e.type, connectionId: e.connectionId });
+      dispatchCatalogSyncAsync(deps, {
         tenant: e.tenant,
         connectionId: e.connectionId,
         kind: "database",
@@ -119,10 +226,12 @@ export async function handleCortexEvent(raw: unknown, deps: CortexEventDeps): Pr
       return { handled: true, affected: await signalAll(client, tenant, (id) => client.workflow.getHandle(id).signal(permissionsChangedSignal, { eventId: e.id })) };
     }
     case "connection.opened":
+      deps.onRuntimeCacheInvalidate?.({ type: e.type, connectionId: e.connectionId });
       // Connection tools are returned to permissions: runs recompute them on renewal.
       return { handled: true, affected: await signalAll(client, tenant, (id) => client.workflow.getHandle(id).signal(permissionsChangedSignal, { eventId: e.id })) };
     case "connection.catalog_changed": {
-      await deps.onConnectionCatalogChanged?.({
+      deps.onRuntimeCacheInvalidate?.({ type: e.type, connectionId: e.connectionId });
+      dispatchCatalogSyncAsync(deps, {
         tenant: e.tenant,
         connectionId: e.connectionId,
         kind: e.kind,
@@ -131,7 +240,9 @@ export async function handleCortexEvent(raw: unknown, deps: CortexEventDeps): Pr
       return { handled: true, affected: 0 };
     }
     case "user.enabled":
+      return { handled: true, affected: 0 };
     case "agent.resumed":
+      deps.onRuntimeCacheInvalidate?.({ type: e.type, agentId: e.agentId });
       // Stopped runs do not resume; new ones will be authorized by cortex when issuing a token.
       return { handled: true, affected: 0 };
     case "device.revoked": {
@@ -265,12 +376,18 @@ export async function handleCortexEvent(raw: unknown, deps: CortexEventDeps): Pr
 
 /** Redpanda consumer for `mb.cortex.events`. */
 export async function startCortexEventsConsumer(brokers: string[], deps: CortexEventDeps, groupId = "megabrain-core-cortex-events"): Promise<{ close(): Promise<void> }> {
+  const ownedCatalogQueue =
+    !deps.catalogSyncQueue && deps.onConnectionCatalogChanged
+      ? new AsyncCatalogSyncQueue(deps.onConnectionCatalogChanged, 2)
+      : undefined;
+  const effectiveDeps: CortexEventDeps = ownedCatalogQueue ? { ...deps, catalogSyncQueue: ownedCatalogQueue } : deps;
+
   const consumer = new Consumer({ groupId, clientId: "megabrain-core", bootstrapBrokers: brokers, deserializers: stringDeserializers });
   const stream = await consumer.consume({ autocommit: true, topics: [CORTEX_EVENTS_TOPIC], sessionTimeout: 10_000, heartbeatInterval: 500, mode: "latest" } as never);
   void (async () => {
     for await (const message of stream as AsyncIterable<{ value: string }>) {
       try {
-        await handleCortexEvent(JSON.parse(message.value), deps);
+        await handleCortexEvent(JSON.parse(message.value), effectiveDeps);
       } catch {
         // parse or Temporal error: fallback limit is the authority token expiry
       }
@@ -280,6 +397,7 @@ export async function startCortexEventsConsumer(brokers: string[], deps: CortexE
     async close() {
       await stream.close?.();
       await consumer.close(true);
+      await ownedCatalogQueue?.drain();
     },
   };
 }

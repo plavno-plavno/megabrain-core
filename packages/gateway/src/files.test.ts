@@ -3,6 +3,7 @@ import type { ServerMessage } from "@megabrain/contracts";
 import type { SessionTokenClaims } from "@megabrain/contracts/cortex";
 import { MemorySpaceActivityBus } from "@megabrain/stream";
 import { ClientConnection, type ConnectionDeps } from "./connection.js";
+import { classifyWsMessageLane, WsMessageDispatcher } from "./server.js";
 import { FilesError, SpaceFiles, safeFileName, type FilesPort } from "./space-files.js";
 
 const claims = { tenant: "acme", sub: "user:2", exp: Math.floor(Date.now() / 1000) + 3600 } as unknown as SessionTokenClaims;
@@ -815,5 +816,81 @@ describe("SpaceFiles", () => {
       }),
     );
     await curatorConn.dispose();
+  });
+});
+
+describe("gateway dual-lane WebSocket dispatcher (perf-commonize-stage-2, Task 1.3)", () => {
+  it("обрабатывает user.message и approval.decision без ожидания медленных context.table/search.query, сохраняя FIFO и лимит параллелизма чтений", async () => {
+    expect(classifyWsMessageLane(JSON.stringify({ type: "context.table" }))).toBe("read");
+    expect(classifyWsMessageLane(JSON.stringify({ type: "search.query" }))).toBe("read");
+    expect(classifyWsMessageLane(JSON.stringify({ type: "context.blocks" }))).toBe("read");
+    expect(classifyWsMessageLane(JSON.stringify({ type: "files.list" }))).toBe("read");
+    expect(classifyWsMessageLane(JSON.stringify({ type: "user.message" }))).toBe("ordered");
+    expect(classifyWsMessageLane(JSON.stringify({ type: "approval.decision" }))).toBe("ordered");
+    expect(classifyWsMessageLane(JSON.stringify({ type: "task.cancel" }))).toBe("ordered");
+    expect(classifyWsMessageLane("not-json")).toBe("ordered");
+
+    const order: string[] = [];
+    let releaseSlowTable!: () => void;
+    const slowTableGate = new Promise<void>((resolve) => {
+      releaseSlowTable = resolve;
+    });
+
+    let activeReads = 0;
+    let peakReads = 0;
+
+    const dispatcher = new WsMessageDispatcher(async (raw) => {
+      const msg = JSON.parse(raw) as { type: string; id: string };
+      if (msg.type === "context.table" && msg.id === "slow-1") {
+        activeReads += 1;
+        peakReads = Math.max(peakReads, activeReads);
+        order.push("start:slow-table");
+        await slowTableGate;
+        order.push("end:slow-table");
+        activeReads -= 1;
+        return;
+      }
+      if (msg.type === "search.query") {
+        activeReads += 1;
+        peakReads = Math.max(peakReads, activeReads);
+        await new Promise((r) => setTimeout(r, 15));
+        order.push(`read:${msg.id}`);
+        activeReads -= 1;
+        return;
+      }
+      // Ordered lane messages: ensure FIFO even with staggered delays
+      order.push(`start:${msg.id}`);
+      await new Promise((r) => setTimeout(r, msg.id === "chat-1" ? 20 : 5));
+      order.push(`end:${msg.id}`);
+    }, 3);
+
+    // 1. Fire slow context.table, then immediately fire chat + approval -> both complete BEFORE slow-table finishes!
+    const pSlow = dispatcher.dispatch(JSON.stringify({ type: "context.table", id: "slow-1" }));
+    const pChat1 = dispatcher.dispatch(JSON.stringify({ type: "user.message", id: "chat-1" }));
+    const pApproval = dispatcher.dispatch(JSON.stringify({ type: "approval.decision", id: "appr-1" }));
+    const pChat2 = dispatcher.dispatch(JSON.stringify({ type: "user.message", id: "chat-2" }));
+
+    await Promise.all([pChat1, pApproval, pChat2]);
+    // Ordered messages must finish in strict FIFO order while slow-table is STILL in flight
+    expect(order).toEqual([
+      "start:slow-table",
+      "start:chat-1",
+      "end:chat-1",
+      "start:appr-1",
+      "end:appr-1",
+      "start:chat-2",
+      "end:chat-2",
+    ]);
+
+    // 2. Burst 7 search.query reads while slow-table still occupies 1 of 3 read slots -> peak concurrency <= 3
+    const burst = Array.from({ length: 7 }, (_, i) =>
+      dispatcher.dispatch(JSON.stringify({ type: "search.query", id: `q-${i}` })),
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    expect(peakReads).toBeLessThanOrEqual(3);
+    releaseSlowTable();
+    await Promise.all([pSlow, ...burst]);
+    expect(peakReads).toBe(3);
+    expect(order).toContain("end:slow-table");
   });
 });

@@ -59,6 +59,10 @@ export class S3BlobStore implements BlobStore {
     this.prefix = opts.prefix ?? "platform/";
   }
 
+  get client(): S3Client {
+    return this.s3;
+  }
+
   async getText(ref: string): Promise<string> {
     try {
       const res = await this.s3.send(new GetObjectCommand({ Bucket: this.opts.bucket, Key: this.prefix + blobKey(ref) }));

@@ -8,12 +8,14 @@ export {
   EmbeddingClient,
   EmbeddingError,
   loadEmbeddingEnvFallback,
+  type EmbedBatchOptions,
   type EmbedBatchResult,
   type EmbeddingClientOptions,
   type EmbeddingEnvFallback,
   type EmbedTextsInput,
   type EmbedTextsOutput,
   type ResolvedEmbeddingRuntime,
+  type StagingObjectStore,
 } from "./embedding-client.js";
 export {
   loadRerankerEnvFallback,
@@ -24,3 +26,4 @@ export {
   type RerankScoreItem,
   type ResolvedRerankerRuntime,
 } from "./reranker-client.js";
+export { createThreadParticipation } from "./thread-participation.js";

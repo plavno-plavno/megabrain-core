@@ -8,10 +8,11 @@ import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { Worker } from "@temporalio/worker";
 import { describe, expect, it } from "vitest";
 import { toolTaskQueue } from "./agent/dispatch.js";
-import { cancelSignal } from "./agent/messages.js";
+import { cancelSignal, snapshotQuery, userMessageSignal } from "./agent/messages.js";
 import type { ContextEmbedActivities, ContextIngestActivities } from "./context/ingest-workflow.js";
-import { ingestSourceWorkflowId } from "./context/ingest-workflow.js";
+import { ingestSourceWorkflowId, reindexContextWorkflowId } from "./context/ingest-workflow.js";
 import { spaceThreadWorkflowId, threadMessageSignal, type SpaceThreadActivities } from "./space/space-thread-workflow.js";
+import { createAgentTestEnv, reply, runInput, tool } from "./testing/agent-env.js";
 
 // Replay check for saved histories (design, decision 13). Rules for modifying loop code and how
 // to record new histories — docs/workflow-versioning.md. Test fails on an incompatible change.
@@ -79,10 +80,20 @@ describe("workflows: воспроизведение сохранённых ис�
           return { chunkCount: input.chunks.length };
         },
         async markIndexFailed() {},
+        async cleanupStagingObjects() {},
         async deleteIndexedSource() {},
         async ensureGenerationIndex() {},
         async listTenantSources() {
           return [];
+        },
+        async listReadySourcesCursor(input) {
+          if (input.cursor) return { items: [], nextCursor: null };
+          return {
+            items: [
+              { scope: "shared:spc_1", sourceKind: "file", sourceId: "docs/memo.md", versionId: "v1", sha256: "a".repeat(64) },
+            ],
+            nextCursor: null,
+          };
         },
         async activateGeneration() {
           return { previousGeneration: 0 };
@@ -112,13 +123,17 @@ describe("workflows: воспроизведение сохранённых ис�
       const embedWorker = await Worker.create({ connection: env.nativeConnection, namespace: env.namespace, taskQueue: toolTaskQueue("embed"), activities: embedActs });
       const sysWorker = await Worker.create({ connection: env.nativeConnection, namespace: env.namespace, taskQueue: toolTaskQueue("system"), activities: threadActs });
 
+      let ingestId = "";
+      let reindexId = "";
+      let threadId = "";
       let ingestHistory;
+      let reindexHistory;
       let threadHistory;
       await wfWorker.runUntil(() =>
         spaceWorker.runUntil(() =>
           embedWorker.runUntil(() =>
             sysWorker.runUntil(async () => {
-              const ingestId = ingestSourceWorkflowId("acme", "shared:spc_1", "docs/memo.md", `v1-${randomUUID().slice(0, 6)}`);
+              ingestId = ingestSourceWorkflowId("acme", "shared:spc_1", "docs/memo.md", `v1-${randomUUID().slice(0, 6)}`);
               const ingestHandle = await env.client.workflow.start("ingestSourceWorkflow", {
                 workflowId: ingestId,
                 taskQueue: wfQueue,
@@ -137,7 +152,16 @@ describe("workflows: воспроизведение сохранённых ис�
               await ingestHandle.result();
               ingestHistory = await ingestHandle.fetchHistory();
 
-              const threadId = spaceThreadWorkflowId("acme", "spc_1", `thr-replay-${randomUUID().slice(0, 6)}`);
+              reindexId = `${reindexContextWorkflowId("acme", 2)}-replay-${randomUUID().slice(0, 6)}`;
+              const reindexHandle = await env.client.workflow.start("reindexContextWorkflow", {
+                workflowId: reindexId,
+                taskQueue: wfQueue,
+                args: [{ tenant: "acme", generation: 2, dimensions: 64, model: "bge-m3", concurrency: 2 }],
+              });
+              await reindexHandle.result();
+              reindexHistory = await reindexHandle.fetchHistory();
+
+              threadId = spaceThreadWorkflowId("acme", "spc_1", `thr-replay-${randomUUID().slice(0, 6)}`);
               const threadHandle = await env.client.workflow.start("spaceThreadWorkflow", {
                 workflowId: threadId,
                 taskQueue: wfQueue,
@@ -158,11 +182,61 @@ describe("workflows: воспроизведение сохранённых ис�
       );
 
       expect(ingestHistory).toBeDefined();
+      expect(reindexHistory).toBeDefined();
       expect(threadHistory).toBeDefined();
-      await expect(Worker.runReplayHistory({ workflowsPath }, ingestHistory!)).resolves.toBeUndefined();
-      await expect(Worker.runReplayHistory({ workflowsPath }, threadHistory!)).resolves.toBeUndefined();
+      await expect(Worker.runReplayHistory({ workflowsPath }, ingestHistory!, ingestId)).resolves.toBeUndefined();
+      await expect(Worker.runReplayHistory({ workflowsPath }, reindexHistory!, reindexId)).resolves.toBeUndefined();
+      await expect(Worker.runReplayHistory({ workflowsPath }, threadHistory!, threadId)).resolves.toBeUndefined();
     } finally {
       await env.teardown();
+    }
+  }, 120_000);
+
+  it("post-patch agentWorkflow (preturn-lightweight-quota-v1 + preturn-parallel-v1) детерминированно воспроизводится", async () => {
+    const agentEnv = await createAgentTestEnv({
+      setup: {
+        quota: {
+          remainingUnits: 500,
+          limitingScope: "user",
+          limitingWindow: "session",
+          resetsAt: "2026-12-18T12:00:00.000Z",
+          weights: { input: 0.25, cachedInput: 0.05, output: 1, modelMultiplier: 1 },
+        },
+      },
+      tools: [tool("context.search@1")],
+      onRetrieveContext: async () => ({ hits: [], degraded: false, containsSharedContext: false }),
+      onReportUsage: () => ({ unitsCharged: 10, exhausted: false }),
+      model: (_req, call) => reply(`postpatch-${call}`),
+    });
+
+    try {
+      const wfId = `harness/acme/user:postpatch-${randomUUID().slice(0, 6)}`;
+      let history;
+      await agentEnv.run(async () => {
+        const handle = await agentEnv.env.client.workflow.start("agentWorkflow", {
+          taskQueue: agentEnv.taskQueue,
+          workflowId: wfId,
+          args: [runInput({ runId: wfId, kind: "harness", agentId: "harness", task: undefined })],
+        });
+        for (let i = 0; i < 200; i += 1) {
+          const s = await handle.query(snapshotQuery);
+          if (s.ready && s.status === "idle") break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        await handle.signal(userMessageSignal, { clientMessageId: "pp-1", text: "Проверь статус" });
+        for (let i = 0; i < 200; i += 1) {
+          if (agentEnv.published.some((e) => e.type === "assistant.message")) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        await handle.signal(cancelSignal, { reason: "done" });
+        await handle.result();
+        history = await handle.fetchHistory();
+      });
+
+      expect(history).toBeDefined();
+      await expect(Worker.runReplayHistory({ workflowsPath }, history!, wfId)).resolves.toBeUndefined();
+    } finally {
+      await agentEnv.teardown();
     }
   }, 120_000);
 });

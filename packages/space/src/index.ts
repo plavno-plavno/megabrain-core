@@ -1,7 +1,28 @@
 /** Space service: user space, catalog, uploads, artifacts, grants (`user-space` spec). */
 export const PACKAGE_NAME = "@megabrain/space";
-export { buildSpaceServer, purgeExpiredInbox, type Caller, type ContextIndexingNotification, type SpaceServerOptions } from "./server.js";
-export { migrate, migrateContext, migrateCore, ObjectStore, SpaceDb, toSpaceId, type ObjectStoreOptions } from "./store.js";
+export {
+  buildSpaceServer,
+  decodeUtf8RangeSlice,
+  purgeExpiredInbox,
+  RANGE_READ_THRESHOLD_BYTES,
+  type Caller,
+  type ContextIndexingNotification,
+  type SpaceServerInstance,
+  type SpaceServerOptions,
+} from "./server.js";
+export {
+  createPgPool,
+  migrate,
+  migrateContext,
+  migrateCore,
+  ObjectStore,
+  SpaceDb,
+  toSpaceId,
+  type ObjectRangeResult,
+  type ObjectReadResult,
+  type ObjectStoreOptions,
+  type StreamHashResult,
+} from "./store.js";
 export {
   applyOptionalRerank,
   buildCallerShareTargets,
@@ -32,6 +53,7 @@ export {
   type ContextDbOptions,
   type ContextIndexProfile,
   type ContextIndexState,
+  type ContextSourceCursor,
   type ContextStore,
   type ContextStoreSearchInput,
   type CreateContextStoreInput,
@@ -105,11 +127,15 @@ export {
 } from "./tabular.js";
 export {
   executeTabularQuery,
+  exportSheetToParquet,
+  runDuckDbParquetQuery,
   runDuckDbTabularQuery,
   runInProcessTabularQuery,
+  tabularSheetParquetKey,
   TabularQueryError,
   validateReadOnlySql,
   type ExecCommandRunner,
+  type ParquetCache,
   type TabularQueryResult,
   type TabularQuerySpec,
 } from "./tabular-query.js";
@@ -134,3 +160,4 @@ export {
   type BackfillStats,
   type BackfillTranscriptSource,
 } from "./search-backfill.js";
+export { externalChatCall, externalChatEnabled } from "./external-chat.js";

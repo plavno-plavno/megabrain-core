@@ -22,7 +22,12 @@ describe("client-gateway: Стрим ответа ассистента (activity
     await createStreamActivities(port).publishStream({ streamKey: key, events: [{ type: "assistant.message", responseId: "r1", text: "Привет" }] });
     const read = await port.readAfter(key, undefined);
     expect(read.stale).toBe(false);
-    expect(read.records.map((r) => r.event.type)).toEqual(["assistant.delta", "assistant.delta", "assistant.message"]);
+    expect(read.records.at(-1)?.event.type).toBe("assistant.message");
+    const deltaText = read.records
+      .filter((r) => r.event.type === "assistant.delta")
+      .map((r) => (r.event.type === "assistant.delta" ? r.event.text : ""))
+      .join("");
+    expect(deltaText).toBe("Привет");
     expect(read.records.every((r) => r.cursor && r.event.cursor === r.cursor)).toBe(true);
   });
 

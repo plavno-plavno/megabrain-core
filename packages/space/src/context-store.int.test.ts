@@ -754,4 +754,30 @@ describe("PostgresContextStore integration (PG 17 + pgvector 0.8+)", () => {
     expect(orgCtx.departmentName).toBe("Юридический");
     expect(await store.listTenantContexts(tenantB)).toHaveLength(0);
   });
+
+  it("applies 005_performance_indexes.sql idempotently, creates 3 new indexes and removes 2 redundant indexes", async () => {
+    await migrateContext(CONTEXT_ADMIN_URL);
+    await migrateContext(CONTEXT_ADMIN_URL);
+    const admin = new pg.Client({ connectionString: CONTEXT_ADMIN_URL });
+    await admin.connect();
+    try {
+      const present = await admin.query<{ indexname: string }>(
+        `SELECT indexname FROM pg_indexes WHERE schemaname = 'mb_context' AND indexname = ANY($1::text[])`,
+        [["idx_context_snapshots_members_gin", "idx_chunks_conn_id", "idx_indexed_sources_conn_id"]],
+      );
+      expect(present.rows.map((r) => r.indexname).sort()).toEqual([
+        "idx_chunks_conn_id",
+        "idx_context_snapshots_members_gin",
+        "idx_indexed_sources_conn_id",
+      ]);
+
+      const dropped = await admin.query<{ indexname: string }>(
+        `SELECT indexname FROM pg_indexes WHERE schemaname = 'mb_context' AND indexname = ANY($1::text[])`,
+        [["idx_dataset_rows_dataset", "idx_db_catalog_conn"]],
+      );
+      expect(dropped.rows).toHaveLength(0);
+    } finally {
+      await admin.end();
+    }
+  });
 });

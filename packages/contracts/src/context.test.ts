@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   ActiveContextsResponse,
+  ActiveContextChip,
   AssistantMessage,
   CitationRef,
   CONTEXT_QUERY_TOOL_KEY,
@@ -18,12 +19,14 @@ import {
   ContextThreadSummaryDocument,
   ContextVisionDocument,
   CreateSpaceRequest,
+  IndexStatus,
   InternalContextSourceSummary,
   InternalCreateOrgContextRequest,
   InternalCurateSourceRequest,
   isRasterImagePath,
   isTabularPath,
   NamedContextDetail,
+  NamedContextSummary,
   NormalizedBbox,
   PLATFORM_CONTEXT_TOOL_KEYS,
   parseClientMessage,
@@ -579,6 +582,67 @@ describe("space-context-stage-1 contracts", () => {
       { type: "user.department_changed", id: "e3", time: "2026-12-17T00:00:00Z", tenant: "acme", pv: 5, userIds: ["user:42"], departmentId: 9 },
     ]) {
       expect(CortexEvent.parse(ev).type).toBe(ev.type);
+    }
+  });
+
+  it("enforces canonical contract boundaries against cross-repo drift (NamedContextSummary.expired, departmentName, IndexStatus)", () => {
+    // 1. NamedContextSummary accepts optional `expired` boolean and empty `departmentName` (up to 200 chars, no min(1))
+    const baseSummary = {
+      id: "ctx_1",
+      level: "department" as const,
+      scopeId: "dept:7",
+      name: "Юротдел",
+      memberCount: 3,
+      createdBy: "curator:1",
+      updatedAt: "2026-12-17T00:00:00Z",
+    };
+    expect(NamedContextSummary.parse({ ...baseSummary, expired: true, departmentName: "" })).toMatchObject({
+      expired: true,
+      departmentName: "",
+    });
+    expect(NamedContextSummary.safeParse({ ...baseSummary, departmentName: "a".repeat(201) }).success).toBe(false);
+
+    // CitationRef and ActiveContextChip also accept empty departmentName without min(1), max 200
+    const baseCitation = {
+      index: 1,
+      citationId: "S1",
+      sourceId: "docs/a.pdf",
+      scope: "dept:7",
+      title: "a.pdf",
+      snippet: "ok",
+      anchor: { kind: "doc" as const },
+    };
+    expect(CitationRef.safeParse({ ...baseCitation, departmentName: "" }).success).toBe(true);
+    expect(CitationRef.safeParse({ ...baseCitation, departmentName: "x".repeat(201) }).success).toBe(false);
+
+    const baseChip = { kind: "department" as const, id: "dept:7", label: "Отдел" };
+    expect(ActiveContextChip.safeParse({ ...baseChip, departmentName: "" }).success).toBe(true);
+    expect(ActiveContextChip.safeParse({ ...baseChip, departmentName: "x".repeat(201) }).success).toBe(false);
+
+    // 2. Canonical IndexStatus allows strictly queued|indexing|ready|failed; InternalContextSourceSummary adds deleted
+    for (const ok of ["queued", "indexing", "ready", "failed"]) {
+      expect(IndexStatus.safeParse(ok).success).toBe(true);
+    }
+    for (const bad of ["processing", "error", "deleted"]) {
+      expect(IndexStatus.safeParse(bad).success).toBe(false);
+    }
+
+    const baseSource = {
+      scope: "company:acme",
+      sourceKind: "file" as const,
+      sourceId: "docs/policy.pdf",
+      versionId: "v1",
+      chunkCount: 0,
+      verified: false,
+      sensitivity: "internal" as const,
+      expired: false,
+      updatedAt: "2026-12-17T00:00:00Z",
+    };
+    for (const ok of ["queued", "indexing", "ready", "failed", "deleted"]) {
+      expect(InternalContextSourceSummary.safeParse({ ...baseSource, status: ok }).success).toBe(true);
+    }
+    for (const bad of ["processing", "error"]) {
+      expect(InternalContextSourceSummary.safeParse({ ...baseSource, status: bad }).success).toBe(false);
     }
   });
 });
