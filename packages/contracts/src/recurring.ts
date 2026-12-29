@@ -21,6 +21,15 @@ export const TaskRequest = z.strictObject({
   trigger: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("at"), at: instant }), ...recurringTriggers]),
   context: z.enum(["none", "dialog", "thread", "space"]),
   source: z.strictObject({ name: SourceName, object: ObjectKey }).optional(),
+  formula: z
+    .string()
+    .trim()
+    .min(1)
+    .max(240)
+    .optional()
+    .describe(
+      "Расчёт по variables одного источника. Разрешены числа, имена полей, скобки, + - * / abs(x). Порог передай отдельно в filter.",
+    ),
   aggregate: z
     .enum(["sum", "count", "min", "max"])
     .optional()
@@ -69,6 +78,7 @@ export interface TaskPlan extends TaskRequest {
   conversationId?: string;
   mode: TaskMode;
   bindingHash?: string;
+  program?: (string | number)[];
 }
 export type TaskFault = "access" | "source" | "conflict" | "verify" | "budget" | "model" | "delivery" | "runtime" | "schedule";
 export interface TaskCounters {

@@ -16,7 +16,13 @@ const grant = {
   allows: () => true,
   tool: (key: string) => (key.endsWith("fill") ? { approval: "always", risk: "write" } : { approval: "never", risk: "read" }),
 } as unknown as RunGrant;
-const ctx = { tenant: "acme", userId: "user:42", agentId: "harness", idempotencyKey: "call", conversationId: "original" } as ToolCallContext;
+const ctx = {
+  tenant: "acme",
+  userId: "user:42",
+  agentId: "harness",
+  idempotencyKey: "call",
+  conversationId: "original",
+} as ToolCallContext;
 const base = {
   title: "Заказ 48291",
   trigger: { kind: "event", fallbackMinutes: 15 },
@@ -197,7 +203,11 @@ it("тред и Space — проверка области при каждом з
     execute: async () => ({
       ok: true,
       output: {
-        hits: [hit, { ...hit, spaceId: "spc_2", scope: "shared:spc_2", snippet: "чужое" }, { ...hit, scope: "company:acme", snippet: "чужое" }],
+        hits: [
+          hit,
+          { ...hit, spaceId: "spc_2", scope: "shared:spc_2", snippet: "чужое" },
+          { ...hit, scope: "company:acme", snippet: "чужое" },
+        ],
       },
     }),
   });
@@ -324,4 +334,65 @@ it("ERP Toolbox — параметр sku, строки складов и отк�
     expect((await run(args)).fault).toBe("source");
   }
   expect(model).not.toHaveBeenCalled();
+});
+
+it("компилирует сравнение систем один раз и вызывает модель только после порога и изменения", async () => {
+  const cfg = Bindings.parse({
+    metrics: { description: "Сравнение цен", read: "mcp:demo/metrics", field: "price", variables: ["price", "quote"] },
+  });
+  const args = {
+    ...base,
+    source: { name: "metrics", object: "D-111" },
+    formula: "abs(price - quote)",
+    filter: { op: "above", value: 5 },
+    action: analyze,
+  };
+  const plan = compileTask(args, ctx, grant, cfg, Date.now());
+  expect(plan.program).toEqual(["$price", "$quote", "-", "abs"]);
+  expect(plan.mode).toBe("hybrid");
+  let quote = 101;
+  const { run, model } = setup({ bindings: cfg, execute: async () => ({ ok: true, output: { quote, price: 100 } }) });
+  expect((await run({ plan, check: 1, calls: 0 })).skipped).toBe(true);
+  expect(model).not.toHaveBeenCalled();
+  quote = 110;
+  const result = await run({ plan, check: 2, calls: 0 });
+  expect(result.calls).toBe(1);
+  expect((await run({ plan, check: 3, calls: 1, previous: result.hash })).skipped).toBe(true);
+  expect(model).toHaveBeenCalledTimes(1);
+  expect(() => compileTask({ ...args, action: base.action }, ctx, grant, cfg, Date.now())).toThrow();
+  expect(() => compileTask({ ...args, formula: "process.exit()" }, ctx, grant, cfg, Date.now())).toThrow();
+});
+
+it("отдельный исполнитель требует личный диалог, опубликованную версию и полномочия владельца", async () => {
+  const { recurringTools } = await import("./recurring.js");
+  const executor = { agentId: "task-lab", version: 1 };
+  const cfg = Bindings.parse({ orders: { ...bindings.orders, executor }, notes: { ...bindings.orders, executor } });
+  let active = false;
+  const authorize = vi.fn(async () => {
+    if (!active) throw Error("forbidden");
+    return grant;
+  });
+  const start = vi.fn();
+  const deps = {
+    bindings: cfg,
+    specs: { getForStart: async () => ({ capabilities: { canCreateWatch: true } }) },
+    permissions: { get: async () => grant, authorize },
+    client: { workflow: { start } },
+    registry: async () => [],
+  };
+  const [list, create] = recurringTools(deps as never);
+  const catalog = async (overrides = {}) =>
+    ((await list!.execute("list_task_sources", {}, { ...ctx, ...overrides })) as { sources: unknown[] }).sources;
+  expect(await catalog()).toHaveLength(0);
+  expect(authorize).toHaveBeenCalledTimes(1);
+  await expect(create!.execute("create_task", base, ctx)).rejects.toThrow();
+  expect(start).not.toHaveBeenCalled();
+  active = true;
+  expect(await catalog({ spaceId: "secret" })).toHaveLength(0);
+  expect(await catalog({ agentId: "other" })).toHaveLength(0);
+  expect(await catalog()).toHaveLength(2);
+  await expect(create!.execute("create_task", { ...base, context: "dialog", action: analyze }, ctx)).rejects.toThrow();
+  await create!.execute("create_task", base, ctx);
+  expect(authorize).toHaveBeenLastCalledWith(expect.objectContaining({ userId: ctx.userId, agentId: "task-lab", clientFacing: false }));
+  expect(start.mock.calls[0]?.[1].args[0]).toMatchObject({ agentId: "task-lab", version: 1, owner: ctx.userId, context: "none" });
 });

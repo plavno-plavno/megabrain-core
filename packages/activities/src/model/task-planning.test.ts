@@ -72,16 +72,13 @@ describe("срок до подтверждения", () => {
   });
 });
 describe("выбор инструментов", () => {
-  it.each(["Напомни через час", "Remind me in 25 minutes", "Приостанови поручение Доставка"])(
-    "сокращает каталог и сохраняет область прав: %s",
-    (text) => {
-      const original = request(text);
-      const result = prepareTaskPlanning(original, now);
-      expect(result.tools.map((t) => t.key)).toEqual(["create_task", "list_task_sources", "list_tasks", "control_task"]);
-      expect(original.tools).toHaveLength(6);
-      expect(result.system).toContain("2026-12-31T22:10:00.000Z");
-    },
-  );
+  it.each(["Напомни через час", "Remind me in 25 minutes"])("сокращает каталог и сохраняет область прав: %s", (text) => {
+    const original = request(text);
+    const result = prepareTaskPlanning(original, now);
+    expect(result.tools.map((t) => t.key)).toEqual(["create_task", "list_task_sources", "list_tasks", "control_task"]);
+    expect(original.tools).toHaveLength(6);
+    expect(result.system).toContain("2026-12-31T22:10:00.000Z");
+  });
   it.each([
     "Напомни и создай документ",
     "Каждый товар имеет цену. Найди товары",
@@ -130,4 +127,24 @@ describe("выбор инструментов", () => {
     expect(available("5 минут")).toBe(true);
     expect(available("600 секунд")).toBe(true);
   });
+});
+
+it("ограничивает бюджет до подтверждения и сохраняет меньший пользовательский лимит", () => {
+  const trigger = { kind: "interval", everyMinutes: 30 };
+  const extra = { context: "space", finish: "repeat", action: { kind: "analyze", maxCalls: 288, instruction: "риски" } };
+  for (const [text, maxCalls] of [
+    ["Ищи риски", 200],
+    ["Лимит 3 вызова модели", 3],
+  ] as const) {
+    const result = TaskRequest.parse(resolve(trigger, extra, text));
+    expect(result.action).toMatchObject({ maxCalls });
+  }
+});
+
+it("для управления сначала предлагает список, затем только команду владельца", () => {
+  const base = request("Приостанови поручение Доставка");
+  expect(prepareTaskPlanning(base, now).tools.map((t) => t.key)).toEqual(["list_tasks"]);
+  const messages = [...base.messages, { role: "tool" as const, toolCallId: "1", tool: "list_tasks", output: [] }];
+  expect(prepareTaskPlanning({ ...base, messages }, now).tools.map((t) => t.key)).toEqual(["control_task"]);
+  expect(prepareTaskPlanning({ ...base, messages, tools: base.tools.filter((t) => t.key !== "control_task") }, now).tools).toHaveLength(0);
 });

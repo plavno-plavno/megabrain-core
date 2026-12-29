@@ -2,9 +2,14 @@ import { Consumer, stringDeserializers } from "@platformatic/kafka";
 import { setTimeout as sleep } from "node:timers/promises";
 import { TaskEvent } from "@megabrain/contracts";
 
-export async function startTaskEvents(brokers: string[], tenant: string, send: (event: TaskEvent) => Promise<unknown>) {
+export async function startTaskEvents(
+  brokers: string[],
+  tenant: string,
+  send: (event: TaskEvent) => Promise<unknown>,
+  groupId = "mb-recurring-" + tenant,
+) {
   const consumer = new Consumer({
-    groupId: "mb-recurring-" + tenant,
+    groupId,
     clientId: "task-events",
     bootstrapBrokers: brokers,
     deserializers: stringDeserializers,

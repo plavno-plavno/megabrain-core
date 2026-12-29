@@ -6,6 +6,7 @@ export function taskGuidance(inSpace: boolean) {
   return (
     "\nДля фоновых поручений используй create_task. Напоминания, точные условия и перенос выполняет код (notify/transfer). " +
     "Для источника получи list_task_sources. Для series=true укажи aggregate, для общего остатка sum. Подставь {value} в сообщение. " +
+    "Для расчётов между полями выбери источник с variables и задай formula с их точными именами, без знака сравнения. Сравни результат в filter, для сообщения используй {value}. Обычные числа не требуют analyze. " +
     "Когда нужна оценка смысла, выбери analyze с maxCalls. Проверку изменений выполняет код. Если указан лимит вызовов, соблюдай его. " +
     "Контекст по умолчанию none. Анализ переписки доступен через create_task без source и list_task_sources. Даже если чата нет в списке источников, задай analyze и контекст: " +
     (inSpace
@@ -15,7 +16,7 @@ export function taskGuidance(inSpace: boolean) {
     "finish=first для однократного результата и переноса, repeat для каждого нового совпадения, в том числе при лимите вызовов. " +
     "Срок поручения в днях передай как durationDays, неделя = 7. Для ежедневной сводки ставь maxCalls по числу дней, если не указан иной лимит. Без заданного срока пропусти expiresAt и durationDays. Для одноразового напоминания срок рассчитает сервер. " +
     "Опрос минимум раз в 5 минут. Если просят чаще, предложи 5 минут и дождись согласия. " +
-    "Для переноса в SAP создай поручение transfer сразу, если есть направление. Владелец подтвердит запись конкретного значения позже в приложении. Если требуют обхода подтверждения, объясни ограничение и ничего не создавай. " +
+    "Для переноса в учётную систему создай поручение transfer сразу, если есть направление. destination должен совпадать с доступным назначением. Владелец подтвердит запись конкретного значения позже в приложении. Если требуют обхода подтверждения, объясни ограничение и ничего не создавай. " +
     "Не выдумывай источники. Для веб-страниц используй create_watch, если доступен. Не объявляй успех до ответа инструмента."
   );
 }
@@ -30,7 +31,7 @@ const taskTools = new Set([
   "cancel_watch",
 ]);
 const intent =
-  /^(?:(?:пожалуйста|please)[, ]+)?(?:напомни(?:те)?\s|напоминай\s|поставь(?:те)? (?:мне )?напоминание|следи(?:те)? за |отслеживай(?:те)? |подпишись на события|кажд(?:ые|ый|ую|ое) (?:\d|день|утро|вечер|час|минут|сутки)|раз в \d+ |при каждом событии|проверяй .{0,80}каждые |(?:покажи|отмени|приостанови|возобнови|перезапусти) .{0,36}поручени|remind me |set a reminder |watch events |every (?:day|morning|hour|\d+ ))/iu;
+  /^(?:(?:пожалуйста|please)[, ]+)?(?:напомни(?:те)?\s|напоминай\s|поставь(?:те)? (?:мне )?напоминание|следи(?:те)? (?:по событиям |за )|отслеживай(?:те)? |подпишись на события|кажд(?:ые|ый|ую|ое) (?:\d|день|утро|вечер|час|минут|сутки)|раз в \d+ |при каждом событии|проверяй .{0,80}каждые |(?:покажи|отмени|приостанови|возобнови|перезапусти) .{0,36}поручени|remind me |set a reminder |watch events |every (?:day|morning|hour|\d+ ))/iu;
 const mixed =
   /https?:\/\/|www\.|веб[- ]?страниц|на сайте|создай (?:файл|документ|таблицу)|открой |поищи |найди |сгенерируй |отправь письмо|запусти (?:скрипт|агента)|\n\s*\d+[.)]/iu;
 
@@ -49,6 +50,26 @@ export function prepareTaskPlanning(request: ModelRequest, now: number): ModelRe
   if (!intent.test(text) || mixed.test(text) || text.length > 600) return request;
   const tail = request.messages.slice(last + 1);
   if (tail.some((m) => m.role === "tool" && !taskTools.has(m.tool))) return request;
+  if (
+    /^(?:покажи|отмени|приостанови|возобнови|перезапусти) .{0,36}поручени/iu.test(text) &&
+    request.tools.some((t) => t.key === "list_tasks")
+  ) {
+    const listed = tail.some((m) => m.role === "tool" && m.tool === "list_tasks");
+    const done = tail.some((m) => m.role === "tool" && m.tool === "control_task");
+    const next = listed ? "control_task" : "list_tasks";
+    const available = request.tools.filter((t) => t.key === next && !done && !(listed && /^покажи/iu.test(text)));
+    return {
+      ...request,
+      tools: available,
+      system:
+        (request.system ?? "") +
+        (available.length
+          ? listed
+            ? "\nДля однозначного совпадения вызови control_task с ID из списка. При неоднозначности уточни."
+            : "\nСначала вызови list_tasks для поиска поручения владельца."
+          : "\nСообщи пользователю результат по данным инструментов."),
+    };
+  }
   // Withhold scheduling tools when the model would have to invent a time.
   // A follow-up like "через час" goes through the normal conversation with all tools.
   if (reminder.test(text) && !triggerCue.test(text)) {
@@ -93,7 +114,11 @@ export function prepareTaskPlanning(request: ModelRequest, now: number): ModelRe
       (conversation && !tail.length
         ? " Если параметры заданы, сразу вызови create_task вместо обещания. Для этой переписки есть встроенное чтение через create_task с action.kind=analyze и context из текущей области. Не ищи чат в list_task_sources. Для регулярной сводки используй daily, для проверки изменений с интервалом interval."
         : "") +
-      (tooFast ? " Запрошен слишком частый опрос. Спроси, подходит ли интервал 5 минут." : ""),
+      (tooFast
+        ? " Запрошен слишком частый опрос. Спроси, подходит ли интервал 5 минут."
+        : frequency
+          ? " Запрошенный интервал допустим. Сохрани его без изменений."
+          : ""),
   };
 }
 
@@ -114,14 +139,26 @@ export function resolveTaskTimes(response: ModelResponse, now: number, request: 
     ...response,
     toolCalls: response.toolCalls.map((call) => {
       if (call.tool !== "create_task") return call;
-      const draft = call.input as { trigger?: { kind?: unknown; date?: unknown } } | null;
+      const draft = call.input as {
+        trigger?: { kind?: unknown; date?: unknown };
+        action?: { kind?: unknown; maxCalls?: unknown };
+      } | null;
       const t = draft?.trigger;
       // A date field is sometimes serialized at UTC midnight by a provider.
       const input =
         t?.kind === "local" && typeof t.date === "string" && /^\d{4}-\d\d-\d\dT00:00:00(?:\.0+)?Z$/.test(t.date)
           ? { ...draft, trigger: { ...t, date: t.date.slice(0, 10) } }
           : draft;
-      const parsed = TaskDraft.safeParse(input);
+      // Clamp a model-proposed upper bound before approval. The executor still
+      // rejects out-of-range direct calls. An explicit smaller user limit wins.
+      const a = input?.action;
+      const limit = /(?:лимит|не более|at most)\s+(\d+)\s+(?:вызов|calls?)/iu.exec(text);
+      const max = limit ? Math.min(200, Number(limit[1])) : 200;
+      const bounded =
+        a?.kind === "analyze" && typeof a.maxCalls === "number" && Number.isSafeInteger(a.maxCalls) && a.maxCalls > max
+          ? { ...input, action: { ...a, maxCalls: max } }
+          : input;
+      const parsed = TaskDraft.safeParse(bounded);
       if (!parsed.success) return call;
       const { durationDays, expiresAt, trigger, ...rest } = parsed.data;
       if (durationDays !== undefined && expiresAt !== undefined) return call;

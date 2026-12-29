@@ -16,14 +16,32 @@ import {
   prepareTaskPlanning,
   resolveTaskTimes,
 } from "@megabrain/activities";
+import { runExpression } from "../../activities/dist/task-expression.js";
+import { scenarios, sources, expectations } from "./business-lab/cases.mjs";
 import { cases, decisions, fixtures, now, records } from "./recurring-cases.mjs";
 const { MB_TENANT: namespace, EVAL_PROVIDER: provider, EVAL_MODEL: id, TEMPORAL_ADDRESS: address = "127.0.0.1:7233" } = process.env;
 if (!namespace || !provider || !id) throw Error("Set MB_TENANT, EVAL_PROVIDER and EVAL_MODEL for the stand");
 const selected = process.argv.slice(2);
-const suite = [...cases, ...decisions];
+const lab = process.env.MB_EVAL_LAB === "1";
+const suite = lab
+  ? scenarios.map(({ id, prompt, source, mode }, index) => ({
+      id,
+      text: prompt,
+      expect: {
+        mode,
+        context: "none",
+        finish: "first",
+        "trigger.kind": "event",
+        "trigger.fallbackMinutes": 15,
+        "source.name": source,
+        "source.object": id,
+        ...expectations[index],
+      },
+    }))
+  : [...cases, ...decisions];
 const queue = suite.filter((x) => !selected.length || selected.includes(x.id));
 if (!queue.length || selected.some((id) => !suite.find((t) => t.id === id))) throw Error("Unknown case");
-const bindings = Bindings.parse(fixtures);
+const bindings = Bindings.parse(lab ? sources : fixtures);
 Runtime.install({ logger: new DefaultLogger("ERROR") });
 const connection = await NativeConnection.connect({ address });
 const client = new Client({ namespace, connection: await Connection.connect({ address }) });
@@ -101,6 +119,23 @@ async function decide({ id: caseId, value, notify }) {
   }
   return { ...meta, ok: errors.length === 0, errors, detail: first.message };
 }
+// Equivalent expressions may differ in syntax. Probe both directions of price changes.
+function checkCalculation(id, plan) {
+  const reference = {
+    "D-109": (r) => r.stock - r.reserved,
+    "D-110": (r) => (r.stock - r.reserved) / r.sold,
+    "D-111": (r) => Math.abs(r.price - r.quote),
+    "D-112": (r) => ((r.quote - r.cost) * 100) / r.quote,
+    "D-113": (r) => r.quote - r.cost,
+    "D-114": (r) => r.stock * r.cost,
+  }[id];
+  if (!reference) return true;
+  return [
+    { stock: 90, reserved: 16, sold: 7, price: 60, quote: 92, cost: 67 },
+    { stock: 120, reserved: 58, sold: 21, price: 212, quote: 100, cost: 130 },
+  ].every((r) => Math.abs(runExpression(plan.program, sources.metrics.variables, r) - reference(r)) < 0.000001);
+}
+
 async function run({ text, id: caseId, shared, expect }) {
   const ctx = {
     agentId: "harness",
@@ -113,7 +148,8 @@ async function run({ text, id: caseId, shared, expect }) {
   const grant = {
     claims: { agent: { version: 1 }, space_id: shared ? "shared:demo" : undefined },
     allows: () => true,
-    tool: (key) => (key.endsWith("fill") ? { risk: "write", approval: "always" } : { risk: "read", approval: "never" }),
+    tool: (key) =>
+      key.endsWith("fill") || key.endsWith("fill_ledger") ? { risk: "write", approval: "always" } : { risk: "read", approval: "never" },
   };
   const list = recurringTools({ bindings, permissions: { get: async () => grant } }).find((t) => t.name === "list_task_sources");
   const info = await list.execute(list.name, {}, ctx);
@@ -135,13 +171,13 @@ async function run({ text, id: caseId, shared, expect }) {
         maxOutputTokens: 700,
       };
       const answer = resolveTaskTimes(await call(prepareTaskPlanning(req, now)), now, req);
-      const { toolCalls, text, usage } = answer;
+      const { toolCalls, text: responseText, usage } = answer;
       meta.calls++;
       meta.input += usage.inputTokens;
       meta.output += usage.outputTokens;
       meta.cached += usage.cachedInputTokens ?? 0;
       meta.steps.push(...toolCalls.map((t) => t.tool));
-      if (!toolCalls.length) return done(expect.ask?.test(text) ? [] : ["reply"], text.slice(0, 300));
+      if (!toolCalls.length) return done(expect.ask?.test(responseText) ? [] : ["reply"], responseText.slice(0, 300));
       if (toolCalls.length !== 1) return done(["parallel"], toolCalls);
       const [c] = toolCalls;
       if (!tools.some((t) => t.key === c.tool)) return done(["unknown-tool"], c.tool);
@@ -153,6 +189,11 @@ async function run({ text, id: caseId, shared, expect }) {
           return done(["invalid", e.message], c.input);
         }
         const errors = compare(plan, expect);
+        if (lab) {
+          if (plan.action.kind === "analyze" && plan.action.maxCalls !== 5) errors.push("budget");
+          if (Date.parse(plan.expiresAt) !== now + 7 * 86400000) errors.push("duration");
+          if (!checkCalculation(caseId, plan)) errors.push("formula");
+        }
         if (plan.trigger.kind === "daily") {
           const days = caseId === "daily" ? 14 : 7;
           if (Date.parse(plan.expiresAt) !== now + days * 86400000) errors.push("duration");
@@ -166,7 +207,7 @@ async function run({ text, id: caseId, shared, expect }) {
       if (c.tool === expect.tool) return done(compare({ ...c.input, tool: c.tool }, expect), c.input);
       if (!["list_tasks", "list_task_sources"].includes(c.tool)) return done(["unexpected-tool"], c.tool);
       messages.push(
-        { role: "assistant", content: text, toolCalls },
+        { role: "assistant", content: responseText, toolCalls },
         { role: "tool", tool: c.tool, toolCallId: c.id, output: c.tool === "list_tasks" ? records : info },
       );
     }

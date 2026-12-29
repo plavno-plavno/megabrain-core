@@ -1,3 +1,4 @@
+import { compileExpression, runExpression } from "./task-expression.js";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -27,6 +28,12 @@ export const Bindings = z.record(
     read: tool,
     field,
     series: z.boolean().optional(),
+    executor: z.strictObject({ agentId: SourceName, version: z.number().int().positive() }).optional(),
+    variables: z
+      .array(z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,47}$/))
+      .min(1)
+      .max(24)
+      .optional(),
     objectParam: field.optional(),
     rows: z.literal("ndjson").optional(),
     target: z.strictObject({ name: SourceName, read: tool, write: tool, field }).optional(),
@@ -67,6 +74,19 @@ export function compileTask(raw: unknown, ctx: ToolCallContext, grant: RunGrant,
   if (action.kind === "transfer" && (finish !== "first" || trigger.kind === "at"))
     invalid("Перенос — ожидание первого совпадения для одного объекта");
   const binding = source && Object.hasOwn(bindings, source.name) ? bindings[source.name] : undefined;
+  if (
+    binding?.executor &&
+    (context !== "none" ||
+      ctx.spaceId ||
+      ctx.threadId ||
+      binding.executor.agentId !== ctx.agentId ||
+      binding.executor.version !== grant.claims.agent.version)
+  )
+    deny();
+  if (req.formula && (!binding?.variables || binding.series || binding.rows || action.kind === "transfer"))
+    invalid("Для формулы нужен числовой источник с variables и действие notify или analyze");
+  if (binding?.variables && !req.formula) invalid("Укажите формулу расчёта по доступным полям");
+  const program = req.formula ? compileExpression(req.formula, binding!.variables!) : undefined;
   if (binding?.rows && !binding.series) invalid("Построчное чтение требует числовую серию");
   if (Boolean(binding?.series) !== Boolean(req.aggregate) || (req.aggregate && action.kind === "transfer"))
     invalid("Для числового ряда нужен агрегат, для переноса — одно поле");
@@ -87,9 +107,13 @@ export function compileTask(raw: unknown, ctx: ToolCallContext, grant: RunGrant,
     mode:
       action.kind !== "analyze"
         ? "code"
-        : req.aggregate || filter || ((source || context !== "none") && (trigger.kind === "interval" || trigger.kind === "event"))
+        : program ||
+            req.aggregate ||
+            filter ||
+            ((source || context !== "none") && (trigger.kind === "interval" || trigger.kind === "event"))
           ? "hybrid"
           : "agent",
+    ...(program ? { program } : {}),
     bindingHash: binding && hash(binding),
   };
 }
@@ -124,21 +148,43 @@ interface Deps {
 }
 
 export function recurringTools(d: Deps): ToolHandler[] {
+  // The operator pins a published executor in the binding. Neither the model nor
+  // the caller may supply an agent id, widen its context or borrow another user's grant.
+  async function executorGrant(ctx: ToolCallContext, executor: NonNullable<Binding["executor"]>) {
+    if (ctx.agentId !== "harness" || ctx.spaceId || ctx.threadId) return;
+    const { agentId, version } = executor;
+    const spec = await d.specs.getForStart(agentId, version);
+    if (!spec.capabilities.canCreateWatch) return;
+    const runId = "task-catalog/" + hash([ctx.tenant, ctx.userId, agentId, version]).slice(0, 32);
+    return d.permissions.authorize({ runId, userId: ctx.userId, agentId, version, clientFacing: false });
+  }
   const list = async (ctx: ToolCallContext) => (await d.registry("list", { owner: ctx.userId })) as TaskReport[];
   return [
     {
       name: "list_task_sources",
       async execute(_k, _input, ctx) {
         const grant = await d.permissions.get(ctx.runId);
-        const sources = Object.entries(d.bindings)
-          .filter(([, b]) => canRead(grant, b.read))
-          .map(([name, b]) => ({
+        const grants = new Map<string, RunGrant | undefined>();
+        const sources = [];
+        for (const [name, b] of Object.entries(d.bindings)) {
+          let current: RunGrant | undefined = grant;
+          if (b.executor) {
+            const key = JSON.stringify(b.executor);
+            // One inaccessible executor must not hide unrelated sources.
+            if (!grants.has(key)) grants.set(key, await executorGrant(ctx, b.executor).catch(() => undefined));
+            current = grants.get(key);
+          }
+          if (!current || !canRead(current, b.read)) continue;
+          sources.push({
             name,
             description: b.description,
             field: b.field,
             series: b.series ?? false,
-            destination: b.target && canTransfer(grant, b.target) ? b.target.name : undefined,
-          }));
+            ...(b.variables ? { variables: b.variables } : {}),
+            ...(b.executor ? { executor: b.executor.agentId } : {}),
+            destination: b.target && canTransfer(current, b.target) ? b.target.name : undefined,
+          });
+        }
         return { now: new Date().toISOString(), sources };
       },
     },
@@ -146,7 +192,12 @@ export function recurringTools(d: Deps): ToolHandler[] {
       name: "create_task",
       async execute(_k, input, ctx) {
         const grant = await d.permissions.get(ctx.runId);
-        const plan = compileTask(input, ctx, grant, d.bindings, Date.now());
+        const source = TaskRequest.safeParse(input).data?.source;
+        const executor = source && Object.hasOwn(d.bindings, source.name) ? d.bindings[source.name]?.executor : undefined;
+        const access = executor ? await executorGrant(ctx, executor) : grant;
+        if (!access) deny();
+        const actor = executor ? { ...ctx, agentId: executor.agentId } : ctx;
+        const plan = compileTask(input, actor, access, d.bindings, Date.now());
         const existing = await list(ctx);
         if (
           existing.filter((x) => !["completed", "expired", "cancelled"].includes(x.status)).length >= 20 &&
@@ -163,7 +214,7 @@ export function recurringTools(d: Deps): ToolHandler[] {
               { key: SA_TENANT, value: ctx.tenant },
               { key: SA_OWNER, value: ctx.userId },
               { key: SA_KIND, value: "recurring" },
-              { key: SA_AGENT, value: ctx.agentId },
+              { key: SA_AGENT, value: plan.agentId },
               ...(ctx.spaceId ? [{ key: SA_SPACE, value: ctx.spaceId }] : []),
             ],
           });
@@ -255,7 +306,15 @@ async function check(
   const runId = p.id;
   const spec = await d.specs.getForStart(agentId, version);
   if (!spec.capabilities.canCreateWatch || Date.now() >= Date.parse(p.expiresAt)) deny();
-  const grant = await d.permissions.authorize({ runId, userId, agentId, version, spaceId, threadId, clientFacing: true });
+  const grant = await d.permissions.authorize({
+    runId,
+    userId,
+    agentId,
+    version,
+    spaceId,
+    threadId,
+    clientFacing: !(source && d.bindings[source.name]?.executor),
+  });
   if (grant.claims.space_id !== (spaceId ? "shared:" + spaceId : undefined)) deny();
   const execute = async (key: string, input: unknown, toolCallId: string) => {
     const result = await d.execute({ tool: key, runId, workflowId: p.id, toolCallId, tenant, userId, agentId, spaceId, threadId, input });
@@ -270,6 +329,10 @@ async function check(
     const read = async (key: string, field: string, aggregate?: TaskPlan["aggregate"], reader?: Binding) => {
       const params = { [reader?.objectParam ?? "id"]: source.object };
       let data = await execute(key, params, "read-" + check + "-" + key);
+      if (reader?.variables) {
+        if (!p.program || !data || typeof data !== "object") throw new ToolError("source", "Ожидались числа для расчёта");
+        return runExpression(p.program, reader.variables, data as Record<string, unknown>);
+      }
       if (reader?.rows === "ndjson") {
         // Toolbox emits one JSON text block per row. Reject malformed or missing quantities.
         const { text } = z.object({ text: z.string().trim().min(1).max(65536) }).parse(data);
@@ -418,7 +481,7 @@ export function recurringActivities(d: Deps): RecurringActivities {
         version: plan.version,
         spaceId: plan.spaceId,
         threadId: plan.threadId,
-        clientFacing: true,
+        clientFacing: !(plan.source && d.bindings[plan.source.name]?.executor),
       });
       if (fresh.claims.space_id !== (plan.spaceId ? "shared:" + plan.spaceId : undefined)) deny();
       if (plan.context === "space" && !canRead(fresh, "context.search@1")) deny();

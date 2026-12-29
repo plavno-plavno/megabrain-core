@@ -1,0 +1,411 @@
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  background: #f6f7f9;
+  color: #182d38;
+  font:
+    15px/1.45 system-ui,
+    sans-serif;
+}
+header,
+.row,
+.title,
+.eyebrow {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+}
+header {
+  height: 65px;
+  padding: 0 4%;
+  background: #132f3d;
+  color: #e3eeee;
+}
+header b {
+  font-size: 18px;
+}
+.mark {
+  font-weight: 900;
+  letter-spacing: -2px;
+  font-size: 22px;
+  color: #a9e0be;
+}
+.mark span {
+  font-size: 14px;
+  vertical-align: super;
+}
+.divider {
+  height: 20px;
+  border-right: 1px solid #47606d;
+}
+#health {
+  margin-left: auto;
+  font-size: 13px;
+}
+#health:before {
+  content: "";
+  display: inline-block;
+  height: 8px;
+  width: 8px;
+  border-radius: 50%;
+  margin-right: 9px;
+  background: #eeaa52;
+}
+#health.ok:before {
+  background: #81d9b0;
+}
+main {
+  max-width: 1380px;
+  margin: auto;
+  display: grid;
+  grid-template-columns: 306px minmax(0, 1fr);
+  gap: 36px;
+  padding: 30px 3%;
+}
+aside {
+  position: sticky;
+  top: 16px;
+  align-self: start;
+}
+nav {
+  max-height: calc(100vh - 170px);
+  overflow: auto;
+  scrollbar-width: thin;
+}
+h2,
+h3,
+p,
+h1 {
+  margin: 0;
+}
+h1 {
+  font-size: clamp(24px, 2.6vw, 38px);
+  letter-spacing: -0.045em;
+  line-height: 1.15;
+}
+h2 {
+  font-size: 18px;
+}
+h3 {
+  font-size: 16px;
+}
+small,
+#events,
+#hint {
+  font-size: 13px;
+  color: #526772;
+}
+button,
+textarea,
+input {
+  font: inherit;
+  color: inherit;
+}
+button {
+  border: 1px solid #d6dee4;
+  border-radius: 9px;
+  background: #fff;
+  padding: 9px 14px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+}
+button:hover:not(:disabled) {
+  background: #e0efea;
+  border-color: #8fb4a7;
+}
+button:disabled {
+  opacity: 0.56;
+  cursor: default;
+}
+#tabs {
+  display: flex;
+  gap: 6px;
+  margin: 16px 0;
+}
+#tabs button {
+  padding: 6px 13px;
+}
+#tabs button[aria-pressed="true"],
+#save:not(:disabled),
+#copy,
+#play {
+  color: #fff;
+  background: #176750;
+  border-color: #176750;
+}
+#copy:hover,
+#play:hover,
+#save:hover:not(:disabled) {
+  background: #114b3c;
+}
+nav button,
+#steps button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  text-align: left;
+}
+nav button {
+  width: 100%;
+  font-size: 14px;
+  background: none;
+  border-color: transparent;
+  padding: 11px 8px;
+}
+nav b {
+  font-weight: 500;
+}
+nav span,
+#steps span,
+time {
+  font:
+    12px ui-monospace,
+    monospace;
+  color: #667981;
+}
+nav [aria-current] {
+  background: #dbede6;
+  color: #10533f;
+}
+nav [aria-current] b {
+  font-weight: 700;
+}
+.row,
+.title {
+  justify-content: space-between;
+}
+.title {
+  margin: 12px 0 23px;
+}
+.title button {
+  flex-shrink: 0;
+}
+.eyebrow {
+  font-size: 12px;
+  font-weight: 650;
+  color: #536b77;
+}
+#mode {
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: #dfefe8;
+  color: #155c49;
+}
+section {
+  background: white;
+  padding: 19px 22px;
+  border: 1px solid #dfe5e8;
+  border-radius: 16px;
+  margin-bottom: 16px;
+}
+.prompt {
+  background: #ecf3f7;
+  border-color: #d5e4ea;
+}
+.prompt p {
+  font-size: 16px;
+  line-height: 1.6;
+  margin: 10px 0;
+}
+#steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 14px 0;
+}
+#steps button {
+  border-style: dashed;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+#expected {
+  margin: 6px 0;
+}
+#editor {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin: 12px 0 0;
+}
+#editor section {
+  margin: 0;
+  padding: 17px;
+}
+label {
+  display: block;
+  margin-top: 10px;
+  font-size: 12px;
+  color: #526772;
+}
+input,
+textarea {
+  display: block;
+  width: 100%;
+  padding: 8px 10px;
+  margin-top: 4px;
+  border: 1px solid #d8e1e6;
+  background: #fbfcfd;
+  border-radius: 7px;
+  color: #152e3a;
+  font-size: 14px;
+}
+textarea {
+  resize: vertical;
+  height: 108px;
+}
+#events .row {
+  border-top: 1px solid #eee;
+  margin: 10px 0 0;
+  padding: 9px 0;
+  justify-content: start;
+}
+#events {
+  margin-top: 12px;
+}
+#status {
+  min-height: 36px;
+  padding: 6px 0;
+  color: #19634e;
+  font-size: 13px;
+}
+#status.error {
+  color: #a12b1b;
+}
+button:focus-visible,
+input:focus,
+textarea:focus {
+  outline: 2px solid #2d9984;
+  outline-offset: 1px;
+}
+@media (max-width: 980px) {
+  main {
+    grid-template-columns: 244px minmax(0, 1fr);
+    gap: 16px;
+  }
+  #editor {
+    grid-template-columns: 1fr;
+  }
+  #tabs button {
+    padding: 6px 10px;
+  }
+}
+@media (max-width: 740px) {
+  main {
+    display: block;
+    padding: 16px;
+  }
+  aside {
+    position: static;
+    margin-bottom: 24px;
+  }
+  nav {
+    display: flex;
+    overflow-x: auto;
+  }
+  nav button {
+    white-space: nowrap;
+    width: auto;
+  }
+  header {
+    font-size: 13px;
+    gap: 8px;
+  }
+  header b,
+  .divider {
+    display: none;
+  }
+  section {
+    padding: 15px;
+  }
+  .title {
+    align-items: start;
+  }
+  #reset {
+    font-size: 12px;
+    padding: 8px;
+  }
+  .eyebrow {
+    flex-wrap: wrap;
+  }
+  #events .row {
+    flex-wrap: wrap;
+  }
+}
+#ask {
+  font-size: 16px;
+  min-height: 90px;
+  height: auto;
+  line-height: 1.48;
+  margin: 12px 0;
+  padding: 12px;
+}
+#plan,
+.primary {
+  white-space: nowrap;
+  color: #fff;
+  background: #176750;
+  border-color: #176750;
+}
+#plan:hover,
+.primary:hover:not(:disabled) {
+  background: #114b3c;
+}
+dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 8px 20px;
+  font-size: 14px;
+}
+dt {
+  color: #536b77;
+}
+dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+#feedback {
+  font-size: 14px;
+  color: #8c4312;
+  margin-top: 9px;
+}
+#run:not(:empty),
+#preview:not(:empty) {
+  background: white;
+  border: 1px solid #ccdce4;
+  padding: 16px;
+  border-radius: 12px;
+  margin-top: 12px;
+}
+#preview small {
+  display: block;
+  margin-bottom: 12px;
+}
+#preview button,
+.controls button {
+  margin-right: 8px;
+  margin-bottom: 6px;
+}
+#run p {
+  overflow-wrap: anywhere;
+}
+.counter {
+  color: #1c5950;
+  font-size: 14px;
+  margin: 10px 0;
+}
+.error {
+  color: #a12b1b;
+}
+details {
+  font-size: 13px;
+  color: #325562;
+}
+summary {
+  cursor: pointer;
+}
+#feedback:empty {
+  display: none;
+}
