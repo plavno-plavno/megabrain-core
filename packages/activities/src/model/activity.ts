@@ -1,4 +1,4 @@
-import { prepareTaskPlanning, resolveTaskTimes } from "./task-planning.js";
+import { clarifySpaceSummary, prepareTaskPlanning, resolveTaskTimes } from "./task-planning.js";
 import { ApplicationFailure, Context } from "@temporalio/activity";
 import type { HarnessEngine, HarnessEngines } from "@megabrain/contracts/cortex";
 import type { AuthorAttribution } from "@megabrain/contracts";
@@ -80,6 +80,12 @@ export function createModelActivities(deps: ModelActivityDeps) {
         };
         const now = Date.now();
         const request = stream ? prepareTaskPlanning(input.request, now) : input.request;
+        const clarification = stream && clarifySpaceSummary(request);
+        if (stream && clarification) {
+          await deps.sink?.delta(stream.key, stream.responseId, clarification, stream.meta);
+          return { text: clarification, finishReason: "stop", toolCalls: [],
+            usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 }, ...(engine ? {engine} : {}) };
+        }
         const output = engine === "deepseek"
           ? await (await import("./deepseek-harness.js")).deepseekStep(deps.port, request, hooks)
           : await deps.port.call(request, hooks);
@@ -99,6 +105,10 @@ export function createModelActivities(deps: ModelActivityDeps) {
         const response = (stream || input.agentId) && request.tools.some((t) => t.key === "create_task")
           ? resolveTaskTimes(output, now, request)
           : output;
+        if (stream && deps.sink && response.text !== output.text) {
+          await deps.sink.reset(stream.key, stream.responseId, stream.meta);
+          await deps.sink.delta(stream.key, stream.responseId, response.text, stream.meta);
+        }
         return engine ? { ...response, engine } : response;
       } catch (e) {
         if (e instanceof ModelError) {

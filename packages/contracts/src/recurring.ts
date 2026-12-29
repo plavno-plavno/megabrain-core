@@ -16,7 +16,17 @@ const recurringTriggers = [
   z.strictObject({ kind: z.literal("interval"), everyMinutes: minutes }),
   z.strictObject({ kind: z.literal("event"), fallbackMinutes: minutes }),
 ] as const;
+export const TaskRouting = z.strictObject({
+  ownership: z.enum(["personal", "space"]),
+  destination: z.enum(["owner", "thread"]),
+  notifications: z.enum(["profile", "in_app", "attention_only"]),
+});
 export const TaskRequest = z.strictObject({
+  routing: TaskRouting.optional().describe("Required in Spaces. Ask the user for each missing choice."),
+  executor: z
+    .strictObject({ agentId: SourceName, version: z.number().int().positive() })
+    .optional()
+    .describe("Optional analyst, exactly as returned by list_task_sources."),
   title: z.string().trim().min(1).max(120),
   trigger: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("at"), at: instant }), ...recurringTriggers]),
   context: z.enum(["none", "dialog", "thread", "space"]),
@@ -77,6 +87,7 @@ export interface TaskPlan extends TaskRequest {
   threadId?: string;
   conversationId?: string;
   mode: TaskMode;
+  delegatedBy?: { agentId: string; version: number };
   bindingHash?: string;
   program?: (string | number)[];
 }
@@ -95,6 +106,9 @@ export interface TaskReport extends TaskCounters {
   agentId: string;
   title: string;
   context: TaskPlan["context"];
+  routing?: TaskRequest["routing"];
+  threadId?: string;
+  executorVersion?: number;
   contextId?: string;
   spaceId?: string;
   trigger: TaskPlan["trigger"];

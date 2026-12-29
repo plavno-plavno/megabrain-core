@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { RunGrant } from "@megabrain/auth";
 import type { ToolCallContext } from "./tools/types.js";
-import { compileTask, recurringActivities, Bindings } from "./recurring.js";
+import { compileTask, recurringActivities, recurringTools, Bindings } from "./recurring.js";
 
 const bindings = Bindings.parse({
   orders: {
@@ -166,7 +166,15 @@ it("тред и Space — проверка области при каждом з
   const scoped = { ...grant, claims: { ...grant.claims, space_id: "shared:spc_1" } } as RunGrant;
   const make = (context: string) =>
     compileTask(
-      { ...base, source: undefined, filter: undefined, trigger: { kind: "interval", everyMinutes: 15 }, action: analyze, context },
+      {
+        ...base,
+        routing: { ownership: "personal", destination: "owner", notifications: "in_app" },
+        source: undefined,
+        filter: undefined,
+        trigger: { kind: "interval", everyMinutes: 15 },
+        action: analyze,
+        context,
+      },
       { ...ctx, spaceId: "spc_1", threadId: "thread1" },
       scoped,
       bindings,
@@ -179,7 +187,10 @@ it("тред и Space — проверка области при каждом з
     archived: false,
     spaceId: "spc_1",
     threadId: "thread1",
-    messages: [{ text: "Риск задержки", role: "user" }],
+    messages: [
+      { text: "Риск задержки", role: "user" },
+      { text: "previous report", role: "assistant", runId: "job-result:abc" },
+    ],
   }));
   const hit = {
     untrusted: true,
@@ -224,6 +235,7 @@ it("тред и Space — проверка области при каждом з
   expect(query).toHaveBeenCalledTimes(2);
   expect(first.calls).toBe(1);
   expect(JSON.stringify(model.mock.calls)).not.toContain("частичный снимок");
+  expect(JSON.stringify(model.mock.calls)).not.toContain("previous report");
   query.mockResolvedValueOnce({ ...loading, archived: true });
   expect((await run(args)).fault).toBe("access");
   expect(query).toHaveBeenCalledTimes(3);
@@ -395,4 +407,67 @@ it("отдельный исполнитель требует личный диа
   await create!.execute("create_task", base, ctx);
   expect(authorize).toHaveBeenLastCalledWith(expect.objectContaining({ userId: ctx.userId, agentId: "task-lab", clientFacing: false }));
   expect(start.mock.calls[0]?.[1].args[0]).toMatchObject({ agentId: "task-lab", version: 1, owner: ctx.userId, context: "none" });
+});
+
+it("requires explicit Space routing and rechecks the writer on delivery", async () => {
+  const scoped = { ...grant, claims: { ...grant.claims, space_id: "shared:one" } } as RunGrant;
+  const here = { ...ctx, spaceId: "one", threadId: "two" };
+  const routing = { ownership: "personal", destination: "thread", notifications: "attention_only" };
+  expect(() => compileTask(base, here, scoped, bindings, Date.now())).toThrow();
+  expect(() => compile({ ...base, routing })).toThrow();
+  expect(() => compile({ ...base, routing: { ...routing, destination: "owner" } })).toThrow();
+  const plan = compileTask({ ...base, routing }, here, scoped, bindings, Date.now());
+  const executeUpdate = vi.fn(async () => true);
+  const getHandle = vi.fn(() => ({ executeUpdate }));
+  const notify = vi.fn();
+  let role = "editor";
+  const ops = recurringActivities({
+    permissions: { authorize: async () => scoped },
+    bindings,
+    client: { workflow: { getHandle } },
+    notify,
+    cortex: { getSpaceMember: async () => ({ spaceId: "one", userId: ctx.userId, role }) },
+  } as never);
+  const args = { plan, check: 1, message: "report" };
+  await ops.deliverTask(args);
+  expect(getHandle).toHaveBeenCalledWith("thread/acme/one/two");
+  expect(notify).not.toHaveBeenCalled();
+  role = "viewer";
+  await expect(ops.deliverTask(args)).rejects.toThrow();
+  expect(executeUpdate).toHaveBeenCalledTimes(1);
+  await ops.deliverTask({ ...args, plan: { ...plan, routing: { ownership: "personal", destination: "owner", notifications: "in_app" } } });
+  expect(notify).toHaveBeenCalledWith(expect.objectContaining({ userId: ctx.userId, inAppOnly: true }));
+});
+it("only delegates to a listed analyst at the approved version and stops on revocation", async () => {
+  const start = vi.fn();
+  const executor = { agentId: "analyst", version: 1 };
+  const model = vi.fn(async () => ({
+    object: { notify: true, message: "ok" },
+    usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+  }));
+  const agents = [{ id: "analyst", title: "Analyst", version: 1 }];
+  const deps = {
+    blobs: { getText: async () => "Approved analyst instructions" },
+    bindings,
+    registry: async () => [],
+    client: { workflow: { start } },
+    permissions: { get: async () => grant, authorize: async () => grant },
+    specs: { getForStart: async (id: string) => ({ capabilities: { canCreateWatch: id === "harness", canRunAgents: ["analyst"] } }) },
+    cortex: { listAvailableAgents: async () => ({ agents }), reportUsage: async () => ({}) },
+    model: { call: model },
+    execute: async () => ({ ok: true, output: { tracking: "TR-101" } }),
+  } as never;
+  const [catalog, create] = recurringTools(deps);
+  expect(await catalog!.execute("list_task_sources", {}, ctx)).toMatchObject({ executors: [executor] });
+  const input = { ...base, action: analyze, executor };
+  await expect(create!.execute("create_task", { ...input, executor: { ...executor, version: 2 } }, ctx)).rejects.toThrow();
+  await create!.execute("create_task", input, ctx);
+  const plan = start.mock.calls[0]![1].args[0];
+  expect(plan.agentId).toBe("analyst");
+  const check = () => recurringActivities(deps).checkTask({ plan, calls: 0, check: 1 });
+  expect((await check()).message).toBe("ok");
+  expect(JSON.stringify(model.mock.calls)).toContain("Approved analyst instructions");
+  agents.pop();
+  expect((await check()).fault).toBe("access");
+  expect(model).toHaveBeenCalledTimes(1);
 });

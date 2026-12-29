@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { TaskRequest } from "@megabrain/contracts";
-import { prepareTaskPlanning, resolveTaskTimes } from "./task-planning.js";
+import { clarifySpaceSummary, prepareTaskPlanning, resolveTaskTimes, taskGuidance } from "./task-planning.js";
 import type { ModelRequest, ModelResponse } from "./port.js";
 const now = Date.parse("2026-12-31T22:10:00Z");
 const model = { provider: "test", id: "fixture" };
@@ -147,4 +147,31 @@ it("для управления сначала предлагает список
   const messages = [...base.messages, { role: "tool" as const, toolCallId: "1", tool: "list_tasks", output: [] }];
   expect(prepareTaskPlanning({ ...base, messages }, now).tools.map((t) => t.key)).toEqual(["control_task"]);
   expect(prepareTaskPlanning({ ...base, messages, tools: base.tools.filter((t) => t.key !== "control_task") }, now).tools).toHaveLength(0);
+});
+
+it("asks only for missing Space choices before approval", () => {
+  const response: ModelResponse = {
+    text: "",
+    finishReason: "tool-calls",
+    usage: { totalTokens: 3, inputTokens: 2, outputTokens: 1 },
+    toolCalls: [{ tool: "create_task", id: "1", input: { routing: { ownership: "personal", destination: "thread" } } }],
+  };
+  const result = resolveTaskTimes(response, now, { ...request("Every 10 minutes"), system: taskGuidance(true) });
+  expect(result.toolCalls).toHaveLength(0);
+  expect(result.text).toContain("in-app");
+  expect(result.text).not.toContain("personal");
+  expect(result.finishReason).toBe("stop");
+});
+it("discovers an external chat instead of silently using the thread", () => {
+  const plan = prepareTaskPlanning(request("Every 10 minutes summarize the Telegram thread"), now);
+  expect(plan.tools.map((t) => t.key)).toEqual(["list_task_sources"]);
+});
+
+it("asks for Space routing in the current request language without using previous authors' preferences", () => {
+  const prompt = "Контекст переписки в треде:\n[A]: личное\n\nТекущий запрос (B):\nEvery 10 minutes summarize this thread.";
+  const ask = (text: string) => clarifySpaceSummary({ ...request(text), system: taskGuidance(true) });
+  expect(ask(prompt)).toContain("personal");
+  expect(ask(prompt + " Post it here.")).toBeUndefined();
+  expect(ask("Каждые 10 минут делай сводку этого треда")).toContain("личное");
+  expect(clarifySpaceSummary(request(prompt))).toBeUndefined();
 });

@@ -23,6 +23,7 @@ it("стенд Temporal: напоминание, перезапуск ворке
     },
     async checkTask({ plan, check, approved }) {
       if (plan.trigger.kind === "at") return { message: "Проверить договор" };
+      if (plan.trigger.kind === "interval") return { skipped: true };
       if (check === 1) return { fault: "source" };
       if (!approved) return { approval: { hash: "123", destination: "sap", value: "TR-101" } };
       writes++;
@@ -74,6 +75,27 @@ it("стенд Temporal: напоминание, перезапуск ворке
     throw new Error("missing " + status + " current " + JSON.stringify(snapshot.get(id)));
   };
   try {
+    const intervalId = "task/acme/" + randomUUID();
+    const interval = await launch({
+      ...base,
+      id: intervalId,
+      trigger: { kind: "interval", everyMinutes: 10 },
+      expiresAt: new Date(Date.now() + 3600000).toISOString(),
+      action: { kind: "notify", message: "test" },
+      routing: { ownership: "space", destination: "thread", notifications: "attention_only" },
+      spaceId: "test",
+      threadId: "one",
+    });
+    for (let i = 0; i < 100 && snapshot.get(intervalId)?.revision !== 3; i++) await wait(50);
+    expect(snapshot.get(intervalId)).toMatchObject({ revision: 3, status: "waiting", routing: { destination: "thread" } });
+    await interval.signal("taskControl", "reschedule", 2, 8);
+    await interval.signal("taskControl", "reschedule", 3, 2);
+    await interval.signal("taskControl", "reschedule", 3, 15);
+    for (let i = 0; i < 100 && snapshot.get(intervalId)?.revision !== 4; i++) await wait(50);
+    expect(snapshot.get(intervalId)).toMatchObject({ trigger: { everyMinutes: 15 }, checks: 1 });
+    expect(snapshot.get(intervalId)!.nextAt!).toBeGreaterThan(Date.now() + 14 * 60000);
+    await interval.signal("taskControl", "cancel", 4);
+    await interval.result();
     const task = await launch(base);
     const bad = await until("failed");
     expect(bad.fault).toBe("source");

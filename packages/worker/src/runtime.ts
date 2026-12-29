@@ -321,6 +321,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     });
   const modelPort = new AiSdkModelPort(modelResolver);
   const recurring = {
+    blobs,
     client, queue: harnessTaskQueue, permissions, specs, cortex, model: modelPort,
     bindings: Bindings.parse(JSON.parse(cfg.taskSources ?? "{}")),
     execute: (input: Parameters<typeof tools.executeTool>[0]) => tools.executeTool(input),

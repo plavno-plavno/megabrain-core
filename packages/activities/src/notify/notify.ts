@@ -10,6 +10,7 @@ export interface NotifyInput {
   readonly userId: string;
   /** Notification ID: delivery retries with this ID do not send duplicate messages. */
   readonly notificationId: string;
+  readonly inAppOnly?: boolean;
   readonly privateBody?: boolean;
   readonly title: string;
   readonly body: string;
@@ -102,6 +103,7 @@ function createNotifyOwner(deps: NotifyDeps) {
           ...(n.link ? { link: n.link } : {}),
         });
       });
+      if (n.inAppOnly) return { delivered: "client" };
       const connected = (await deps.presence.list(n.tenant, n.userId)).length > 0;
       if (connected && !n.forceExternal) return { delivered: "client" };
 

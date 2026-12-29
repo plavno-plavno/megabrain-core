@@ -1,14 +1,21 @@
 import { Temporal } from "@js-temporal/polyfill";
-import { TaskDraft } from "@megabrain/contracts";
+import { TaskDraft, TaskRouting } from "@megabrain/contracts";
 import type { ModelRequest, ModelResponse } from "./port.js";
 
+const spaceRouting = "Для поручения в Space обязательно заполни routing.";
 export function taskGuidance(inSpace: boolean) {
   return (
     "\nДля фоновых поручений используй create_task. Напоминания, точные условия и перенос выполняет код (notify/transfer). " +
     "Для источника получи list_task_sources. Для series=true укажи aggregate, для общего остатка sum. Подставь {value} в сообщение. " +
     "Для расчётов между полями выбери источник с variables и задай formula с их точными именами, без знака сравнения. Сравни результат в filter, для сообщения используй {value}. Обычные числа не требуют analyze. " +
     "Когда нужна оценка смысла, выбери analyze с maxCalls. Проверку изменений выполняет код. Если указан лимит вызовов, соблюдай его. " +
-    "Контекст по умолчанию none. Анализ переписки доступен через create_task без source и list_task_sources. Даже если чата нет в списке источников, задай analyze и контекст: " +
+    "Передавай только явно выбранные параметры. Собери недостающее одним коротким вопросом на языке пользователя. Не переспрашивай уже указанное. " +
+    (inSpace
+      ? spaceRouting +
+        " Уточни ownership (personal или space), destination (owner лично или thread в этом треде) и notifications (profile по настройкам, in_app только в приложении, attention_only только ошибки и согласования при публикации в тред). Не выбирай их за пользователя. "
+      : "") +
+    "Если нужен конкретный агент, получи list_task_sources и передай executor из executors (agentId, version) для analyze. При неоднозначности уточни исполнителя. Для обычного анализа действует текущий агент. " +
+    "Внешний чат, включая Telegram, требует подключения из list_task_sources. Если его нет, скажи об этом, не заменяй его текущей перепиской. Контекст по умолчанию none. Для текущей переписки используй analyze без source и контекст: " +
     (inSpace
       ? "thread для сводки переписки текущего треда. Только по прямой просьбе обо всём текущем пространстве используй space (поиск по документам)."
       : "используй dialog только для текущего личного диалога.") +
@@ -46,7 +53,7 @@ export function prepareTaskPlanning(request: ModelRequest, now: number): ModelRe
   const last = request.messages.findLastIndex((m) => m.role === "user");
   const user = request.messages[last];
   if (user?.role !== "user") return request;
-  const text = user.content.split("<context_snippets", 1)[0]!.trim();
+  const text = currentRequest(user.content);
   if (!intent.test(text) || mixed.test(text) || text.length > 600) return request;
   const tail = request.messages.slice(last + 1);
   if (tail.some((m) => m.role === "tool" && !taskTools.has(m.tool))) return request;
@@ -81,7 +88,8 @@ export function prepareTaskPlanning(request: ModelRequest, now: number): ModelRe
         (request.system ?? "") + "\nЕсли это просьба поставить напоминание, спроси, когда напомнить. Не назначай время самостоятельно.",
     };
   }
-  const conversation = /диалог|переписк|тред|conversation|thread/iu.test(text) && !/напомин|напомни/iu.test(text);
+  const external = /telegram|телеграм|\bmcp\b|slack|whatsapp/iu.test(text);
+  const conversation = !external && /диалог|переписк|тред|conversation|thread/iu.test(text) && !/напомин|напомни/iu.test(text);
   const frequency = /(?:каждую|каждые|раз в|every)\s+(?:(\d+)\s*)?(секунд|seconds?|минут|minutes?)/iu.exec(text);
   const tooFast = frequency && Number(frequency[1] ?? 1) * (/^(сек|sec)/iu.test(frequency[2]!) ? 1 : 60) < 300;
   const sourceTask =
@@ -90,7 +98,7 @@ export function prepareTaskPlanning(request: ModelRequest, now: number): ModelRe
     !/поручени/iu.test(text) &&
     /заказ|остат(?:ок|к)|артикул|статус сч[её]та|трек[- ]?номер|\b(?:sku|order|tracking|stock|invoice)\b/iu.test(text);
   const discover =
-    sourceTask &&
+    (sourceTask || external) &&
     request.tools.some((t) => t.key === "list_task_sources") &&
     !tail.some((m) => m.role === "tool" && m.tool === "list_task_sources");
   const tools = request.tools.filter((t) => {
@@ -122,12 +130,70 @@ export function prepareTaskPlanning(request: ModelRequest, now: number): ModelRe
   };
 }
 
+function routingQuestions(text: string, route?: Record<string, unknown>) {
+  const ru = /[а-яё]/iu.test(text);
+  const questions = [];
+  if (!TaskRouting.shape.ownership.safeParse(route?.ownership).success)
+    questions.push(ru ? "Поручение личное или для всего пространства?" : "Should this job be personal or shared with the Space?");
+  if (!TaskRouting.shape.destination.safeParse(route?.destination).success)
+    questions.push(ru ? "Куда присылать результат — лично вам или в этот тред?" : "Send results to you privately or post in this thread?");
+  if (
+    !TaskRouting.shape.notifications.safeParse(route?.notifications).success ||
+    (route?.destination === "owner" && route.notifications === "attention_only")
+  ) {
+    questions.push(
+      ru
+        ? "Как уведомлять — по настройкам профиля, только в приложении" +
+            (route?.destination === "owner" ? "?" : " или только при ошибке и запросе подтверждения для отчётов в треде?")
+        : "Use profile alerts, in-app only" + (route?.destination === "owner" ? "?" : " or just errors and approvals for thread reports?"),
+    );
+  }
+  return questions;
+}
+
+function currentRequest(content: string) {
+  const prompt = content.split("<context_snippets", 1)[0] ?? "";
+  return prompt
+    .split(/\n\nТекущий запрос \([^\n]*\):\n/u)
+    .at(-1)!
+    .trim();
+}
+
+// A plain request for this thread's periodic summary has no implied owner or
+// audience. For mixed requests and follow-ups the planner retains the context.
+export function clarifySpaceSummary(request: ModelRequest): string | undefined {
+  if (request.responseSchema || !request.system?.includes(spaceRouting) || !request.tools.some((t) => t.key === "create_task")) return;
+  const user = request.messages.at(-1);
+  if (user?.role !== "user") return;
+  const text = currentRequest(user.content);
+  if (
+    mixed.test(text) ||
+    text.length > 450 ||
+    !/every\s+\d+\s+minutes?|каждые\s+\d+\s+мин/iu.test(text) ||
+    !/summari[sz]|summary|сводк|суммариз/iu.test(text) ||
+    !/this thread|эт(?:от|ого|ом) тред/iu.test(text) ||
+    /telegram|телеграм|slack|mcp|личн|владельц|команд|пространств|уведом|оповещ|присылай|публикуй|отправ|докладывай|профил|ошибк|personal|owner|shared|team|space|notif|alert|post|send|deliver|private|profile|in.app|attention|approval|error/iu.test(
+      text,
+    )
+  )
+    return;
+  return routingQuestions(text).join("\n\n");
+}
+
 // Resolve relative time exactly once in the model activity. The approval, history
 // and executor all get the same absolute timestamps, including after a worker restart.
 export function resolveTaskTimes(response: ModelResponse, now: number, request: ModelRequest): ModelResponse {
   if (!response.toolCalls.some((c) => c.tool === "create_task")) return response;
   const user = request.messages.findLast((m) => m.role === "user");
-  const text = user?.content.split("<context_snippets", 1)[0]?.trim() ?? "";
+  const text = currentRequest(user?.content ?? "");
+  if (request.system?.includes(spaceRouting)) {
+    for (const call of response.toolCalls) {
+      if (call.tool !== "create_task") continue;
+      const route = (call.input as { routing?: Record<string, unknown> } | null)?.routing;
+      const questions = routingQuestions(text, route);
+      if (questions.length) return { ...response, text: questions.join(" "), finishReason: "stop", toolCalls: [] };
+    }
+  }
   // Only an unambiguous trailing duration may constrain a single task. Never
   // infer it from retrieved documents, previous turns or a separate instruction.
   const period =

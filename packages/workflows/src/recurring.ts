@@ -15,7 +15,7 @@ import { cancelSignal, wakeSignal, permissionsChangedSignal } from "./agent/mess
 
 const event = defineSignal<[string]>("taskEvent");
 const tick = defineSignal<[string]>("calendarTick");
-const control = defineSignal<["approve" | "pause" | "resume" | "restart" | "cancel", number]>("taskControl");
+const control = defineSignal<["approve" | "pause" | "resume" | "restart" | "cancel" | "reschedule", number, number?]>("taskControl");
 const query = defineQuery<TaskReport>("taskReport");
 
 export async function calendarTickWorkflow(id: string): Promise<void> {
@@ -51,6 +51,8 @@ export async function recurringTaskWorkflow(plan: TaskPlan, carried?: State): Pr
       tenant,
       owner,
       agentId,
+      ...(plan.routing ? { routing: plan.routing, threadId: plan.threadId } : {}),
+      ...(plan.routing || plan.executor ? { executorVersion: plan.version } : {}),
       title,
       context,
       spaceId,
@@ -58,7 +60,8 @@ export async function recurringTaskWorkflow(plan: TaskPlan, carried?: State): Pr
       mode,
       trigger,
       expiresAt,
-      contextId: context === "space" ? spaceId : context === "thread" ? plan.threadId : context === "dialog" ? plan.conversationId : undefined,
+      contextId:
+        context === "space" ? spaceId : context === "thread" ? plan.threadId : context === "dialog" ? plan.conversationId : undefined,
       action: action.kind,
       aggregate: plan.aggregate,
       predicate: plan.filter?.op,
@@ -94,13 +97,28 @@ export async function recurringTaskWorkflow(plan: TaskPlan, carried?: State): Pr
     changed = true;
   });
   setHandler(wakeSignal, () => undefined);
-  setHandler(control, (cmd, revision) => {
+  setHandler(control, (cmd, revision, minutes) => {
     if (cmd === "cancel" && revision === r.revision) {
       cancelled = true;
       return;
     }
     if (revision !== r.revision || changed) return;
-    if (cmd === "approve" && r.approval) {
+    if (cmd === "reschedule") {
+      if (
+        trigger.kind !== "interval" ||
+        !["waiting", "paused"].includes(r.status) ||
+        minutes === undefined ||
+        !Number.isSafeInteger(minutes) ||
+        minutes < 5 ||
+        minutes > 43200
+      )
+        return;
+      const next = Date.now() + minutes * 60000;
+      if (next >= end) return;
+      trigger.everyMinutes = minutes;
+      r.trigger = { ...trigger };
+      r.nextAt = next;
+    } else if (cmd === "approve" && r.approval) {
       s.approved = r.approval.hash;
       s.lastEvent = undefined;
       r.approval = undefined;

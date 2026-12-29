@@ -325,7 +325,7 @@ export const SYSTEM_DESCRIPTORS: Readonly<Record<(typeof SYSTEM_TOOLS)[number], 
     description: "Поручение после подтверждения. Явно укажи контекст, срок до 90 дней, время с зоной. after — через N минут, local — дата и местное время с зоной IANA, daily — локальное время, interval — период, event — событие по объекту с опросом. Для сводок и отслеживания изменений переписки или документов используй analyze с context без source. Только для внешних данных выбери источник через list_task_sources.",
     inputSchema: schema(TaskDraft),
   },
-  list_task_sources: { description: "Текущее время UTC, доступные фоновые проверки и направления переноса.", inputSchema: schema(z.object({})) },
+  list_task_sources: { description: "Текущее время UTC, доступные MCP-источники, направления переноса и агенты для анализа (executors).", inputSchema: schema(z.object({})) },
   list_tasks: { description: "Мои поручения, состояние, расход и сбои.", inputSchema: schema(z.object({})) },
   control_task: { description: "Управление поручением по ID из list_tasks.", inputSchema: schema(z.object({ id: z.string(), command: z.enum(["pause","resume","cancel","restart"]) })) },
   create_watch: {
