@@ -471,3 +471,90 @@ it("only delegates to a listed analyst at the approved version and stops on revo
   expect((await check()).fault).toBe("access");
   expect(model).toHaveBeenCalledTimes(1);
 });
+
+describe("linear jobs", () => {
+  const cfg = Bindings.parse({ ...bindings, debt: { read: "mcp:ledger/read", field: "balance", description: "Invoice balance" } });
+  const review = { executor: { agentId: "auditor", version: 2 }, instruction: "Check and return final report" };
+  const action = { ...analyze, additionalSource: { name: "debt", object: "42" }, review };
+  const plan = compileTask({ ...base, action }, ctx, grant, cfg, Date.now());
+  const args = { plan, calls: 0, check: 1 };
+  function fixture() {
+    const reviewers = [{ id: "auditor", title: "Auditor", version: 2 }];
+    let balance = 30;
+    const execute = vi.fn(async ({ tool }: { tool: string }) => ({
+      ok: true,
+      output: tool === cfg.orders!.read ? { tracking: "TR-private" } : { balance },
+    }));
+    const call = vi.fn(async (req: { system: string; messages: { content: string }[] }) => ({
+      object: { notify: true, message: req.system.startsWith("Auditor") ? "Reviewed" : "Draft" },
+      usage: { inputTokens: 20, outputTokens: 10, totalTokens: 30 },
+    }));
+    const { run } = setup({
+      model: { call },
+      bindings: cfg,
+      execute,
+      blobs: { getText: async () => "Auditor" },
+      specs: { getForStart: async () => ({ capabilities: { canCreateWatch: true, canRunAgents: ["auditor"] } }) },
+      cortex: { listAvailableAgents: async () => ({ agents: reviewers }), reportUsage: async () => ({}) },
+    });
+    return {
+      run,
+      call,
+      execute,
+      reviewers,
+      change: () => {
+        balance++;
+      },
+    };
+  }
+  it("compares both sources, passes only the draft to review and counts both calls", async () => {
+    const { run, call, execute, change } = fixture();
+    const result = await run(args);
+    expect(result).toMatchObject({ message: "Reviewed", calls: 2, tokens: 60 });
+    expect(result.steps?.map((s) => s.name)).toEqual(["orders", "debt", "harness", "auditor"]);
+    expect(execute.mock.calls.map(([x]) => x.tool)).toEqual(["mcp:erp/get", "mcp:ledger/read"]);
+    expect(JSON.stringify(call.mock.calls[0])).toContain("TR-private");
+    expect(JSON.stringify(call.mock.calls[1])).toContain("Draft");
+    expect(JSON.stringify(call.mock.calls[1])).not.toContain("TR-private");
+    expect(JSON.stringify(result)).not.toContain("Draft");
+    expect((await run({ ...args, check: 2, previous: result.hash })).skipped).toBe(true);
+    expect(call).toHaveBeenCalledTimes(2);
+    change();
+    expect((await run({ ...args, check: 3, previous: result.hash })).message).toBe("Reviewed");
+    const records = JSON.parse(call.mock.calls[2]![0].messages[0]!.content).data.value;
+    expect(records).toMatchObject([
+      { name: "orders", changed: false },
+      { name: "debt", changed: true },
+    ]);
+  });
+  it("never releases a draft after revocation, exhausted budget or second read failure", async () => {
+    const { run, call, reviewers, execute } = fixture();
+    expect((await run({ ...args, calls: 1 })).fault).toBe("budget");
+    expect(call).not.toHaveBeenCalled();
+    reviewers.pop();
+    const denied = await run(args);
+    expect(denied).toMatchObject({ fault: "access", calls: 1, tokens: 30 });
+    expect(denied.message).toBeUndefined();
+    execute.mockResolvedValueOnce({ ok: true, output: { tracking: "ok" } }).mockRejectedValueOnce(new Error("offline"));
+    const lost = await run(args);
+    expect(lost.fault).toBe("source");
+    expect(lost.steps?.at(-1)).toMatchObject({ name: "debt", status: "failed" });
+    expect(call).toHaveBeenCalledTimes(1);
+  });
+  it("rejects mixed scopes, duplicate reads and a budget below one complete cycle", () => {
+    const make = (extra: object, config = cfg) => compileTask({ ...base, action: { ...action, ...extra } }, ctx, grant, config, Date.now());
+    expect(() => make({ maxCalls: 1 })).toThrow();
+    expect(() => make({ additionalSource: base.source })).toThrow();
+    expect(() => make({}, { ...cfg, debt: { ...cfg.debt!, executor: { agentId: "analyst", version: 1 } } })).toThrow();
+    expect(() => make({ additionalSource: { name: "debt", object: "42", write: true } })).toThrow();
+  });
+  it("forwards only versioned interval changes from private chat", async () => {
+    const registry = vi.fn();
+    const tool = recurringTools({ registry } as never).find((t) => t.name === "control_task")!;
+    const edit = { command: "reschedule", id: plan.id, everyMinutes: 20 };
+    await expect(tool.execute("control_task", edit, ctx)).rejects.toThrow();
+    await expect(tool.execute("control_task", { ...edit, revision: 3 }, { ...ctx, spaceId: "one" })).rejects.toThrow();
+    await tool.execute("control_task", { ...edit, revision: 3 }, ctx);
+    expect(registry).toHaveBeenCalledWith("control", { ...edit, owner: ctx.userId, revision: 3 });
+  });
+});

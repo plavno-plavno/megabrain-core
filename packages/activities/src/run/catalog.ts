@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { LOCAL_TOOLS, SYSTEM_TOOLS } from "@megabrain/contracts";
 import {
   TaskDraft,
+  TaskControl,
   ContextAnchor,
   ContextModality,
   ContextQueryRequest,
@@ -327,7 +328,7 @@ export const SYSTEM_DESCRIPTORS: Readonly<Record<(typeof SYSTEM_TOOLS)[number], 
   },
   list_task_sources: { description: "Текущее время UTC, доступные MCP-источники, направления переноса и агенты для анализа (executors).", inputSchema: schema(z.object({})) },
   list_tasks: { description: "Мои поручения, состояние, расход и сбои.", inputSchema: schema(z.object({})) },
-  control_task: { description: "Управление поручением по ID из list_tasks.", inputSchema: schema(z.object({ id: z.string(), command: z.enum(["pause","resume","cancel","restart"]) })) },
+  control_task: { description: "По ID и revision из list_tasks. Для reschedule задай everyMinutes.", inputSchema: schema(TaskControl) },
   create_watch: {
     description: "Создать наблюдение за веб-страницей: проверять с интервалом и сообщить, когда выполнится условие.",
     inputSchema: schema(

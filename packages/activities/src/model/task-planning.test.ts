@@ -175,3 +175,17 @@ it("asks for Space routing in the current request language without using previou
   expect(ask("Каждые 10 минут делай сводку этого треда")).toContain("личное");
   expect(clarifySpaceSummary(request(prompt))).toBeUndefined();
 });
+
+it("routes interval edits through the existing job list and budgets both daily stages", () => {
+  const req = request("Change the interval for job D-101 to 15 minutes");
+  expect(prepareTaskPlanning(req, now).tools.map((t) => t.key)).toEqual(["list_tasks"]);
+  const trigger = { kind: "daily", timeZone: "UTC", hour: 10, minute: 0 };
+  const action = {
+    kind: "analyze",
+    maxCalls: 100,
+    instruction: "Summarize",
+    review: { executor: { agentId: "ops", version: 1 }, instruction: "Verify" },
+  };
+  const input = TaskRequest.parse(resolve(trigger, { context: "thread", durationDays: 3, action }, "Daily report"));
+  expect(input.action).toMatchObject({ maxCalls: 6 });
+});

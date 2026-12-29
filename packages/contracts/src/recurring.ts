@@ -21,12 +21,16 @@ export const TaskRouting = z.strictObject({
   destination: z.enum(["owner", "thread"]),
   notifications: z.enum(["profile", "in_app", "attention_only"]),
 });
+const analyst = z.strictObject({ agentId: SourceName, version: z.number().int().positive() });
+export const TaskControl = z.strictObject({
+  id: z.string().min(1).max(200),
+  command: z.enum(["pause", "resume", "cancel", "restart", "reschedule"]),
+  revision: z.number().int().positive().optional(),
+  everyMinutes: minutes.optional(),
+});
 export const TaskRequest = z.strictObject({
   routing: TaskRouting.optional().describe("Required in Spaces. Ask the user for each missing choice."),
-  executor: z
-    .strictObject({ agentId: SourceName, version: z.number().int().positive() })
-    .optional()
-    .describe("Optional analyst, exactly as returned by list_task_sources."),
+  executor: analyst.optional().describe("Optional analyst, exactly as returned by list_task_sources."),
   title: z.string().trim().min(1).max(120),
   trigger: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("at"), at: instant }), ...recurringTriggers]),
   context: z.enum(["none", "dialog", "thread", "space"]),
@@ -53,7 +57,19 @@ export const TaskRequest = z.strictObject({
     .optional(),
   action: z.discriminatedUnion("kind", [
     z.strictObject({ kind: z.literal("notify"), message: text }),
-    z.strictObject({ kind: z.literal("analyze"), instruction: text, maxCalls: z.number().int().min(1).max(200) }),
+    z.strictObject({
+      kind: z.literal("analyze"),
+      instruction: text,
+      maxCalls: z.number().int().min(1).max(200),
+      additionalSource: z
+        .strictObject({ name: SourceName, object: ObjectKey, aggregate: z.enum(["sum", "count", "min", "max"]).optional() })
+        .optional()
+        .describe("One additional read after source, with the same access scope."),
+      review: z
+        .strictObject({ executor: analyst, instruction: text })
+        .optional()
+        .describe("Second analyst. Receives only the draft and produces the final result."),
+    }),
     z.strictObject({ kind: z.literal("transfer"), destination: SourceName }),
   ]),
   finish: z.enum(["first", "repeat"]),
@@ -88,6 +104,7 @@ export interface TaskPlan extends TaskRequest {
   conversationId?: string;
   mode: TaskMode;
   delegatedBy?: { agentId: string; version: number };
+  additionalHash?: string;
   bindingHash?: string;
   program?: (string | number)[];
 }
@@ -99,7 +116,16 @@ export interface TaskCounters {
   matches: number;
   skipped: number;
 }
+export interface TaskStep {
+  kind: "read" | "analyze";
+  name: string;
+  version?: number;
+  status: "completed" | "failed" | "skipped";
+  durationMs?: number;
+  tokens?: number;
+}
 export interface TaskReport extends TaskCounters {
+  steps?: TaskStep[];
   id: string;
   tenant: string;
   owner: string;
@@ -127,6 +153,7 @@ export interface TaskReport extends TaskCounters {
   fault?: TaskFault;
 }
 export interface TaskCheck {
+  steps?: TaskStep[];
   approval?: { hash: string; value: string; destination: string };
   hash?: string;
   message?: string;

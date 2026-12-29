@@ -190,6 +190,7 @@ export async function recurringTaskWorkflow(plan: TaskPlan, carried?: State): Pr
     }
     s.due = false;
     if (!s.pending) {
+      if (r.steps) r.steps = undefined;
       r.checks++;
       r.lastAt = now;
       // The initial snapshot is not an incoming event. Limit bursts only after
@@ -203,9 +204,10 @@ export async function recurringTaskWorkflow(plan: TaskPlan, carried?: State): Pr
       try {
         result = await execution.checkTask({ plan, check: r.checks, calls: r.calls, previous: s.previous, approved: s.approved });
       } catch {
-        result = { fault: "runtime", calls: action.kind === "analyze" ? 1 : 0 };
+        result = { fault: "runtime", calls: action.kind === "analyze" ? (action.review ? 2 : 1) : 0 };
       }
       s.approved = undefined;
+      if (action.kind === "analyze" && (action.review || action.additionalSource)) r.steps = result.steps;
       r.approval = result.approval;
       r.calls += result.calls ?? 0;
       r.tokens += result.tokens ?? 0;

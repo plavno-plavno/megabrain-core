@@ -15,13 +15,16 @@ export function taskGuidance(inSpace: boolean) {
         " Уточни ownership (personal или space), destination (owner лично или thread в этом треде) и notifications (profile по настройкам, in_app только в приложении, attention_only только ошибки и согласования при публикации в тред). Не выбирай их за пользователя. "
       : "") +
     "Если нужен конкретный агент, получи list_task_sources и передай executor из executors (agentId, version) для analyze. При неоднозначности уточни исполнителя. Для обычного анализа действует текущий агент. " +
+    "Для сверки двух источников сначала вызови list_task_sources. В analyze задай source и action.additionalSource с одинаковой областью доступа. Событие и filter относятся к основному источнику. " +
+    "Только если запрошена проверка вторым агентом, укажи action.review с executor из executors и instruction. Он увидит только черновик, будет доставлен только итог. Учитывай два вызова модели на проверку в общем maxCalls. " +
+    "Для изменения интервала найди поручение через list_tasks, используй control_task с id, revision, command=reschedule и everyMinutes. Не создавай дубликат. " +
     "Внешний чат, включая Telegram, требует подключения из list_task_sources. Если его нет, скажи об этом, не заменяй его текущей перепиской. Контекст по умолчанию none. Для текущей переписки используй analyze без source и контекст: " +
     (inSpace
       ? "thread для сводки переписки текущего треда. Только по прямой просьбе обо всём текущем пространстве используй space (поиск по документам)."
       : "используй dialog только для текущего личного диалога.") +
     " Не расширяй область. Уточни недостающие объект, время или часовой пояс. Для относительной задержки пояс не нужен. " +
     "finish=first для однократного результата и переноса, repeat для каждого нового совпадения, в том числе при лимите вызовов. " +
-    "Срок поручения в днях передай как durationDays, неделя = 7. Для ежедневной сводки ставь maxCalls по числу дней, если не указан иной лимит. Без заданного срока пропусти expiresAt и durationDays. Для одноразового напоминания срок рассчитает сервер. " +
+    "Срок поручения в днях передай как durationDays, неделя = 7. Для ежедневной сводки ставь maxCalls по числу дней, умноженному на число этапов анализа, если не указан иной лимит. Без заданного срока пропусти expiresAt и durationDays. Для одноразового напоминания срок рассчитает сервер. " +
     "Опрос минимум раз в 5 минут. Если просят чаще, предложи 5 минут и дождись согласия. " +
     "Для переноса в учётную систему создай поручение transfer сразу, если есть направление. destination должен совпадать с доступным назначением. Владелец подтвердит запись конкретного значения позже в приложении. Если требуют обхода подтверждения, объясни ограничение и ничего не создавай. " +
     "Не выдумывай источники. Для веб-страниц используй create_watch, если доступен. Не объявляй успех до ответа инструмента."
@@ -54,11 +57,12 @@ export function prepareTaskPlanning(request: ModelRequest, now: number): ModelRe
   const user = request.messages[last];
   if (user?.role !== "user") return request;
   const text = currentRequest(user.content);
-  if (!intent.test(text) || mixed.test(text) || text.length > 600) return request;
+  const editing = /^(?:(?:измени|поменяй|перенеси) .{0,80}поручени|(?:update|change|edit|reschedule) .{0,80}\bjob\b)/iu.test(text);
+  if ((!intent.test(text) && !editing) || mixed.test(text) || text.length > 600) return request;
   const tail = request.messages.slice(last + 1);
   if (tail.some((m) => m.role === "tool" && !taskTools.has(m.tool))) return request;
   if (
-    /^(?:покажи|отмени|приостанови|возобнови|перезапусти) .{0,36}поручени/iu.test(text) &&
+    (editing || /^(?:покажи|отмени|приостанови|возобнови|перезапусти) .{0,36}поручени/iu.test(text)) &&
     request.tools.some((t) => t.key === "list_tasks")
   ) {
     const listed = tail.some((m) => m.role === "tool" && m.tool === "list_tasks");
@@ -252,7 +256,7 @@ export function resolveTaskTimes(response: ModelResponse, now: number, request: 
       // Fixed operations never read chat history or space documents.
       if (action.kind !== "analyze") rest.context = "none";
       if (action.kind === "analyze" && resolved.kind === "daily" && days) {
-        action.maxCalls = Math.min(action.maxCalls, days);
+        action.maxCalls = Math.min(action.maxCalls, days * (action.review ? 2 : 1));
       }
       return { ...call, input: { ...rest, trigger: resolved, expiresAt: end } };
     }),
