@@ -35,13 +35,16 @@
     "@temporalio/client": "1.27.0",
     "@temporalio/common": "1.27.0",
     "@temporalio/worker": "1.27.0",
-    "ioredis": "^6.1.1"
+    "ioredis": "^6.1.1",
+    "pg": "^8.23.1"
   },
   "devDependencies": {
     "@ai-sdk/provider": "^4.0.40",
     "@megabrain/cortex-stub": "workspace:*",
     "@megabrain/docx-kit": "workspace:*",
     "@megabrain/gateway": "workspace:*",
+    "@types/pg": "^8.23.1",
+    "zod": "^4.6.7",
     "undici": "^8.14.1"
   }
 }

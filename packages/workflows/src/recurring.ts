@@ -4,6 +4,7 @@ import {
   defineSignal,
   getExternalWorkflowHandle,
   makeContinueAsNewFunc,
+  patched,
   proxyActivities,
   setHandler,
   workflowInfo,
@@ -173,7 +174,9 @@ export async function recurringTaskWorkflow(plan: TaskPlan, carried?: State): Pr
     if (!s.pending) {
       r.checks++;
       r.lastAt = now;
-      s.lastEvent = now;
+      // The initial snapshot is not an incoming event. Limit bursts only after
+      // the first wake-up, preserving the timer history of existing executions.
+      if (trigger.kind !== "event" || r.checks > 1 || !patched("task-first-event-v1")) s.lastEvent = now;
     }
     await publish("running");
     if (cancelled || Date.now() >= end) break;

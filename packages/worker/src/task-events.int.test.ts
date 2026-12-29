@@ -98,10 +98,12 @@ it("Redpanda и Temporal: событие заказа, дедупликация 
       received++;
       await event.signal("taskEvent", e.eventId);
     });
+    const sentAt = Date.now();
     const value = JSON.stringify({ name: "orders", object: "48291", eventId: "row-5" });
     await producer.send({ messages: [value, value].map((v) => ({ topic, key: "48291", value: v })) });
     await until(() => received === 2 && latest.get(event.workflowId)?.status === "completed");
     await event.result();
+    expect(Date.now() - sentAt).toBeLessThan(20_000);
     expect(latest.get(event.workflowId)?.checks).toBe(2);
     expect(notifications).toEqual(["daily", "event"]);
   } finally {
