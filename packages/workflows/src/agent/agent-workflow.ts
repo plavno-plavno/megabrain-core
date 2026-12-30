@@ -45,7 +45,7 @@ import {
   type RunSnapshot,
 } from "./messages.js";
 import { onceSessionExpired, planApproval } from "./policy.js";
-import { artifactTool, callKey, decideStep, failedDelivery, missingReceipt, priorCalls, singleAttempt, stalled } from "./turn-control.js";
+import { artifactTool, callKey, decideStep, deliveryFailure, missingReceipt, priorCalls, singleAttempt, stalled } from "./turn-control.js";
 import { confirmWebCall } from "./web-policy.js";
 import { WINDOW_CHARS, workingContext } from "./working-context.js";
 import type {
@@ -1000,12 +1000,12 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         continue;
       }
       if (resp.toolCalls.length === 0) {
-        const failed = guarded && failedDelivery(messages, t.responseSeq);
+        const failed = guarded && deliveryFailure(messages, t.responseSeq, patched("file-delivery-recovery-v1"));
         if (failed) {
           t.recoveringResponseId = responseId;
           return { kind: "limit", status: "failed", message: t.pageDraft
             ? "The page was not published. The draft was saved for a later revision."
-            : `The requested action (${failed}) did not complete. No successful delivery was confirmed.` };
+            : failed.reason ?? `The requested action (${failed.tool}) did not complete. No successful delivery was confirmed.` };
         }
         // A silent builder completes on a saved artifact. Give it one opportunity to recover from an early stop.
         if (verifyPage) {

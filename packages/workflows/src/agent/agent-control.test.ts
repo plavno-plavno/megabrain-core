@@ -97,6 +97,21 @@ describe("bounded recovery and effect checks", () => {
     expect(t.result.text).not.toContain("Done");
   }, 30000);
 
+  it.each([true, false])("handles a corrected Word request after invalid JSON (saved=%s)", async (saved) => {
+    const key = "doc.create@1";
+    const t = await farm({
+      tools: [tool(key, { risk: "write" })],
+      model: (_req, n) => n === 0 ? callTools([{ id: "a", tool: key, input: "{bad" }])
+        : n === 1 ? callTools([{ id: "b", tool: key, input: { slug: "memo" } }]) : reply("Готово"),
+      executeTool: ({ input }) => typeof input === "string"
+        ? { ok: false, error: { code: "invalid_input", message: "expected object" } }
+        : saved ? { ok: true, output: { path: "artifacts/harness/r/memo.docx", title: "Memo", wordCount: 4, sectionsCount: 1 } }
+        : { ok: false, error: { code: "not_found", message: "space does not exist" } },
+    });
+    expect(t.result.status).toBe(saved ? "completed" : "failed");
+    expect(t.result.text).toContain(saved ? "Готово" : "Файловое хранилище");
+  }, 30000);
+
   it("allows polling while results change", async () => {
     let qty = 0;
     const t = await farm({ tools: [read], model: (_req, n) => n < 4 ? callTools([{ id: String(n), tool: read.key }]) : reply("OK"),
