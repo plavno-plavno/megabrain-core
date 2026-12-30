@@ -652,6 +652,7 @@ export class ClientConnection {
           return;
         }
         const currentId = snap.conversationId ?? "current";
+        this.selectedConversation ??= currentId;
         const conversations = snap.conversations ?? [{ id: currentId, title: "", updatedAt: new Date().toISOString(), messageCount: toShownMessages(snap.messages).length }];
         this.socket.send({ type: "conversations.listing", requestId: m.requestId, currentId, conversations: conversations.slice(0, 500) });
         return;

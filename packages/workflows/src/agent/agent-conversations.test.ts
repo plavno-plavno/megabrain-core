@@ -246,7 +246,8 @@ it("answers in B while page creation in A is blocked, then archives the result u
       expect(env.published.find(e=>e.type==="tool.finished" && e.tool==="page.create@1")).toMatchObject({originConversationId:first});
       expect(env.usageReports[0]?.stepId).not.toBe(env.usageReports[1]?.stepId);
       const restored = await select(first);
-      expect(restored.messages.map(m=>m.text)).toContain("answer A");
+      expect(restored.messages.at(-1)?.text).toContain("answer A");
+      expect(restored.messages.at(-1)?.text).toContain("artifacts/page-builder/A/report.html");
       expect(JSON.stringify(restored.messages)).not.toContain("answer B");
     } finally { await h.terminate(); }
   } finally { release(); await env.teardown(); }

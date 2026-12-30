@@ -114,6 +114,8 @@ export interface TurnState {
   partialText?: string;
   recoveringResponseId?: string;
   recoveryHint?: string;
+  savedPaths?: string[];
+  pageStopped?: boolean;
   pageReadFailures?: number;
   pageReadCount?: number;
   pageCheckConflicts?: number;
