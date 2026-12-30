@@ -93,7 +93,9 @@ export default function App() {
     const badCheck = await sbx.client.check({ kind: "spec", viewports: [{ name: "desktop", width: 1440, height: 900 }] });
     expect(badCheck.pass).toBe(false);
     expect(badCheck.staticIssues.some((i) => i.rule === "secrets-grep")).toBe(true);
-    const domRules = new Set(badCheck.results[0]?.issues.map((i) => i.rule) ?? []);
+    // The required matrix starts with mobile. Footer checks only run on desktop.
+    const desktop = badCheck.results.find((r) => r.viewport === "desktop");
+    const domRules = new Set(desktop?.issues.map((i) => i.rule) ?? []);
     expect(domRules.has("anchor-scroll-margin")).toBe(true);
     expect(domRules.has("progress-block")).toBe(true);
     expect(domRules.has("footer-updated")).toBe(true);

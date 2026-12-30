@@ -1,0 +1,3 @@
+#!/bin/bash
+[[ "$#" == 3 && "$1" == rm && "$2" == -f && "$3" =~ ^page-sbx-[a-f0-9]{20}$ ]] || exit 1
+exec /usr/bin/python3 /opt/meridian/page/request.py stop "${3#page-sbx-}"

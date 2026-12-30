@@ -24,6 +24,7 @@ export class SandboxTransportError extends Error {
 
 export interface SandboxConnection {
   readonly endpoint: SandboxEndpointInfo;
+  readonly readOutput?: (file: string) => Promise<Buffer>;
   request<T>(method: "GET" | "POST", urlPath: string, body?: unknown, opts?: { timeoutMs?: number; useReviewToken?: boolean }): Promise<T>;
 }
 
@@ -270,11 +271,33 @@ export class LocalProcessSandboxManager implements SandboxManager {
 interface ActiveContainerEntry {
   readonly conn: SandboxConnection;
   readonly containerName: string;
+  readonly managedLease: boolean;
+}
+
+/** Only read regular files inside this container's output volume. Resolve the
+ * opened descriptor on the Linux worker to catch symlink swaps before reading. */
+export async function readContainerOutput(out: string, file: string): Promise<Buffer> {
+  const prefix = "/workspace/out/";
+  if (!file.startsWith(prefix) || path.posix.normalize(file) !== file || !path.isAbsolute(out)) {
+    throw new Error("Invalid sandbox output path");
+  }
+  const root = path.resolve(out);
+  const target = path.join(root, file.slice(prefix.length));
+  const handle = await fs.open(target, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    if (await fs.realpath(`/proc/self/fd/${handle.fd}`) !== target || !(await handle.stat()).isFile()) {
+      throw new Error("Invalid sandbox output file");
+    }
+    return await handle.readFile();
+  } finally {
+    await handle.close();
+  }
 }
 
 /** Production gVisor Docker container sandbox manager (`--network none`, `--read-only`, `--cap-drop ALL`, UID 10001). */
 export class ContainerSandboxManager implements SandboxManager {
   private readonly active = new Map<string, ActiveContainerEntry>();
+  private readonly starting = new Map<string, Promise<SandboxConnection>>();
   private readonly maxConcurrent: number;
   private readonly image: string;
   private readonly runtime: string;
@@ -294,7 +317,9 @@ export class ContainerSandboxManager implements SandboxManager {
   async acquire(runId: string, opts?: { readonly maxIterations?: number }): Promise<SandboxConnection> {
     const existing = this.active.get(runId);
     if (existing) return existing.conn;
-    if (this.active.size >= this.maxConcurrent) {
+    const pending = this.starting.get(runId);
+    if (pending) return pending;
+    if (this.active.size + this.starting.size >= this.maxConcurrent) {
       throw new SandboxTransportError(
         503,
         "SANDBOX_CAPACITY_EXCEEDED",
@@ -303,6 +328,12 @@ export class ContainerSandboxManager implements SandboxManager {
       );
     }
 
+    const pendingStart = this.startContainer(runId, opts).finally(() => this.starting.delete(runId));
+    this.starting.set(runId, pendingStart);
+    return pendingStart;
+  }
+
+  private async startContainer(runId: string, opts?: { readonly maxIterations?: number }): Promise<SandboxConnection> {
     const id = sessionSlug(runId);
     const { stdout } = await execFileAsync("bash", [this.runScript, id], {
       env: {
@@ -312,22 +343,29 @@ export class ContainerSandboxManager implements SandboxManager {
       },
       timeout: 30_000,
     });
-    const info = JSON.parse(stdout.trim()) as
+    const info = JSON.parse(stdout.trim()) as { out: string; managedLease?: boolean } & (
       | { mode: "uds"; socket: string; reviewToken?: string }
-      | { mode: "tcp"; host: string; port: number; token: string; reviewToken?: string };
+      | { mode: "tcp"; host: string; port: number; token: string; reviewToken?: string });
+    if (!info.out || !path.isAbsolute(info.out) || path.basename(info.out) !== id) {
+      throw new Error("Invalid sandbox output directory");
+    }
     const endpoint: SandboxEndpointInfo =
       info.mode === "tcp"
         ? { mode: "tcp", host: info.host, port: info.port, token: info.token, ...(info.reviewToken ? { reviewToken: info.reviewToken } : {}) }
         : { mode: "uds", socketPath: info.socket, ...(info.reviewToken ? { reviewToken: info.reviewToken } : {}) };
-    const conn = createSandboxConnection(endpoint);
+    const conn: SandboxConnection = {
+      ...createSandboxConnection(endpoint),
+      readOutput: (file) => readContainerOutput(info.out, file),
+    };
     if (opts?.maxIterations !== undefined) {
       await conn.request("POST", "/files", { maxIterations: opts.maxIterations });
     }
-    this.active.set(runId, { conn, containerName: `page-sbx-${id}` });
+    this.active.set(runId, { conn, containerName: `page-sbx-${id}`, managedLease: info.managedLease === true });
     return conn;
   }
 
   async release(runId: string): Promise<void> {
+    await this.starting.get(runId)?.catch(() => {});
     const entry = this.active.get(runId);
     const name = entry?.containerName ?? `page-sbx-${sessionSlug(runId)}`;
     this.active.delete(runId);
@@ -335,7 +373,9 @@ export class ContainerSandboxManager implements SandboxManager {
   }
 
   async closeAll(): Promise<void> {
-    await Promise.all([...this.active.keys()].map((id) => this.release(id)));
+    // A broker with its own expiry can reconnect the next worker to live sessions.
+    await Promise.allSettled(this.starting.values());
+    await Promise.all([...this.active].map(([id, entry]) => entry.managedLease ? this.active.delete(id) : this.release(id)));
   }
 }
 

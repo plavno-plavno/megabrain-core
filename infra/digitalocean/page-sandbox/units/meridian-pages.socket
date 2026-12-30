@@ -1,0 +1,11 @@
+[Unit]
+Description=Meridian page build requests
+[Socket]
+ListenStream=/run/meridian-pages.sock
+Accept=yes
+SocketUser=root
+SocketGroup=meridian
+SocketMode=0660
+MaxConnections=3
+[Install]
+WantedBy=sockets.target
