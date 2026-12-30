@@ -268,3 +268,32 @@ describe("summarizeToolCall", () => {
     expect(summarizeToolCall("mcp:erp.query", { sql: "SELECT 1" })).toBe("Запрос к erp");
   });
 });
+
+it("workspace changes only execute after the current user accepts the checked plan",async()=>{
+ const name="workspace_apply";
+ const command={op:"create_space",title:"Planning",members:[]};
+ const stamp="a".repeat(64);
+ const t=await createAgentTestEnv({
+  tools:[tool(name,{source:"system",risk:"write",approval:"always"})],
+  model:req=>req.messages.at(-1)?.role==="user"?callTools([{tool:name,id:"plan",input:command}]):reply("done"),
+  executeTool:async({input})=>({ok:true,output:(input as {phase:string}).phase==="preview"?{command,stamp,actor:{name:"Owner"}}:{status:"completed"}}),
+ });
+ try{
+  for(const decision of ["reject","approve"] as const){
+   const wf="workspace-"+decision;
+   const handle=await t.env.client.workflow.start("agentWorkflow",{workflowId:wf,taskQueue:t.taskQueue,args:[runInput({kind:"harness",task:undefined,agentId:"harness",runId:wf})]});
+   await handle.signal(userMessageSignal,{clientMessageId:"req",text:"Create Planning"});
+   const requestId=wf+"|plan";
+   await until(()=>t.published.some(e=>e.type==="approval.request" && (e as {requestId:string}).requestId===requestId));
+   const events=t.published.filter(e=>e.type==="approval.request");
+   expect(events.at(-1)).toMatchObject({scope:"call",args:{command,stamp}});
+   expect(t.toolCalls.every(c=>(c.input as {phase:string}).phase==="preview")).toBe(true);
+   await handle.executeUpdate(decideApprovalUpdate,{args:[{requestId,decisionId:wf,decision,userId:"user:42"}]});
+   await until(()=>t.published.some(e=>e.type==="approval.resolved" && (e as {requestId:string}).requestId===requestId));
+   if(decision==="approve")await until(()=>t.toolCalls.length===3);
+   await handle.signal(cancelSignal,{reason:"test complete"});
+   await handle.result();
+  }
+  expect(t.toolCalls.at(-1)?.input).toMatchObject({phase:"apply",approved:{stamp},command});
+ }finally{await t.teardown()}
+},60000);

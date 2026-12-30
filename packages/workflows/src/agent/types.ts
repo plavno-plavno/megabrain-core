@@ -86,6 +86,7 @@ export type CallStatus = "new" | "waiting" | "approved" | "rejected" | "done";
 
 /** Tool call within a turn: state survives Continue-As-New. */
 export interface CallState {
+  workspacePlan?: Record<string,unknown>;
   readonly call: ToolCallData;
   status: CallStatus;
   result?: ChatMessageData;

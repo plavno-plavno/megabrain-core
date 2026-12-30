@@ -386,6 +386,9 @@ importers:
       '@megabrain/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@megabrain/gateway':
+        specifier: workspace:*
+        version: link:../gateway
       '@megabrain/space':
         specifier: workspace:*
         version: link:../space
@@ -423,9 +426,6 @@ importers:
       '@megabrain/docx-kit':
         specifier: workspace:*
         version: link:../docx-kit
-      '@megabrain/gateway':
-        specifier: workspace:*
-        version: link:../gateway
       '@modelcontextprotocol/sdk':
         specifier: 1.32.2
         version: 1.32.2(zod@4.6.7)

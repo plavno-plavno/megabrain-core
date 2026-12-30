@@ -1,3 +1,4 @@
+export * from "./workspace-actions.js";
 /** megabrain-core activities: model invocation, tools, event publishing, notifications, cortex client. */
 export const PACKAGE_NAME = "@megabrain/activities";
 export * from "./model/index.js";

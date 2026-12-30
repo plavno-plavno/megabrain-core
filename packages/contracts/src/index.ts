@@ -13,3 +13,4 @@ export * from "./quotas.js";
 export * from "./context.js";
 export * from "./thread-participation.js";
 export * from "./recurring.js";
+export * from "./workspace-actions.js";

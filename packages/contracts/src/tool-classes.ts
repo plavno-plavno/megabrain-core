@@ -7,7 +7,7 @@ export const TOOL_QUEUES = ["llm", "mcp", "web-fetch", "docs", "space", "system"
 export type ToolQueue = (typeof TOOL_QUEUES)[number];
 
 /** Harness system tools: interact with Temporal and platform services rather than the outside world. */
-export const SYSTEM_TOOLS = ["skill.load", "list_agents", "run_agent", "create_watch", "create_task", "list_tasks", "control_task", "list_task_sources", "list_watches", "cancel_watch", "image.analyze"] as const;
+export const SYSTEM_TOOLS = ["workspace_lookup", "workspace_apply", "skill.load", "list_agents", "run_agent", "create_watch", "create_task", "list_tasks", "control_task", "list_task_sources", "list_watches", "cancel_watch", "image.analyze"] as const;
 export type SystemToolName = (typeof SYSTEM_TOOLS)[number];
 
 /** Stage 1 local device tools — mirrors protocol `LocalToolName`. */

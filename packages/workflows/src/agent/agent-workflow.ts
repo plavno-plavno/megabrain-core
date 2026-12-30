@@ -1188,6 +1188,29 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
           ask = { kind: "ask", scope: "call", reason: "policy" };
         }
       }
+      if (call.tool === "workspace_apply") {
+        if(!isHarness || input.spaceId || input.threadId || input.verificationOnly || input.teamBatch){
+          cs.status="done";
+          cs.result=toolError(call,"denied","Изменения доступны в личном диалоге.");
+          return "ok";
+        }
+        const preview=toolActivity(call.tool,input.userId)!;
+        let result: ToolOutcomeData;
+        try {
+          result=await preview.executeTool({runId:input.runId,workflowId,tenant:input.tenant,userId:input.userId,agentId:input.agentId,
+            toolCallId:call.id+"-preview",tool:call.tool,input:{phase:"preview",command:call.input}});
+        } catch(e) {
+          if(isCancellation(e))throw e;
+          result={ok:false,error:{code:"preview_failed",message:"Проверка пространства недоступна."}};
+        }
+        if(!result.ok || !("output" in result) || !result.output || typeof result.output!=="object"){
+          cs.status="done";
+          cs.result=result.ok?toolError(call,"preview_failed","Сократите план изменений."):toolError(call,result.error.code,result.error.message);
+          return "ok";
+        }
+        cs.workspacePlan=result.output as Record<string,unknown>;
+        ask={kind:"ask",scope:"call",reason:"policy"};
+      }
       if (ask) {
         const requestId = `${workflowId}|${call.id}`;
         const emitReason = ask.reason === "untrusted_context" ? ask.reason : undefined;
@@ -1195,7 +1218,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
           requestId,
           toolCallId: call.id,
           tool: call.tool,
-          args: typeof call.input === "object" && call.input !== null ? (call.input as Record<string, unknown>) : { input: call.input },
+          args: cs.workspacePlan ?? (typeof call.input === "object" && call.input !== null ? (call.input as Record<string, unknown>) : { input: call.input }),
           scope: ask.scope,
           policy: tool.approval,
           ...(emitReason ? { reason: emitReason } : {}),
@@ -1255,6 +1278,12 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       return "ok";
     }
     let toolInput = call.input;
+    if(call.tool==="workspace_apply"){
+      if(!cs.workspacePlan || cs.status!=="approved"){
+        cs.status="done"; cs.result=toolError(call,"denied","Нет согласованного плана."); return "ok";
+      }
+      toolInput={phase:"apply",command:cs.workspacePlan.command,approved:{stamp:cs.workspacePlan.stamp,actor:cs.workspacePlan.actor,thread:cs.workspacePlan.thread}};
+    }
     const draft = t.pageDraft;
     if (call.tool === "page.create@1" && draft && toolInput && typeof toolInput === "object") {
       const next = toolInput as { brief?: string; resumeRunId?: string };

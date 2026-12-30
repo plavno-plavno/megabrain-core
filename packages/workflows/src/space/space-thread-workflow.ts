@@ -266,6 +266,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
   const workflowId = workflowInfo().workflowId;
   const c = input.carried;
 
+  let currentTitle=c?.title??input.title;
   let messages: ShownMessage[] = c?.messages ? [...c.messages] : [];
   let updatedAt = c?.updatedAt ?? new Date(Date.now()).toISOString();
   const seenMessageIds = new Set(c?.seenMessageIds ?? []);
@@ -277,7 +278,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
   const results: TaskResult[] = [];
   let cancelled: string | undefined;
 
-  setHandler(threadMessageSignal, (m) => {
+  const enqueueMessage=(m:ThreadMessageInput)=>{
     if (archived || cancelled) return;
     if (seenMessageIds.has(m.clientMessageId)) return;
     seenMessageIds.add(m.clientMessageId);
@@ -285,7 +286,8 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
       if (active.userId !== m.userId) active.othersJoinedTurn = true;
     }
     queue.push(m);
-  });
+  };
+  setHandler(threadMessageSignal,enqueueMessage);
 
   setHandler(teamMemberSignal, (run) => {
     if (!archived && !cancelled) activeRuns.set(run.runId, run);
@@ -303,6 +305,27 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
   setHandler(wakeSignal, () => undefined);
   const pendingPosts = new Set<string>();
   let closing = false;
+  type ThreadAction={expectedTitle:string} & ({op:"rename";title:string}|{op:"archive"}|{op:"post";message:ThreadMessageInput});
+  const changeThread=defineUpdate<boolean,[ThreadAction]>("workspaceThreadAction");
+  setHandler(changeThread,async (op)=>{
+    if (!ready || closing || archived || cancelled!==undefined || op.expectedTitle!==currentTitle) return false;
+    if(op.op==="rename"){
+      if(!op.title.trim()||op.title.length>200)return false;
+      currentTitle=op.title;
+      updatedAt=new Date(Date.now()).toISOString();
+      return true;
+    }
+    if(op.op==="archive"){
+      archived=true;
+      cancelled="archived by member";
+      return true;
+    }
+    if(op.op!=="post"||!op.message.text.trim()||op.message.text.length>2000)return false;
+    const id=op.message.clientMessageId;
+    if(!messages.some(m=>m.id===id)) enqueueMessage(op.message);
+    await condition(()=>messages.some(m=>m.id===id)||archived);
+    return messages.some(m=>m.id===id);
+  });
   const post = defineUpdate<boolean, [TaskResult]>("postJobResult");
   setHandler(post, async (result) => {
     const id = result.taskId;
@@ -323,7 +346,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
     archived,
     spaceId: input.spaceId,
     threadId: input.threadId,
-    title: input.title,
+    title: currentTitle,
     updatedAt,
     messageCount: messages.length,
     messages,
@@ -378,7 +401,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
     messages.push({ role: "assistant", id, ...entry });
     await activities.publishStream({ streamKey: workflowId,
       events: [{ type: "assistant.message", responseId: id, ...entry }],
-      threadMeta: { tenant: input.tenant, title: input.title } });
+      threadMeta: { tenant: input.tenant, title: currentTitle } });
   }
 
   const maybeScheduleSummary = async (minNewMessages: number): Promise<void> => {
@@ -489,7 +512,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
         ],
         threadMeta: {
           tenant: input.tenant,
-          title: input.title,
+          title: currentTitle,
           mentionedUserIds: extractMentionedUserIds(msg.mentions),
           autoReadUserId: msg.userId,
         },
@@ -531,7 +554,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
         messages.push({ role: "assistant", id, ...entry });
         await activities.publishStream({ streamKey: workflowId,
           events: [{ type: "assistant.message", responseId: id, ...entry }],
-          threadMeta: { tenant: input.tenant, title: input.title } });
+          threadMeta: { tenant: input.tenant, title: currentTitle } });
         continue;
       }
       const requested = [...new Set((msg.mentions ?? [])
@@ -626,7 +649,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
             ],
             threadMeta: {
               tenant: input.tenant,
-              title: input.title,
+              title: currentTitle,
             },
           });
         }
@@ -684,7 +707,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
           ],
           threadMeta: {
             tenant: input.tenant,
-            title: input.title,
+            title: currentTitle,
           },
         });
       }
@@ -729,7 +752,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
       const transcriptRef = inline ? undefined : await activities.storeTranscript({ runId: `${input.spaceId}/${input.threadId}`, messages });
       const carried: SpaceThreadCarried = {
         format: 1,
-        title: input.title,
+        title: currentTitle,
         updatedAt,
         nextSeq,
         ...(inline ? { messages } : { transcriptRef: transcriptRef as string }),

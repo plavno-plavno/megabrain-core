@@ -634,3 +634,22 @@ describe("orchestrator participation", () => {
     } finally { release(); await t.teardown(); }
   }, 45000);
 });
+
+it("workspace thread changes check titles, deduplicate posts, and archive",async()=>{
+ const t=await createThreadEnv();
+ try{
+  const h=await t.env.client.workflow.start("spaceThreadWorkflow",{
+    workflowId:spaceThreadWorkflowId("acme","spc_wa","thr_wa"),taskQueue:t.taskQueue,
+    args:[{tenant:"acme",spaceId:"spc_wa",threadId:"thr_wa",title:"A",createdBy:"user:1"}]
+  });
+  const edit=(data:object)=>h.executeUpdate("workspaceThreadAction",{args:[data]});
+  expect(await edit({expectedTitle:"A",op:"rename",title:"B"})).toBe(true);
+  expect(await edit({expectedTitle:"A",op:"archive"})).toBe(false);
+  const post={expectedTitle:"B",op:"post",message:{clientMessageId:"test",userId:"user:1",userName:"Test",text:"hello"}};
+  expect(await edit(post)).toBe(true);
+  expect(await edit(post)).toBe(true);
+  expect(await h.query(threadSnapshotQuery)).toMatchObject({title:"B",messageCount:1});
+  expect(await edit({expectedTitle:"B",op:"archive"})).toBe(true);
+  expect(await h.result()).toMatchObject({archived:true});
+ }finally{await t.teardown()}
+},60000);

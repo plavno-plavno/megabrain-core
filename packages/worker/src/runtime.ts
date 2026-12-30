@@ -1,3 +1,5 @@
+import { workspaceApi } from "./workspace-api.js";
+import { workspaceThreads } from "./workspace-threads.js";
 import { externalChatCall, externalChatEnabled } from "@megabrain/space";
 import { startTaskEvents } from "./task-events.js";
 import { createDeepSeek } from "@ai-sdk/deepseek";
@@ -8,7 +10,7 @@ import {
   AiSdkModelPort,
   Bindings,
   recurringActivities,
-  recurringTools,
+  recurringTools,workspaceTools,
   contextQueryTool,
   contextTools,
   createContextRetrievalActivity,
@@ -535,6 +537,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
   };
   const handlers: ToolHandler[] = [
     ...recurringTools(recurring),
+    ...workspaceTools({permissions,request:workspaceApi(cfg),threads:workspaceThreads(client,cortex,harnessTaskQueue,threadState,workspaceSearch,cfg.spaceActivity)}),
     web.page,
     web.search,
     ...watchTools({ client, webFetch, taskQueue: harnessTaskQueue, model: watchModel, channels: cfg.whatsapp ? ["email", "whatsapp"] : ["email"], ...(cfg.watchQuotas ? { quotas: cfg.watchQuotas } : {}) }),

@@ -12,6 +12,7 @@
     "src/**/*.test.ts"
   ],
   "references": [
+    { "path": "../gateway" },
     {
       "path": "../contracts"
     },

@@ -175,11 +175,12 @@ export class TemporalRuntime implements RuntimePort {
     return items.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
   }
 
-  async createSpaceThread(tenant: string, spaceId: string, userId: string, title: string): Promise<ThreadSummary> {
-    const threadId = `thr_${randomUUID().slice(0, 12)}`;
+  async createSpaceThread(tenant: string, spaceId: string, userId: string, title: string, stableId?: string): Promise<ThreadSummary> {
+    const threadId = stableId ?? `thr_${randomUUID().slice(0, 12)}`;
     const workflowId = spaceThreadWorkflowId(tenant, spaceId, threadId);
     await this.client.workflow.start("spaceThreadWorkflow", {
       workflowId,
+      ...(stableId ? { workflowIdReusePolicy: "REJECT_DUPLICATE" as const } : {}),
       taskQueue: this.spaceTaskQueue,
       args: [{ tenant, spaceId, threadId, title, createdBy: userId }],
       typedSearchAttributes: spaceThreadSearchAttributes(tenant, spaceId, userId),
