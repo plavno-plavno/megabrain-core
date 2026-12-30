@@ -653,6 +653,24 @@ describe("collaborative-spaces: Мультиплексирование подп�
     expect(await t.spacePresence.list("acme", "spc_team")).toEqual([]);
   });
 
+  it("restores an explicit recipient for an older cached message when a viewer opens the thread", async () => {
+    const spaceId = "spc_team", threadId = "thr_legacy";
+    const row = { spaceId, threadId, author: { kind: "user" as const, id: "user:42", name: "Owner" }, text: "Thanks" };
+    await t.stream.publish("thread/acme/spc_team/thr_legacy", { ...row, type: "thread.message", messageId: "m1" });
+    t.runtime.spaceSnapshots.set("spc_team/thr_legacy", {
+      ready: true, archived: false, spaceId, threadId, title: "Legacy", updatedAt: new Date().toISOString(), messageCount: 1,
+      messages: [{ ...row, role: "user", id: "m1", addressedAgentIds: ["harness"] }], activeRuns: [],
+    });
+    const c = await t.connect(await t.sessionToken("user:viewer"));
+    try {
+      c.send({ type: "space.subscribe", spaceId, threadId });
+      expect(await c.waitFor((m) => m.type === "thread.message" && m.messageId === "m1"))
+        .toMatchObject({ text: "Thanks", addressedAgentIds: ["harness"] });
+    } finally {
+      await c.close();
+    }
+  });
+
   it("догон/снимок со stale cursor в space.subscribe возвращает stream.snapshot с spaceId и threadId", async () => {
     const key = "thread/acme/spc_team/thr_stale";
     const cursors: string[] = [];

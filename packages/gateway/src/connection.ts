@@ -274,8 +274,22 @@ export class ClientConnection {
     this.subscriptions.get(streamKey)?.();
     this.subscriptions.delete(streamKey);
 
-    const send = (e: StreamEvent): void => this.socket.send(e);
+    // On a cold open Redis can still contain pre-upgrade events. Temporal replay
+    // recovers explicit recipients from the original signals. Leave live traffic
+    // and reconnects alone, and keep serving Redis if the workflow is unavailable.
+    const recipients = new Map<string, string[]>();
+    if (!m.cursor) {
+      const snapshot = await this.deps.runtime.spaceThreadSnapshot(this.tenant, m.spaceId, m.threadId).catch(() => undefined);
+      for (const row of snapshot?.messages.slice(-1000) ?? []) {
+        if (row.role === "user" && row.addressedAgentIds?.length) recipients.set(row.id, row.addressedAgentIds);
+      }
+    }
+    const send = (e: StreamEvent): void => {
+      const ids = e.type === "thread.message" && !e.addressedAgentIds ? recipients.get(e.messageId) : undefined;
+      this.socket.send(ids && e.type === "thread.message" ? { ...e, addressedAgentIds: ids } : e);
+    };
     let sub = await this.deps.hub.subscribe(streamKey, m.cursor, send);
+    recipients.clear();
     if (sub.stale) {
       const last = await this.deps.hub.lastCursor(streamKey);
       const snap = await this.spaceThreadSnapshotWhenReady(m.spaceId, m.threadId);

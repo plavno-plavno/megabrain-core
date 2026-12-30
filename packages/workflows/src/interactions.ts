@@ -8,6 +8,7 @@ export function quote(m: ShownMessage): Quote {
   return {
     messageId: m.id,
     revision: m.revision ?? 1,
+    ...(m.author?.kind === "agent" ? { agentId: m.author.id } : {}),
     author: m.author?.name ?? (m.role === "assistant" ? "Meridian" : "Вы"),
     text: m.text.slice(0, 4000),
     ...(m.attachments?.length ? { attachments: m.attachments.slice(0, 10) } : {}),

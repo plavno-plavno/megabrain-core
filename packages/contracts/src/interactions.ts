@@ -6,10 +6,12 @@ const ref = { messageId: id, revision };
 export const quoteSchema = z.object({
   ...ref,
   author: id,
+  agentId: id.optional(),
   text: z.string().max(4000),
   attachments: z.array(z.string().max(1024)).max(10).optional(),
 });
 export const messageMeta = {
+  addressedAgentIds: z.array(id).max(20).optional(),
   originConversationId: id.optional(),
   revision: revision.optional(),
   editedAt: z.string().optional(),
@@ -19,6 +21,7 @@ export const messageMeta = {
 export type Quote = z.infer<typeof quoteSchema>;
 export type Revision = { revision: number; text: string; editedAt?: string };
 export type MessageMeta = {
+  addressedAgentIds?: string[];
   originConversationId?: string;
   revision?: number;
   editedAt?: string;

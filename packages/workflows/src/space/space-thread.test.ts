@@ -363,6 +363,10 @@ describe("collaborative-spaces: SpaceThreadWorkflow", () => {
         mentions: ["agent:harness"],
       });
       await waitUntil(async () => (await handle.query(threadSnapshotQuery)).activeRuns.length === 1);
+      expect((await handle.query(threadSnapshotQuery)).messages[0]).toMatchObject({ addressedAgentIds: ["harness"], text: "привет" });
+      expect(testEnv.published.flatMap(p => p.events)).toContainEqual(expect.objectContaining({
+        type: "thread.message", messageId: "m1", addressedAgentIds: ["harness"],
+      }));
       await handle.signal(taskResultSignal, {
         taskId: testEnv.dispatchCalls[0] ? (await handle.query(threadSnapshotQuery)).activeRuns[0]!.runId : "r1",
         agentId: "harness",
@@ -529,6 +533,7 @@ it("starts all unique mentions concurrently, shares context and isolates denials
     release();
     await waitUntil(async () => (await handle.query(threadSnapshotQuery)).messageCount === 3);
     const snap = await handle.query(threadSnapshotQuery);
+    expect(snap.messages[0]?.addressedAgentIds).toEqual(["first", "denied1", "second", "denied2"]);
     expect(snap.activeRuns.map(a => a.agentId).sort()).toEqual(["first", "second"]);
     expect(new Set(snap.messages.map(m => m.id)).size).toBe(3);
     expect(t.dispatchCalls.every(d => d.prompt === t.dispatchCalls[0]!.prompt && d.attachments?.[0] === "docs/a.csv")).toBe(true);
@@ -565,6 +570,7 @@ describe("orchestrator participation", () => {
       expect(calls).toHaveLength(0);
       await t.env.sleep("1 minute");
       await waitUntil(async () => (await snap()).messageCount === 3);
+      expect((await snap()).messages[1]?.addressedAgentIds).toBeUndefined();
       expect((await snap()).messages[2]).toMatchObject({ seq: 3, author: { id: "harness", agentVersion: 7 } });
       expect(t.dispatchCalls).toHaveLength(0);
       expect(calls[0]!.messages.map(m => m.speaker)).toEqual(["P1", "P2"]);
