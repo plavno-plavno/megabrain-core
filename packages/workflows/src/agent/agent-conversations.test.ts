@@ -162,3 +162,25 @@ it("edits are versioned, forks isolate context, old replies keep their quoted ve
     await env.teardown();
   }
 }, 60000);
+
+it("Atlas and user reactions persist independently without new turns",async()=>{
+ const env=await createAgentTestEnv({model:()=>reply("👍 Отличная новость!")});
+ try{
+  const h=await env.env.client.workflow.start("agentWorkflow",{workflowId:"atlas",taskQueue:env.taskQueue,args:[runInput({kind:"harness",agentId:"harness",task:undefined})]});
+  const userId="user:42";
+  await h.signal(userMessageSignal,{clientMessageId:"msg",text:"Мы это сделали!"});
+  await until(()=>answers(env)===1);
+  const conversationId=(await h.query(snapshotQuery)).conversationId!;
+  const read=async()=> (await h.executeUpdate(readConversationUpdate,{args:[{conversationId,userId}]})).messages;
+  const msgs=await read();
+  expect(msgs[0]?.reactions?.items).toEqual([{actor:"agent:harness",name:"Атлас",emoji:"👍"}]);
+  const react=(emoji:string|null)=>h.executeUpdate("messageAction",{args:[{target:{conversationId},action:{op:"react",messageId:msgs[0]!.id,revision:1,emoji},userId,userName:"Alex"}]});
+  for(const r of ["🔥","🔥","❤️",null])expect(await react(r)).toEqual({});
+  const result=await read();
+  expect(result).toHaveLength(2);
+  expect(result[0]?.reactions).toEqual({version:4,items:msgs[0]?.reactions?.items});
+  expect(env.modelCalls).toHaveLength(1);
+  expect(env.published.filter(m=>m.type==="message.reactions")).toHaveLength(4);
+  await h.terminate();
+ }finally{await env.teardown()}
+},60000);

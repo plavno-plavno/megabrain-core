@@ -15,5 +15,6 @@ export interface ThreadReview {
 }
 
 export type ThreadDecision =
+  | { action: "react"; anchor: number; emoji: import("./interactions.js").ReactionEmoji }
   | { action: "silent" | "wait" }
   | { action: "mediate" | "reply" | "joke" | "remind"; text: string; version: number };

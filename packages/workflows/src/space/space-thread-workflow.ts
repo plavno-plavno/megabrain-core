@@ -24,7 +24,7 @@ import {
   uuid4,
   workflowInfo,
 } from "@temporalio/workflow";
-import { messageAction, quote, quotedText, version } from "../interactions.js";
+import { atlas,atlasEmoji,changeReaction,messageAction, quote, quotedText, version } from "../interactions.js";
 import { defineSearchAttributeKey, SearchAttributeType } from "@temporalio/common";
 import { withAttachments, type AuthorAttribution, type QuotaExceededDetail, type ShownMessage } from "@megabrain/contracts";
 import type { ThreadDecision, ThreadReview } from "@megabrain/contracts";
@@ -45,6 +45,7 @@ export interface ThreadMessageInput {
 }
 
 export interface ActiveSpaceRun {
+  readonly sourceId?:string;
   readonly runId: string;
   readonly userId: string;
   readonly agentId: string;
@@ -240,7 +241,7 @@ function formatThreadPrompt(history: readonly ShownMessage[], latest: ThreadMess
   const contextLines = recent.slice(0, -1).map((m) => {
     const who =
       m.author?.kind === "agent" && (m.author.id === "harness" || m.author.name === "harness")
-        ? "Оркестратор"
+        ? "Атлас"
         : ((m.author?.id ? knownNames.get(m.author.id) : undefined) ?? m.author?.name ?? m.author?.id ?? m.role);
     const files = m.attachments?.length ? ` [вложения: ${m.attachments.join(", ")}]` : "";
     return `[${who}]: ${m.text}${files}`;
@@ -344,6 +345,15 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
     return true;
   });
 
+  function reaction(at:number,by:{actor:string;name:string},emoji:import("@megabrain/contracts").ReactionEmoji|null){
+    const source=messages[at];
+    if(!source)return;
+    const reactions=changeReaction(source.reactions,by,emoji);
+    if(!reactions)return;
+    messages[at]={...source,reactions};
+    return {type:"message.reactions" as const,spaceId:input.spaceId,threadId:input.threadId,messageId:source.id,reactions};
+  }
+
   setHandler(messageAction, async (req) => {
     const a = req.action;
     if (!("spaceId" in req.target) || req.target.spaceId !== input.spaceId || req.target.threadId !== input.threadId || archived || cancelled)
@@ -354,6 +364,11 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
     if (!row) return { error: "not_found" } as const;
     if (a.op === "history") return { history: [...(row.versions ?? []), version(row)] };
     if ((row.revision ?? 1) !== a.revision) return { error: "conflict" } as const;
+    if(a.op==="react"){
+      const event=reaction(at,{actor:req.userId,name:req.userName},a.emoji);
+      if(event)await activities.publishStream({streamKey:workflowId,events:[event]});
+      return {};
+    }
     if (a.op === "reply") {
       const clientMessageId = "m-" + uuid4();
       const mentions = new Set(a.mentions);
@@ -443,6 +458,12 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
       participation.pending = { stage: "idle", userId: plan.userId, at: Date.parse(updatedAt) + IDLE_MS };
       return;
     }
+    if(verdict.action==="react"&&plan.stage==="pause"&&!participation.muted){
+      const at=messages.findIndex(m=>m.seq===verdict.anchor&&m.role==="user"&&m.author?.kind==="user");
+      const event=reaction(at,atlas,verdict.emoji);
+      if(event)await activities.publishStream({streamKey:workflowId,events:[event]});
+      return;
+    }
     if (!("text" in verdict) || (plan.stage === "idle") !== (verdict.action === "remind")) return;
     const seq = ++nextSeq;
     const id = INITIATIVE_PREFIX + input.threadId.slice(0, 160) + "/" + seq;
@@ -450,7 +471,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
     participation.lastPost = now;
     participation.lastPostSeq = seq;
     updatedAt = new Date(now).toISOString();
-    const author = { kind: "agent" as const, id: "harness", name: "Оркестратор", agentVersion: verdict.version };
+    const author = { kind: "agent" as const, id: "harness", name: "Атлас", agentVersion: verdict.version };
     const entry = { author, spaceId: input.spaceId, threadId: input.threadId, text: verdict.text, seq, ts: updatedAt };
     messages.push({ role: "assistant", id, ...entry });
     await activities.publishStream({ streamKey: workflowId,
@@ -603,7 +624,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
         delete participation.pending;
         const text = "Уточнение не доставлено. Проверьте, что ваша задача ещё выполняется.";
         const id = msg.clientMessageId.slice(0, 180) + "#undelivered";
-        const author = { kind: "agent" as const, id: "harness", name: "Оркестратор" };
+        const author = { kind: "agent" as const, id: "harness", name: "Атлас" };
         const seq = ++nextSeq;
         const ts = new Date(Date.now()).toISOString();
         const entry = { spaceId: input.spaceId, threadId: input.threadId, author, text, seq, ts };
@@ -643,7 +664,8 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
             userId: msg.userId,
             agentId: started.agentId,
             agentVersion: started.agentVersion,
-            agentTitle: started.agentTitle,
+            sourceId:msg.clientMessageId,
+            agentTitle: agentId==="harness"?"Атлас":started.agentTitle,
             taskTitle: msg.text.trim().slice(0, 120),
             othersJoinedTurn: false,
           });
@@ -745,9 +767,14 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
           seq,
         });
         if (!pendingPosts.has(r.taskId) && participation.pending) schedule(participation, messages, participation.pending.userId, Date.now());
+        const emoji=atlasEmoji(text);
+        const sourceId=runInfo?.sourceId;
+        const event=sourceId&&emoji&&r.status==="completed"&&runInfo.agentId==="harness"&&!participation.muted&&patched("atlas-reactions-v1")
+          ? reaction(messages.findIndex(m=>m.id===sourceId&&m.role==="user"&&!m.editedAt),atlas,emoji):undefined;
         await activities.publishStream({
           streamKey: workflowId,
           events: [
+            ...(event?[event]:[]),
             {
               type: "assistant.message",
               responseId: `${workflowId}#task:${r.taskId}`,

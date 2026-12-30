@@ -53,3 +53,12 @@ describe("thread participation", () => {
     expect(forget).toHaveBeenCalledTimes(5);
   });
 });
+
+it("accepts only a single approved Atlas reaction to the most recent human during open discussion",()=>{
+ const react={action:"react",text:"👍",anchor:6};
+ expect(validateDecision(input,react,7)).toEqual({action:"react",emoji:"👍",anchor:6});
+ expect(validateDecision(input,{...react,anchor:5},7)).toEqual(silent);
+ expect(validateDecision(input,{...react,text:"👍 OK"},7)).toEqual(silent);
+ expect(validateDecision({...input,stage:"idle"},react,7)).toEqual(silent);
+ expect(validateDecision({...input,mode:"reserved"},react,7)).toEqual(silent);
+});

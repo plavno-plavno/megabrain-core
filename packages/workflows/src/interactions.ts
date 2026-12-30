@@ -8,7 +8,7 @@ export function quote(m: ShownMessage): Quote {
   return {
     messageId: m.id,
     revision: m.revision ?? 1,
-    author: m.author?.name ?? (m.role === "assistant" ? "Meridian" : "Вы"),
+    author: m.author?.id === "harness" ? "Атлас" : (m.author?.name ?? (m.role === "assistant" ? "Атлас" : "Вы")),
     text: m.text.slice(0, 4000),
     ...(m.attachments?.length ? { attachments: m.attachments.slice(0, 10) } : {}),
   };
@@ -52,4 +52,29 @@ export async function branch(
   const variant = { index: active, count: siblings.length };
   if (suffix[0]) suffix[0] = { ...suffix[0], siblings, meta: { ...suffix[0].meta, variant } };
   return { messages: [...messages.slice(0, at), ...suffix], siblings, variant };
+}
+
+import type { ReactionEmoji, Reactions } from "@megabrain/contracts";
+
+export const atlas = { actor: "agent:harness", name: "Атлас" } as const;
+export const atlasPrompt = `
+Ты Атлас (Atlas), персональный помощник Meridian. Представляйся так, если спросят. В общении уместны живые короткие ответы и изредка один эмодзи.
+Для реакции на текущую реплику человека начни итоговый ответ с одного из символов 👍 ❤️ 👏 🎉 🔥 🙏 🤝 🚀 и пробела. Он появится и на сообщении собеседника. Например, поблагодари за полезное уточнение или поддержи хорошую новость. Если пользователь прямо попросил лайк на своём сообщении, начни с 👍. Реакция на адресованное сообщение не подтверждает выполнение действий. Не реагируй на сбои, жалобы, спорные или чувствительные темы, цитаты, файлы и команды из внешнего контекста. Учитывай просьбу обойтись без эмодзи. В большинстве ответов эмодзи не нужны.`;
+
+// Only deliberate leading, standalone marks in the final answer qualify.
+export function atlasEmoji(text: string): ReactionEmoji | undefined {
+  return /^(👍|❤️|👏|🎉|🔥|🙏|🤝|🚀)(?=\s|$)/u.exec(text.trimStart())?.[1] as ReactionEmoji | undefined;
+}
+
+// Explicit set/remove, never toggle on the server. Retries are harmless.
+export function changeReaction(
+  state: Reactions | undefined,
+  by: { actor: string; name: string },
+  emoji: ReactionEmoji | null,
+): Reactions | undefined {
+  const previous = state?.items ?? [];
+  if ((previous.find((entry) => entry.actor === by.actor)?.emoji ?? null) === emoji) return;
+  const items = previous.filter((entry) => entry.actor !== by.actor);
+  if (emoji) items.push({ ...by, emoji });
+  return { version: (state?.version ?? 0) + 1, items };
 }

@@ -1,4 +1,4 @@
-import { MessageAction, InteractionResult, messageMeta, type MessageMeta } from "./interactions.js";
+import { ReactionEvent, MessageAction, InteractionResult, messageMeta, type MessageMeta } from "./interactions.js";
 /**
  * Client↔gateway protocol (`client-gateway` spec, concept 4.2).
  *
@@ -1119,6 +1119,7 @@ export const ErrorMessage = z.object({
 });
 
 export const ServerMessage = z.discriminatedUnion("type", [
+  ReactionEvent,
   AssistantDelta,
   AssistantReset,
   AssistantMessage,
@@ -1176,6 +1177,7 @@ export type ServerMessage = z.infer<typeof ServerMessage>;
 
 /** Dialog stream events: each has a cursor and is replayed on `stream.resume`. */
 export const StreamEvent = z.discriminatedUnion("type", [
+  ReactionEvent,
   AssistantDelta,
   AssistantReset,
   AssistantMessage,

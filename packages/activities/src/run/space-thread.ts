@@ -122,7 +122,7 @@ export function createSpaceThreadActivities(deps: SpaceThreadActivityDeps) {
       }
 
       const available = await deps.cortex.listAvailableAgents(input.userId).catch(() => ({ agents: [] }));
-      const agentTitle = available.agents.find((a) => a.id === input.agentId)?.title ?? (input.agentId === "harness" ? "Оркестратор" : input.agentId);
+      const agentTitle = input.agentId === "harness" ? "Атлас" : (available.agents.find((a) => a.id === input.agentId)?.title ?? input.agentId);
       let spaceTeam;
       if (input.autoTeam) {
         const [space, { spec }] = await Promise.all([

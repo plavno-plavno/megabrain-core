@@ -384,7 +384,7 @@ describe("collaborative-spaces: SpaceThreadWorkflow", () => {
       const secondDispatch = testEnv.dispatchCalls[1] as { prompt: string; taskTitle?: string };
       expect(secondDispatch.taskTitle).toBe("@sales-report покажи выручку");
       expect(secondDispatch.prompt).toContain("[Иван Сотрудник]: привет");
-      expect(secondDispatch.prompt).toContain("[Оркестратор]: Привет! Чем помочь?");
+      expect(secondDispatch.prompt).toContain("[Атлас]: Привет! Чем помочь?");
       expect(secondDispatch.prompt).toContain("Текущий запрос (Иван Сотрудник):");
       expect(secondDispatch.prompt).not.toContain("[user:2]:");
       expect(secondDispatch.prompt).not.toContain("[harness]:");

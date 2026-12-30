@@ -22,7 +22,7 @@ import {
   workflowInfo,
   type ActivityOptions,
 } from "@temporalio/workflow";
-import { messageAction, quote, modelHistory, version, branch } from "../interactions.js";
+import {atlas,atlasEmoji,atlasPrompt,changeReaction, messageAction, quote, modelHistory, version, branch } from "../interactions.js";
 import { defineSearchAttributeKey, SearchAttributeType } from "@temporalio/common";
 import type { AgentEvent, ContextSearchHit, QuotaExceededDetail, QuotaTokenBudget, StreamEventDraft } from "@megabrain/contracts";
 import type { ReportUsageRequest, ReportUsageResponse } from "@megabrain/contracts/cortex";
@@ -455,7 +455,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       req.target.conversationId !== conversationId
     )
       return { error: "forbidden" } as const;
-    if (!ready || switching || turn || queue.length || pending.size || taskResults.length || cancelled) return { error: "busy" } as const;
+    if (!ready || switching || (a.op!=="react"&&(turn || queue.length || pending.size || taskResults.length)) || cancelled) return { error: "busy" } as const;
     const at = messages.findIndex((m, i) => (m.messageId ?? String(i)) === a.messageId);
     const row = messages[at];
     if (!row) return { error: "not_found" } as const;
@@ -463,6 +463,14 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     if (!shown) return { error: "not_found" } as const;
     if (a.op === "history") return { history: [...(row.versions ?? []), version(shown)] };
     if ((shown.revision ?? 1) !== a.revision) return { error: "conflict" } as const;
+    if(a.op==="react"){
+      const reactions=changeReaction(row.meta?.reactions,{actor:req.userId,name:req.userName},a.emoji);
+      if(reactions){
+        messages[at]={...row,meta:{...row.meta,reactions}};
+        await publish([{type:"message.reactions",messageId:a.messageId,conversationId,reactions}]);
+      }
+      return {};
+    }
     if (a.op !== "reply" && row.role !== "user") return { error: "forbidden" } as const;
     switching = true;
     try {
@@ -593,7 +601,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         messages.push({
           role: "user",
           ...(mid ? { messageId: mid } : {}),
-          ...(next.meta ? { meta: next.meta } : {}),
+          ...(persistent&&patched("atlas-clock-v1") ? {meta:{...next.meta,ts:new Date(Date.now()).toISOString()}} : next.meta ? { meta: next.meta } : {}),
           ...(next.siblings ? { siblings: next.siblings } : {}),
           content: withAttachments(next.text, next.attachments),
         }) - 1;
@@ -618,7 +626,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         }
       }
     }
-    if (messages[turn.responseSeq - 1]?.meta && turn.steps === 0) await publish([{ type: "conversation.switched", conversationId }]);
+    if ((messages[turn.responseSeq - 1]?.meta?.variant||messages[turn.responseSeq - 1]?.meta?.replyTo) && turn.steps === 0) await publish([{ type: "conversation.switched", conversationId }]);
     setStatus("running");
     if (onceSessionExpired(input.kind, lastUserActivityMs, Date.now())) onceApproved = new Set();
     const shouldRefreshQuota = isHarness && patched(TOKEN_QUOTAS_PATCH) && (quotaState !== undefined || quotaBlocked);
@@ -1031,7 +1039,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
           ...(patched("harness-engine-v1") ? { agentId: isHarness ? "harness" : input.agentId, engine: t.engine } : {}),
           request: {
             model: setup.model,
-            system: setup.system + UNTRUSTED_NOTE + (team ? teamInstructions(team, planning || replan) + reviewing : ""),
+            system: setup.system + (input.agentId==="harness" ? atlasPrompt : "") + UNTRUSTED_NOTE + (team ? teamInstructions(team, planning || replan) + reviewing : ""),
             ...(team && (planning || replan) ? { responseSchema: planSchema(team, replan ? 2 : undefined) } : {}),
             messages: modelMessages,
             tools: t.partialText ? [] : team ? (reviewTool && !replan ? [reviewTool] : []) :
@@ -1144,7 +1152,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
           messages.push({
             role: "assistant",
             content: cited.text,
-            ...(turnId ? { messageId: responseId } : {}),
+            ...(turnId ? { messageId: responseId, ...(patched("atlas-clock-v1")?{meta:{ts:new Date(Date.now()).toISOString()}}:{}) } : {}),
             ...(cited.citations.length ? { citations: cited.citations } : {}),
           }) - 1;
         // Farm agent response is not written to the conversation; the user receives the outcome via task.update and harness.
@@ -1163,11 +1171,24 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
                 },
               ]
             : [];
+          const feedback:StreamEventDraft[]=[];
+          const emoji=atlasEmoji(cited.text);
+          if(emoji&&input.agentId==="harness"&&!input.spaceId&&patched("atlas-reactions-v1")){
+            const at=t.responseSeq-1, source=messages[at];
+            if(source?.role==="user" && source.messageId){
+              const reactions=changeReaction(source.meta?.reactions,atlas,emoji);
+              if(reactions){
+                messages[at]={...source,meta:{...source.meta,reactions}};
+                feedback.push({type:"message.reactions",messageId:source.messageId,conversationId,reactions});
+              }
+            }
+          }
           await publish(
             [
+              ...feedback,
               {
                 type: "assistant.message",
-                responseId,
+                responseId,ts,
                 text: cited.text,
                 ...(cited.citations.length ? { citations: cited.citations } : {}),
               },
