@@ -136,7 +136,23 @@ describe("page-generation: проверка результата page-builder (d
     }, 120_000);
   });
 
-  it("продолжает незавершённый черновик по тому же брифу и прекращает повторные запуски", async () => {
+  it("stops guessing missing paths even when each read uses a new name", async () => {
+    const t = await createAgentTestEnv({
+      tools: [tool("page.write_files@1")],
+      model: (_, n) => callTools([{ id: "path-" + n, tool: "page.write_files@1", input: {read:{path:"src/missing" + n + ".tsx"}} }]),
+      executeTool: () => ({ ok: false, error:{code:"invalid_input",message:"missing"} }),
+    });
+    try {
+      const result = await t.run(() => t.env.client.workflow.execute("agentWorkflow", {
+        taskQueue:t.taskQueue,workflowId:"missing-"+Date.now(),
+        args:[runInput({kind:"farm",agentId:"page-builder",task:"Build",delegated:{parentRunId:"parent",silent:true}})],
+      }));
+      expect(result.status).toBe("limit_exceeded");
+      expect(t.toolCalls).toHaveLength(5);
+    } finally { await t.teardown(); }
+  }, 120_000);
+
+  it("не запускает черновик повторно без явного запроса", async () => {
     const t = await createAgentTestEnv({
       tools: [tool("page.create@1")],
       model: (_req, n) => n < 3
@@ -155,9 +171,8 @@ describe("page-generation: проверка результата page-builder (d
       }));
       expect(t.toolCalls.map((c) => c.input)).toEqual([
         { brief: "Отчёт" },
-        { brief: "Отчёт", resumeRunId: "draft-pc-0" },
       ]);
-      expect(JSON.stringify(t.modelCalls.at(-1)?.request.messages)).toContain("draft-pc-1");
+      expect(JSON.stringify(t.modelCalls.at(-1)?.request.messages)).toContain("draft-pc-0");
     } finally {
       await t.teardown();
     }

@@ -94,7 +94,7 @@ export interface ModelActivities {
     stream?: {
       key: string;
       responseId: string;
-      meta?: { spaceId?: string; threadId?: string; runId?: string; author?: { kind: "user" | "agent"; id: string; name: string; agentVersion?: number } };
+      meta?: { originConversationId?: string; spaceId?: string; threadId?: string; runId?: string; author?: { kind: "user" | "agent"; id: string; name: string; agentVersion?: number } };
     };
   }): Promise<ModelResponseData & { object?: unknown }>;
 }
@@ -211,9 +211,30 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   let conversationUpdatedMs = c?.conversation?.updatedMs ?? Date.now();
   let archive: ArchivedConversation[] = [...(c?.archive ?? [])];
   let switching = false;
+  // One owner workflow, one transcript per live turn. Archive only after its
+  // last activity has returned. No credentials or mutable transcripts leave the owner.
+  type LiveTurn = {
+    id: string; messages: ChatMessageData[]; updated: number;
+    scope: CancellationScope; finished: boolean; waiting: boolean; carry?: TurnState;
+  };
+  const live = new Map<string, LiveTurn>();
+  let executionError: unknown;
+  let rolling = false;
+  const selected = () => conversationId;
+  const maxParallel = 4;
+  const updateTime = (id: string, ms: number) => {
+    const job = live.get(id);
+    if (job) job.updated = ms;
+    if (conversationId === id) conversationUpdatedMs = ms;
+  };
+  const summary = (job: LiveTurn) => ({
+    id: job.id, title: conversationTitle(job.messages), updatedAt: new Date(job.updated).toISOString(),
+    messageCount: toShownMessages(job.messages).length,
+  });
+  const scopes = new Set<CancellationScope>();
 
   let cancelled: string | undefined;
-  let scope: CancellationScope | undefined;
+
   /** Device for the current turn: local tools are executed on it (spec `device-tools-bridge`). */
   let currentDevice: string | undefined;
   let permissionsDirty = false;
@@ -241,7 +262,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   });
   setHandler(cancelSignal, ({ reason }) => {
     cancelled = reason ?? "cancelled";
-    scope?.cancel();
+    for (const running of scopes) running.cancel();
   });
   setHandler(permissionsChangedSignal, () => {
     permissionsDirty = true;
@@ -286,6 +307,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     conversationId,
     conversations: [
       { id: conversationId, title: conversationTitle(messages), updatedAt: new Date(conversationUpdatedMs).toISOString(), messageCount: toShownMessages(messages).length },
+      ...[...live.values()].filter(job => job.id !== conversationId).map(summary),
       ...archive.map(({ ref: _ref, ...a }) => a),
     ],
   }));
@@ -301,9 +323,10 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         if (target === conversationId || (target === undefined && shown === 0)) return { conversationId, messages: toShownMessages(messages) };
         const entry = target === undefined ? undefined : archive.find((a) => a.id === target);
         // Read the selected conversation first so a storage failure leaves the current one untouched.
-        const loaded = entry ? await run.loadTranscript({ ref: entry.ref }) : [];
+        const running = target ? live.get(target) : undefined;
+        const loaded = running?.messages ?? (entry ? await run.loadTranscript({ ref: entry.ref }) : []);
         const rest = archive.filter((a) => a.id !== target && a.id !== conversationId);
-        if (shown > 0) {
+        if (shown > 0 && !live.has(conversationId)) {
           const ref = await run.storeTranscript({ runId: `${input.runId}/conversations/${conversationId}`, messages });
           const left: ArchivedConversation = { id: conversationId, title: conversationTitle(messages), updatedAt: new Date(conversationUpdatedMs).toISOString(), messageCount: shown, ref };
           archive = [left, ...rest].slice(0, MAX_ARCHIVED_CONVERSATIONS);
@@ -311,8 +334,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
           archive = rest;
         }
         messages = loaded;
-        conversationId = entry ? entry.id : `c-${uuid4()}`;
-        conversationUpdatedMs = entry ? Date.parse(entry.updatedAt) || Date.now() : Date.now();
+        conversationId = running?.id ?? entry?.id ?? `c-${uuid4()}`;
+        conversationUpdatedMs = running?.updated ?? (entry ? Date.parse(entry.updatedAt) || Date.now() : Date.now());
         await publish([{ type: "conversation.switched", conversationId }]);
         return { conversationId, messages: toShownMessages(messages) };
       } finally {
@@ -323,10 +346,10 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       validator: ({ userId, conversationId: target }) => {
         checkOwner(userId);
         if (!isHarness) throw new Error("conflict: only the personal agent has conversations");
-        if (!ready || switching || turn !== undefined || queue.length > 0 || pending.size > 0 || taskResults.length > 0) {
+        if (!ready || switching || rolling || turn !== undefined || queue.length > 0 || (!live.size && pending.size > 0) || taskResults.length > 0) {
           throw new Error("conflict: the assistant is busy, wait for the answer");
         }
-        if (target !== undefined && target !== conversationId && !archive.some((a) => a.id === target)) throw new Error("not_found: unknown conversation");
+        if (target !== undefined && target !== conversationId && !live.has(target) && !archive.some((a) => a.id === target)) throw new Error("not_found: unknown conversation");
       },
     },
   );
@@ -334,13 +357,15 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     readConversationUpdate,
     async ({ conversationId: target }) => {
       if (target === conversationId) return { conversationId, messages: toShownMessages(messages) };
+      const running = live.get(target);
+      if (running) return { conversationId: target, messages: toShownMessages(running.messages) };
       const entry = archive.find((a) => a.id === target) as ArchivedConversation;
       return { conversationId: target, messages: toShownMessages(await run.loadTranscript({ ref: entry.ref })) };
     },
     {
       validator: ({ userId, conversationId: target }) => {
         checkOwner(userId);
-        if (target !== conversationId && !archive.some((a) => a.id === target)) throw new Error("not_found: unknown conversation");
+        if (target !== conversationId && !live.has(target) && !archive.some((a) => a.id === target)) throw new Error("not_found: unknown conversation");
       },
     },
   );
@@ -400,7 +425,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     ? { kind: "agent" as const, id: input.agentId, name: input.agentTitle ?? input.agentId, agentVersion }
     : undefined;
   type EventBody<T> = T extends unknown ? Omit<T, "schema" | "id" | "time" | "tenant" | "user" | "agent" | "runId"> : never;
-  const emit = (e: EventBody<Exclude<AgentEvent, { watchId: string }>>): void => {
+  type Body = EventBody<Exclude<AgentEvent, { watchId: string }>>;
+  const emitFor = (e: Body, conversationId: string): void => {
     eventSeq += 1;
     agentEvents.push({
       schema: 1,
@@ -417,7 +443,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       ...e,
     } as AgentEvent);
   };
-  const publish = async (events: StreamEventDraft[], personalMeta?: PersonalPublishMeta): Promise<void> => {
+  const emit = (event: Body) => emitFor(event, conversationId);
+  const sendEvents = async (events: StreamEventDraft[], personalMeta?: PersonalPublishMeta): Promise<void> => {
     if (!streamKey || (events.length === 0 && agentEvents.length === 0 && !personalMeta)) return;
     const decorated: StreamEventDraft[] = input.spaceId
       ? events.map((ev) =>
@@ -448,7 +475,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       ...(personalMeta ? { personalMeta } : {}),
     });
   };
-  const personalMetaFor = (items?: readonly PersonalSearchMessageMeta[]): PersonalPublishMeta => ({
+  const publish = sendEvents;
+  const metadata = (conversationId:string, messages:ChatMessageData[], conversationUpdatedMs:number, items?: readonly PersonalSearchMessageMeta[]): PersonalPublishMeta => ({
     tenant: input.tenant,
     userId: input.userId,
     conversationId,
@@ -456,6 +484,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     updatedAt: new Date(conversationUpdatedMs).toISOString(),
     ...(items?.length ? { messages: items } : {}),
   });
+  const personalMetaFor = (items?: readonly PersonalSearchMessageMeta[]) => metadata(conversationId,messages,conversationUpdatedMs,items);
   setHandler(messageAction, async (req) => {
     const a = req.action;
     if (
@@ -466,7 +495,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       req.target.conversationId !== conversationId
     )
       return { error: "forbidden" } as const;
-    if (!ready || switching || (a.op!=="react"&&(turn || queue.length || pending.size || taskResults.length)) || cancelled) return { error: "busy" } as const;
+    if (!ready || switching || (a.op!=="react"&&(turn || live.has(conversationId) || queue.length || (!live.size && pending.size) || taskResults.length)) || cancelled) return { error: "busy" } as const;
     const at = messages.findIndex((m, i) => (m.messageId ?? String(i)) === a.messageId);
     const row = messages[at];
     if (!row) return { error: "not_found" } as const;
@@ -554,16 +583,6 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     }
   });
 
-  const emitTurnCompleted = (t: TurnState): void => {
-    const start = t.usageStart ?? ZERO;
-    emit({
-      type: "turn.completed",
-      turn: t.responseSeq,
-      steps: t.steps,
-      usage: { inputTokens: usage.inputTokens - start.inputTokens, outputTokens: usage.outputTokens - start.outputTokens, totalTokens: usage.totalTokens - start.totalTokens },
-      model: modelRef(),
-    });
-  };
   const parentRunId = input.teamParentRunId ?? input.delegated?.parentRunId ?? input.parent?.workflowId;
   if (!c) emit({ type: "run.started", ...(parentRunId ? { parentRunId } : {}), model: modelRef() });
 
@@ -589,8 +608,30 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     let pendingUserIndexMeta: PersonalPublishMeta | undefined;
     if (!turn) {
       if (isHarness) {
-        setStatus("idle");
-        await condition(() => !switching && (queue.length > 0 || taskResults.length > 0 || cancelled !== undefined || needsContinueAsNew()));
+        if (!live.size) setStatus("idle");
+        // The owner loop is the only writer of the archive. No asynchronous
+        // continuation may overwrite a transcript loaded during a switch.
+        await condition(() => !switching && (cancelled !== undefined || executionError !== undefined ||
+          [...live.values()].some(j => j.finished) ||
+          (!live.has(conversationId) && live.size < maxParallel && (queue.length > 0 || taskResults.length > 0)) ||
+          (!live.size && needsContinueAsNew())));
+        if (executionError) throw executionError;
+        const completed = [...live.values()].find(j => j.finished);
+        if (completed?.carry) {
+          turn = completed.carry;
+          await continueAsNew();
+        }
+        if (completed) {
+          if (completed.id !== conversationId) {
+            switching = true;
+            try {
+              const ref = await run.storeTranscript({runId:input.runId + "/conversations/" + completed.id, messages:completed.messages});
+              archive = [{ ...summary(completed), ref }, ...archive.filter(item => item.id !== completed.id)].slice(0,MAX_ARCHIVED_CONVERSATIONS);
+            } finally { switching = false; }
+          }
+          live.delete(completed.id);
+          continue;
+        }
         if (cancelled) continue;
         if (taskResults.length > 0) {
           await deliverTaskResults();
@@ -600,7 +641,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
           await continueAsNew();
         }
         // Before turn: active agent version changed (publish or rollback) — migrate so the turn runs on the new version.
-        if (patched(VERSION_SWITCH_PATCH) && (await versionChanged())) await continueAsNew();
+        if (!live.size && patched(VERSION_SWITCH_PATCH) && (await versionChanged())) await continueAsNew();
       } else if (queue.length === 0) {
         finalStatus = "completed";
         break;
@@ -637,140 +678,30 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         }
       }
     }
-    if ((messages[turn.responseSeq - 1]?.meta?.variant||messages[turn.responseSeq - 1]?.meta?.replyTo) && turn.steps === 0) await publish([{ type: "conversation.switched", conversationId }]);
-    setStatus("running");
-    if (onceSessionExpired(input.kind, lastUserActivityMs, Date.now())) onceApproved = new Set();
-    const shouldRefreshQuota = isHarness && patched(TOKEN_QUOTAS_PATCH) && (quotaState !== undefined || quotaBlocked);
-    if (permissionsDirty || shouldRefreshQuota) {
-      const needFullRefresh = permissionsDirty;
-      permissionsDirty = false;
-      // Permissions changed -> full prepareRun; quota-only check -> lightweight checkQuota under `preturn-lightweight-quota-v1`.
-      try {
-        if (!needFullRefresh && patched(PRETURN_LIGHTWEIGHT_QUOTA_PATCH)) {
-          const checked = await run.checkQuota({ runId: input.runId });
-          quotaState = checked.quota;
-          quotaBlocked = false;
-        } else {
-          setup = await run.prepareRun({
-            runId: input.runId,
-            kind: input.kind,
-            tenant: input.tenant,
-            userId: input.userId,
-            agentId: input.agentId,
-            version: agentVersion,
-            ...(input.spaceId ? { spaceId: input.spaceId } : {}),
-            refresh: true,
-          });
-          quotaState = setup.quota;
-          quotaBlocked = false;
-        }
-      } catch (e) {
-        const qe = extractQuotaExceeded(e);
-        if (qe && patched(TOKEN_QUOTAS_PATCH)) {
-          quotaBlocked = true;
-          const message = formatQuotaExceededMessage(qe);
-          emitTurnCompleted(turn as TurnState);
-          turn = undefined;
-          if (!isSilentDelegated) {
-            await publish([{ type: "quota.exceeded", quota: qe, message }], pendingUserIndexMeta);
-          }
-          if (isHarness) continue;
-          finalStatus = "quota_exceeded";
-          finalQuota = qe;
-          break;
-        }
-        // Cortex denied permissions (agent stopped, user disabled): terminate run as cancelled.
-        if (!isRunRevoked(e)) throw e;
-        cancelled ??= "revoked";
-        continue;
-      }
+    // A replay without the patch follows the original blocking command order.
+    const independent = isHarness && !input.spaceId && patched("independent-personal-turns-v1") && (turn !== c?.turn || !!turn.isolated);
+    const job: LiveTurn = {id:conversationId,messages,updated:conversationUpdatedMs,
+      scope:new CancellationScope(),finished:false,waiting:false};
+    if (!independent) {
+      await executeTurn(job, turn, currentDevice, pendingUserIndexMeta, false);
+      turn = undefined;
+      if (finalStatus) break;
+      if (isHarness && needsContinueAsNew()) await continueAsNew();
+      continue;
     }
-
-    scope = new CancellationScope();
-    let outcome: TurnOutcome;
-    try {
-      outcome = await scope.run(() => runTurn(turn as TurnState, pendingUserIndexMeta));
-    } catch (e) {
-      if (isCancellation(e) || cancelled) {
-        outcome = { kind: "cancelled" };
-      } else {
-        throw e;
-      }
-    } finally {
-      scope = undefined;
-    }
-
-    if (outcome.kind === "continue_as_new") await continueAsNew();
-    if (outcome.kind !== "done") {
-      emitTurnCompleted(turn as TurnState);
-      if (!isHarness && outcome.kind !== "cancelled" && patched(FARM_TURN_FLUSH_PATCH)) await publish([]);
-    }
-    const interruptedId = turn?.recoveringResponseId;
+    live.set(job.id,job);
+    const work = turn;
+    work.isolated = true;
     turn = undefined;
-    if (outcome.kind === "cancelled") {
-      await withdrawPending("withdrawn");
-      if (isHarness && !cancelled) continue;
-      finalStatus = "cancelled";
-      break;
-    }
-    if (outcome.kind === "quota_exceeded") {
-      quotaBlocked = true;
-      await withdrawPending("withdrawn");
-      if (!isSilentDelegated) {
-        await publish([{ type: "quota.exceeded", quota: outcome.quota, message: outcome.message }]);
-      }
-      if (!isHarness) {
-        finalStatus = "quota_exceeded";
-        finalQuota = outcome.quota;
-        break;
-      }
-      continue;
-    }
-    if (outcome.kind === "limit") {
-      const limitIdx = messages.length;
-      const responseId =
-        interruptedId ??
-        (isHarness && patched("message-interactions-v1") ? workflowId.slice(0, 140) + "#limit-" + uuid4() : `${workflowId}#${messages.length}`);
-      const limitSeq = shownSeqAt([...messages, { role: "assistant", content: outcome.message }], limitIdx);
-      const limitTs = new Date(Date.now()).toISOString();
-      if (isHarness) {
-        conversationUpdatedMs = Date.now();
-        await publish(
-          [{ type: "assistant.message", responseId, text: outcome.message }],
-          personalMetaFor([
-            {
-              role: "assistant",
-              messageId: patched("message-interactions-v1") ? responseId : String(limitIdx),
-              seq: limitSeq,
-              text: outcome.message,
-              ts: limitTs,
-            },
-          ]),
-        );
-      }
-      messages.push({
-        role: "assistant",
-        content: outcome.message,
-        ...(isHarness && patched("message-interactions-v1") ? { messageId: responseId } : {}),
-      });
-      if (!isHarness) {
-        finalStatus = outcome.status;
-        break;
-      }
-      continue;
-    }
-    if (outcome.kind === "failed") {
-      const text = "Не удалось получить ответ модели. Попробуйте повторить запрос.";
-      if (isHarness) await publish([{ type: "assistant.message", responseId: interruptedId ?? `${workflowId}#${messages.length}`, text }]);
-      if (!isHarness) {
-        finalStatus = "failed";
-        break;
-      }
-      continue;
-    }
-    if (isHarness && needsContinueAsNew()) await continueAsNew();
+    void executeTurn(job, work, currentDevice, pendingUserIndexMeta, true)
+      .catch((error:unknown) => { executionError = error; })
+      .finally(() => { job.finished = true; });
   }
 
+  if (live.size) {
+    for (const job of live.values()) job.scope.cancel();
+    await condition(() => [...live.values()].every(job => job.finished));
+  }
   setStatus(finalStatus as RunStatus);
   await run.finishRun({ runId: input.runId, status: finalStatus as RunStatus });
   emit({
@@ -836,11 +767,181 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     }
   }
 
+
+  // Capture the identity and transcript once. Accessing the selected chat after an
+  // activity yields would mix histories when a second turn runs in the meantime.
+  async function executeTurn(job: LiveTurn, turn: TurnState, currentDevice: string | undefined,
+    pendingUserIndexMeta: PersonalPublishMeta | undefined, independent: boolean): Promise<void> {
+    const {id: conversationId, messages} = job;
+    let conversationUpdatedMs = job.updated;
+    let ownUsage = turn.usageStart ?? usage;
+    const ownedApprovals = new Set(turn.calls.flatMap(c => c.approvalRequestId ? [c.approvalRequestId] : []));
+    const emit = (event: Body) => emitFor(event, conversationId);
+    const personalMetaFor = (items?: readonly PersonalSearchMessageMeta[]) => metadata(conversationId,messages,conversationUpdatedMs,items);
+    const publish = (events: StreamEventDraft[], meta?: PersonalPublishMeta) => sendEvents(
+      independent ? events.map(e => e.type === "approval.request" || e.type === "approval.resolved" ? e :
+        {...e, originConversationId:conversationId}) : events, meta);
+  const emitTurnCompleted = (t: TurnState): void => {
+    const usage = ownUsage;
+    const start = t.usageStart ?? ZERO;
+    emit({
+      type: "turn.completed",
+      turn: t.responseSeq,
+      steps: t.steps,
+      usage: { inputTokens: usage.inputTokens - start.inputTokens, outputTokens: usage.outputTokens - start.outputTokens, totalTokens: usage.totalTokens - start.totalTokens },
+      model: modelRef(),
+    });
+  };
+    if ((messages[turn.responseSeq - 1]?.meta?.variant||messages[turn.responseSeq - 1]?.meta?.replyTo) && turn.steps === 0) await publish([{ type: "conversation.switched", conversationId }]);
+    setStatus("running");
+    if (onceSessionExpired(input.kind, lastUserActivityMs, Date.now())) onceApproved = new Set();
+    const shouldRefreshQuota = isHarness && patched(TOKEN_QUOTAS_PATCH) && (quotaState !== undefined || quotaBlocked);
+    if (permissionsDirty || shouldRefreshQuota) {
+      const needFullRefresh = permissionsDirty;
+      permissionsDirty = false;
+      // Permissions changed -> full prepareRun; quota-only check -> lightweight checkQuota under `preturn-lightweight-quota-v1`.
+      try {
+        if (!needFullRefresh && patched(PRETURN_LIGHTWEIGHT_QUOTA_PATCH)) {
+          const checked = await run.checkQuota({ runId: input.runId });
+          quotaState = checked.quota;
+          quotaBlocked = false;
+        } else {
+          setup = await run.prepareRun({
+            runId: input.runId,
+            kind: input.kind,
+            tenant: input.tenant,
+            userId: input.userId,
+            agentId: input.agentId,
+            version: agentVersion,
+            ...(input.spaceId ? { spaceId: input.spaceId } : {}),
+            refresh: true,
+          });
+          quotaState = setup.quota;
+          quotaBlocked = false;
+        }
+      } catch (e) {
+        const qe = extractQuotaExceeded(e);
+        if (qe && patched(TOKEN_QUOTAS_PATCH)) {
+          quotaBlocked = true;
+          const message = formatQuotaExceededMessage(qe);
+          emitTurnCompleted(turn as TurnState);
+
+          if (!isSilentDelegated) {
+            await publish([{ type: "quota.exceeded", quota: qe, message }], pendingUserIndexMeta);
+          }
+          if (isHarness) return;
+          finalStatus = "quota_exceeded";
+          finalQuota = qe;
+          return;
+        }
+        // Cortex denied permissions (agent stopped, user disabled): terminate run as cancelled.
+        if (!isRunRevoked(e)) throw e;
+        cancelled ??= "revoked";
+        return;
+      }
+    }
+
+    scopes.add(job.scope);
+    let outcome: TurnOutcome;
+    try {
+      outcome = await job.scope.run(() => runTurn(turn as TurnState, pendingUserIndexMeta));
+    } catch (e) {
+      if (isCancellation(e) || cancelled) {
+        outcome = { kind: "cancelled" };
+      } else {
+        throw e;
+      }
+    } finally {
+      scopes.delete(job.scope);
+    }
+
+    if (independent && outcome.kind === "continue_as_new") {
+      job.carry = turn;
+      return;
+    }
+    if (independent && !cancelled && selected() !== conversationId) {
+      try {
+        await notifier.notifyOwner({
+          tenant: input.tenant, userId: input.userId,
+          notificationId: conversationId + "#" + (messages[turn.responseSeq - 1]?.messageId ?? turn.responseSeq),
+          title: "Атлас", body: outcome.kind === "done" ? "Ответ готов в другом диалоге." : "Обработка запроса в другом диалоге остановлена.",
+        });
+      } catch { log.warn("Background dialog notification unavailable"); }
+    }
+    if (outcome.kind === "continue_as_new") await continueAsNew();
+    if (outcome.kind !== "done") {
+      emitTurnCompleted(turn as TurnState);
+      if (!isHarness && outcome.kind !== "cancelled" && patched(FARM_TURN_FLUSH_PATCH)) await publish([]);
+    }
+    const interruptedId = turn?.recoveringResponseId;
+
+    if (outcome.kind === "cancelled") {
+      await withdrawPending("withdrawn");
+      if (isHarness && !cancelled) return;
+      finalStatus = "cancelled";
+      return;
+    }
+    if (outcome.kind === "quota_exceeded") {
+      quotaBlocked = true;
+      await withdrawPending("withdrawn");
+      if (!isSilentDelegated) {
+        await publish([{ type: "quota.exceeded", quota: outcome.quota, message: outcome.message }]);
+      }
+      if (!isHarness) {
+        finalStatus = "quota_exceeded";
+        finalQuota = outcome.quota;
+        return;
+      }
+      return;
+    }
+    if (outcome.kind === "limit") {
+      const limitIdx = messages.length;
+      const responseId =
+        interruptedId ??
+        (isHarness && patched("message-interactions-v1") ? workflowId.slice(0, 140) + "#limit-" + uuid4() : `${workflowId}#${messages.length}`);
+      const limitSeq = shownSeqAt([...messages, { role: "assistant", content: outcome.message }], limitIdx);
+      const limitTs = new Date(Date.now()).toISOString();
+      if (isHarness) {
+        conversationUpdatedMs = Date.now();
+        updateTime(conversationId, conversationUpdatedMs);
+        await publish(
+          [{ type: "assistant.message", responseId, text: outcome.message }],
+          personalMetaFor([
+            {
+              role: "assistant",
+              messageId: patched("message-interactions-v1") ? responseId : String(limitIdx),
+              seq: limitSeq,
+              text: outcome.message,
+              ts: limitTs,
+            },
+          ]),
+        );
+      }
+      messages.push({
+        role: "assistant",
+        content: outcome.message,
+        ...(isHarness && patched("message-interactions-v1") ? { messageId: responseId } : {}),
+      });
+      if (!isHarness) {
+        finalStatus = outcome.status;
+        return;
+      }
+      return;
+    }
+    if (outcome.kind === "failed") {
+      const text = "Не удалось получить ответ модели. Попробуйте повторить запрос.";
+      if (isHarness) await publish([{ type: "assistant.message", responseId: interruptedId ?? `${workflowId}#${messages.length}`, text }]);
+      if (!isHarness) {
+        finalStatus = "failed";
+        return;
+      }
+      return;
+    }
   async function recordStepUsage(stepId: string, stepUsage: UsageData): Promise<QuotaExceededDetail | undefined> {
     if (!patched(TOKEN_QUOTAS_PATCH)) return undefined;
     const res = await run.reportRunUsage({
       runId: input.runId,
-      stepId: turn && messages.some((m) => m.meta?.variant) ? (messages[turn.responseSeq - 1]?.messageId ?? "original") + ":" + stepId : stepId,
+      stepId: independent ? (messages[turn.responseSeq - 1]?.messageId ?? conversationId) + ":" + stepId : turn && messages.some((m) => m.meta?.variant) ? (messages[turn.responseSeq - 1]?.messageId ?? "original") + ":" + stepId : stepId,
       model: modelRef(),
       inputTokens: stepUsage.inputTokens,
       cachedInputTokens: stepUsage.cachedInputTokens ?? 0,
@@ -1061,6 +1162,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
                 stream: {
                   key: streamStep,
                   responseId,
+                  ...(independent ? {meta:{originConversationId:conversationId}} : {}),
                   ...(input.spaceId
                     ? {
                         meta: {
@@ -1084,6 +1186,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       t.steps += 1;
       t.tokens += resp.usage.totalTokens;
       usage = addUsage(usage, resp.usage);
+      ownUsage = addUsage(ownUsage, resp.usage);
 
       const quotaExceeded = await recordStepUsage(`${t.responseSeq}:${t.steps}`, resp.usage);
       if (quotaExceeded) {
@@ -1170,6 +1273,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         emitTurnCompleted(t);
         if (isHarness) {
           conversationUpdatedMs = Date.now();
+        updateTime(conversationId, conversationUpdatedMs);
           const ts = new Date(conversationUpdatedMs).toISOString();
           const items: PersonalSearchMessageMeta[] = cited.text
             ? [
@@ -1253,6 +1357,24 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         const result = cs.result;
         if (result?.role !== "tool") continue;
         messages.push(result);
+        if (patched("bounded-page-exploration-v1")) {
+          const request = cs.call.input as Record<string, unknown> | undefined;
+          if (result.tool === "page.write_files@1" && request && typeof request === "object" && ("read" in request || "search" in request || "inspect" in request)) {
+            t.pageReadCount = (t.pageReadCount ?? 0) + 1;
+            if (result.isError) t.pageReadFailures = (t.pageReadFailures ?? 0) + 1;
+          } else if (result.tool === "page.write_files@1" && !result.isError) {
+            const response = result.output as { content?: { written?: string[] } };
+            if (response.content?.written?.length) t.pageReadFailures = t.pageReadCount = 0;
+          }
+          if (result.tool === "page.check@1" && result.isError && (result.output as {error?:{code?:string}})?.error?.code === "HTTP_409") {
+            t.pageCheckConflicts = (t.pageCheckConflicts ?? 0) + 1;
+          }
+          if (result.tool === "page.build@1" && !result.isError) t.pageCheckConflicts = 0;
+          if ((t.pageReadFailures ?? 0) >= 5 || (t.pageReadCount ?? 0) >= 24 || (t.pageCheckConflicts ?? 0) >= 2) {
+            t.calls = [];
+            return { kind: "limit", status: "limit_exceeded", message: "Остановлены повторные обращения к черновику без продвижения." };
+          }
+        }
         if (result.tool === "page.snapshot@1" && !result.isError) {
           const output = result.output as { content?: { artifact?: { path?: string } } };
           if (output?.content?.artifact?.path) {
@@ -1372,7 +1494,9 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         ask={kind:"ask",scope:"call",reason:"policy"};
       }
       if (ask) {
-        const requestId = `${workflowId}|${call.id}`;
+        const key = workflowId + "|" + call.id;
+        const requestId = independent && (pending.has(key) || decidedRequests.has(key)) ? workflowId + "|" + uuid4() : key;
+        if (independent) cs.approvalRequestId = requestId;
         const emitReason = ask.reason === "untrusted_context" ? ask.reason : undefined;
         const req: PendingApproval = {
           requestId,
@@ -1385,8 +1509,10 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
           ...(emitReason ? { reason: emitReason } : {}),
         };
         pending.set(requestId, req);
+        ownedApprovals.add(requestId);
         cs.status = "waiting";
-        setStatus("waiting_approval");
+        job.waiting = true;
+      setStatus("waiting_approval");
         emit({ type: "approval.requested", requestId, tool: call.tool, policy: tool.approval });
         await publish([
           {
@@ -1406,15 +1532,17 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       }
     }
     if (cs.status === "waiting") {
-      const requestId = `${workflowId}|${call.id}`;
+      const requestId = cs.approvalRequestId ?? workflowId + "|" + call.id;
+      job.waiting = true;
       setStatus("waiting_approval");
-      const readyForDecision = () => decisions.has(requestId) || cancelled !== undefined || needsContinueAsNew();
+      const readyForDecision = () => decisions.has(requestId) || cancelled !== undefined || ((!independent || (live.size === 1 && !switching && selected() === job.id)) && needsContinueAsNew());
       const deadline = pending.get(requestId)?.expiresAt;
       if (!deadline) await condition(readyForDecision);
       else if (!(await condition(readyForDecision, Math.max(1, Date.parse(deadline)-Date.now()))) && !readyForDecision()) {
         pending.delete(requestId);
         decidedRequests.add(requestId);
-        setStatus("running");
+        job.waiting = false;
+      setStatus("running");
         emit({ type:"approval.decided", requestId, tool:call.tool, decision:"expired", decidedBy:"user" });
         await publish([{type:"approval.resolved",requestId,outcome:"expired"}]);
         cs.status="done";
@@ -1423,8 +1551,10 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       }
       if (!decisions.has(requestId)) {
         if (cancelled) throw new CancelledDuringWait();
+        if (independent) rolling = true;
         return "continue_as_new";
       }
+      job.waiting = false;
       setStatus("running");
       const outcome = decisions.get(requestId) as "approved" | "rejected";
       const decider = decisionUsers.get(requestId);
@@ -1458,11 +1588,30 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       }
       toolInput={phase:"apply",command:cs.workspacePlan.command,approved:{stamp:cs.workspacePlan.stamp,actor:cs.workspacePlan.actor,thread:cs.workspacePlan.thread}};
     }
+    if (independent && call.tool === "page.create@1" && toolInput && typeof toolInput === "object") {
+      const request = toolInput as {revise?:{artifactRef?:string}};
+      const path = request.revise?.artifactRef;
+      // Never take a project id from a prompt. Resolve the path against receipts
+      // in this transcript only. The activity checks the owner and grants again.
+      let sourceRunId: string | undefined;
+      if (path) {
+        for (let i = messages.length - 1; i >= 0; i--) {
+          const m = messages[i];
+          if (m?.role !== "tool" || m.tool !== "page.create@1" || m.isError) continue;
+          const receipt = (m.output as {content?:{artifact?:{path?:string};childRunId?:string}})?.content;
+          if (receipt?.artifact?.path === path && receipt.childRunId) {
+            sourceRunId = receipt.childRunId;
+            break;
+          }
+        }
+      }
+      toolInput = {...request,sourceRunId};
+    }
     const draft = t.pageDraft;
     if (call.tool === "page.create@1" && draft && toolInput && typeof toolInput === "object") {
       const next = toolInput as { brief?: string; resumeRunId?: string };
-      if (next.resumeRunId === draft.runId || (!next.resumeRunId && next.brief === draft.brief)) {
-        if (draft.retried) {
+      if (patched("page-explicit-resume-v1") || next.resumeRunId === draft.runId || (!next.resumeRunId && next.brief === draft.brief)) {
+        if (draft.retried || patched("page-explicit-resume-v1")) {
           cs.status = "done";
           cs.result = toolError(call, "page_not_published", `Черновик сохранён. Для продолжения дождись следующего запроса пользователя. resumeRunId=${draft.runId}`);
           return "ok";
@@ -1489,7 +1638,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         toolCallId: call.id,
         tool: call.tool,
         input: toolInput,
-        ...(call.tool === "create_task" && isHarness && !input.spaceId ? { conversationId } : {}),
+        ...((call.tool === "create_task" || (independent && call.tool === "page.create@1")) && isHarness && !input.spaceId ? { conversationId } : {}),
         tenant: input.tenant,
         userId: input.userId,
         agentId: input.agentId,
@@ -1559,7 +1708,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         if (page.resumeRunId && patched("page-resume-v1")) {
           const source = toolInput as { brief: string; resumeRunId?: string };
           t.pageDraft = { runId: page.resumeRunId, brief: source.brief, retried: !!source.resumeRunId };
-          message += ` resumeRunId=${page.resumeRunId}. ${source.resumeRunId ? "Дождись запроса пользователя." : "Продолжай только с этим черновиком."}`;
+          message += ` resumeRunId=${page.resumeRunId}. ${source.resumeRunId || patched("page-explicit-resume-v1") ? "Дождись запроса пользователя." : "Продолжай только с этим черновиком."}`;
         }
         out = { ok: false, error: { code: "page_not_published", message } };
       } else if (page?.status) {
@@ -1639,6 +1788,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       });
       t.tokens += r.usage.totalTokens;
       usage = addUsage(usage, r.usage);
+      ownUsage = addUsage(ownUsage, r.usage);
       const exceeded = await recordStepUsage(`classify:${t.responseSeq}:${t.steps}:${call.id}`, r.usage);
       if (exceeded) return { quota: exceeded };
       const v = (r.object as { verdict?: string } | undefined)?.verdict;
@@ -1661,19 +1811,21 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     return undefined;
   }
 
-  function needsContinueAsNew(): boolean {
-    const i = workflowInfo();
-    return i.continueAsNewSuggested || i.targetWorkerDeploymentVersionChanged;
-  }
-
   async function withdrawPending(outcome: "withdrawn"): Promise<void> {
-    const ids = [...pending.keys()];
+    const ids = [...pending.keys()].filter(id => !independent || ownedApprovals.has(id));
     for (const requestId of ids) {
       const p = pending.get(requestId);
       if (p) emit({ type: "approval.decided", requestId, tool: p.tool, decision: outcome, decidedBy: "user" });
     }
-    pending.clear();
+    for (const id of ids) pending.delete(id);
     await CancellationScope.nonCancellable(() => publish(ids.map((requestId) => ({ type: "approval.resolved" as const, requestId, outcome }))));
+  }
+
+  }
+
+  function needsContinueAsNew(): boolean {
+    const i = workflowInfo();
+    return i.continueAsNewSuggested || i.targetWorkerDeploymentVersionChanged;
   }
 
   /** Farm task outcomes: written to both conversation and stream so the user sees them after reconnecting even if the client was closed. */
@@ -1719,6 +1871,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   }
 
   async function continueAsNew(): Promise<never> {
+    rolling = true;
     await condition(allHandlersFinished);
     // Active agent version requires permissions for that version (spec `agent-spec`, decision 5.3a).
     // Harness can also move to a lower version (cortex rollback activates the previous version); farm runs only move forward.

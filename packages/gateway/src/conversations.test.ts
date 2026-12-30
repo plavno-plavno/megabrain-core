@@ -95,3 +95,28 @@ it("message actions take identity from the session and reject viewer writes befo
   expect(sent.at(-1)).toEqual({ type: "conversations.result", requestId: "id" });
   await conn.dispose();
 });
+
+it("filters delayed events from a previous chat after resume and after selection changes",async()=>{
+  const runtime = new FakeRuntime();
+  runtime.snapshotValue = snapshot({conversationId:"current"});
+  const sent:ServerMessage[]=[];
+  let deliver!:(e:unknown)=>void;
+  const hub={
+    subscribe:async(key:string,_cursor:unknown,send:(e:unknown)=>void)=>{
+      if(key.startsWith("harness/")) deliver=send;
+      return {stale:false,unsubscribe:()=>undefined};
+    },
+    lastCursor:async()=>undefined,approvals:async()=>[],
+  };
+  const conn = new ClientConnection({send:m=>sent.push(m),close:()=>undefined},claims,{runtime,hub,gatewayId:"gw"} as unknown as ConnectionDeps);
+  try {
+    await conn.onMessage(JSON.stringify({type:"stream.resume",cursor:"1-0"}));
+    const events=["assistant.delta","assistant.message","tool.finished","page.progress"];
+    for(const type of events) deliver({type,originConversationId:"other",cursor:"2-0"});
+    expect(sent.filter(e=>events.includes(e.type))).toHaveLength(0);
+    deliver({type:"conversation.switched",conversationId:"other",cursor:"3-0"});
+    deliver({type:"assistant.message",responseId:"r",text:"x",originConversationId:"other",cursor:"4-0"});
+    deliver({type:"assistant.delta",originConversationId:"current",cursor:"5-0"});
+    expect(sent.filter(e=>events.includes(e.type)).map(e=>e.type)).toEqual(["assistant.message"]);
+  }finally{await conn.dispose();}
+});

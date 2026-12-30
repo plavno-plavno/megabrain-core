@@ -105,3 +105,25 @@ describe("Cortex harness engine selection", () => {
     expect(call).toHaveBeenCalledTimes(1);
   });
 });
+
+it.each(["deepseek","megabrain"] as const)("offers project operations through the delegated write grant in %s", async engine=>{
+  const env = new MockActivityEnvironment();
+  const base = {...request,tools:[...request.tools,{key:"page.write_files@1",description:"Draft",inputSchema:{type:"object"}}]};
+  const calls:string[][]=[];
+  const {callModel}=createModelActivities({port:{call:async req=>{
+    calls.push(req.tools.map(t=>t.key));
+    if(calls.length===1) return {...done,finishReason:"tool-calls",toolCalls:[{id:"i",tool:"page.search@1",input:{text:"Sales"}}]};
+    return done;
+  }}});
+  const agentId="page-builder";
+  const step=await env.run(callModel,{engine,request:base,agentId});
+  expect(step.toolCalls).toEqual([{id:"i",tool:"page.write_files@1",input:{search:{text:"Sales"}}}]);
+  expect(calls[0]).toEqual(expect.arrayContaining(["page.inspect@1","page.search@1","page.patch@1"]));
+  const replay=await env.run(callModel,{engine,agentId,request:{...base,messages:[
+    ...base.messages,{role:"assistant",content:"",toolCalls:step.toolCalls},
+    {role:"tool",tool:"page.write_files@1",toolCallId:"i",output:{matches:[]}},
+  ]}});
+  expect(replay.text).toBe("Done");
+  await env.run(callModel,{engine,agentId,request});
+  expect(calls[2]).not.toContain("page.inspect@1");
+});

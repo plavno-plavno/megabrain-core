@@ -98,6 +98,7 @@ export type CallStatus = "new" | "waiting" | "approved" | "rejected" | "done";
 
 /** Tool call within a turn: state survives Continue-As-New. */
 export interface CallState {
+  approvalRequestId?: string;
   workspacePlan?: Record<string,unknown>;
   readonly call: ToolCallData;
   status: CallStatus;
@@ -106,12 +107,16 @@ export interface CallState {
 
 /** Unfinished turn — carried over if Continue-As-New occurred while awaiting approval. */
 export interface TurnState {
+  isolated?: boolean;
   /** Recovery hints never become user utterances in the durable transcript. */
   continuations?: number;
   retriedEmpty?: boolean;
   partialText?: string;
   recoveringResponseId?: string;
   recoveryHint?: string;
+  pageReadFailures?: number;
+  pageReadCount?: number;
+  pageCheckConflicts?: number;
   repeatWarning?: boolean;
   prematureFinish?: boolean;
   unverified?: string;

@@ -667,6 +667,7 @@ export class ClientConnection {
         return;
       }
       const r = await this.deps.runtime.conversation(this.tenant, this.userId, { kind: "switch", ...(m.conversationId ? { conversationId: m.conversationId } : {}) });
+      this.selectedConversation = r.conversationId;
       this.socket.send({
         type: "conversations.switched",
         requestId: m.requestId,
@@ -1331,11 +1332,19 @@ export class ClientConnection {
     }
   }
 
+  private selectedConversation?: string;
+
   private async onResume(cursor: string | undefined, inbox: boolean): Promise<void> {
     this.inboxEnabled = inbox;
     this.subscriptions.get(this.harnessId)?.();
     this.subscriptions.delete(this.harnessId);
+    // Reestablish the selection even for an empty replay. Do not forward a
+    // detached turn into older clients which have a single personal message feed.
+    const initial = await this.deps.runtime.snapshot(this.harnessId);
+    this.selectedConversation = initial?.conversationId;
     const send = (e: StreamEvent): void => {
+      if ("originConversationId" in e && e.originConversationId && e.originConversationId !== this.selectedConversation) return;
+      if (e.type === "conversation.switched") this.selectedConversation = e.conversationId;
       if (inbox && (e.type === "approval.request" || e.type === "approval.resolved")) return;
       this.socket.send(e);
     };
@@ -1344,6 +1353,7 @@ export class ClientConnection {
       // Cursor is older than retained history: send workflow snapshot instead of silently skipping (spec "Cursor outside retained stream").
       const last = await this.deps.hub.lastCursor(this.harnessId);
       const snap = await this.snapshotWhenReady();
+      this.selectedConversation = snap?.conversationId;
       this.socket.send({
         type: "stream.snapshot",
         cursor: last ?? "0-0",

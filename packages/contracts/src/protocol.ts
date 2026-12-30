@@ -585,7 +585,7 @@ export type ClientMessageType = (typeof CLIENT_MESSAGE_TYPES)[number];
 // ---------------------------------------------------------------------------------------------
 
 /** Fields common to conversation stream events. */
-const streamed = { cursor: Cursor };
+const streamed = { cursor: Cursor, originConversationId: conversationId.optional() };
 const spaceContext = {
   spaceId: id.optional(),
   threadId: id.optional(),

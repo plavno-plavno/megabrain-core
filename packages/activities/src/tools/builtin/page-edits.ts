@@ -18,7 +18,7 @@ export function readSource(text: string, query: { offset: number; find?: string;
   let offset = query.offset;
   if (query.find) {
     const match = text.indexOf(query.find, offset);
-    if (match < 0) throw new ToolError("not_found", "No matching text at or after this offset");
+    if (match < 0) throw new ToolError("not_found", "No matching text at or after this offset. Read the known path by line or offset without find. Do not guess more search strings.");
     offset = Math.max(offset, match - 600);
   } else if (query.line) {
     offset = 0;

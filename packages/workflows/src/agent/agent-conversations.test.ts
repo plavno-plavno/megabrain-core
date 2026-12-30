@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { WorkflowUpdateFailedError } from "@temporalio/client";
 import { callTools, createAgentTestEnv, lastUserText, reply, runInput, tool, type AgentTestEnv } from "../testing/agent-env.js";
-import { readConversationUpdate, snapshotQuery, switchConversationUpdate, userMessageSignal } from "./messages.js";
+import { decideApprovalUpdate, readConversationUpdate, snapshotQuery, switchConversationUpdate, userMessageSignal } from "./messages.js";
 
 async function until(fn: () => boolean, ms = 20_000): Promise<void> {
   const deadline = Date.now() + ms;
@@ -32,7 +32,7 @@ describe("harness: Несколько диалогов пользователя"
       tools: [tool("mcp:erp/po.create", { approval: "always", risk: "irreversible" })],
       // The model reports how many user messages it sees and the last one.
       model: (req) =>
-        lastUserText(req.messages) === "закажи"
+        lastUserText(req.messages) === "закажи" && !req.messages.some(m=>m.role==="tool")
           ? callTools([{ id: "c1", tool: "mcp:erp/po.create", input: { qty: 1 } }])
           : reply(`видно ${req.messages.filter((m) => m.role === "user").length}: ${lastUserText(req.messages)}`),
     });
@@ -85,7 +85,7 @@ describe("harness: Несколько диалогов пользователя"
     }
   }, 120_000);
 
-  it("harness: Переключение во время хода — отказ conflict, диалог не меняется", async () => {
+  it("harness: Параллельная работа во время согласования, изоляция текста и возврат", async () => {
     const handle = await t.run(() =>
       t.env.client.workflow.start("agentWorkflow", { taskQueue: t.taskQueue, workflowId: `wf-conv-busy-${Date.now()}`, args: [runInput({ kind: "harness", task: undefined })] }),
     );
@@ -93,8 +93,22 @@ describe("harness: Несколько диалогов пользователя"
       await t.run(() => handle.signal(userMessageSignal, { clientMessageId: "b1", text: "закажи" }));
       await until(() => t.published.some((e) => e.type === "approval.request" && e.requestId.startsWith(handle.workflowId)));
       const before = (await t.run(() => handle.query(snapshotQuery))).conversationId;
-      expect(await rejection(t.run(() => handle.executeUpdate(switchConversationUpdate, { args: [{ userId: "user:42" }] })))).toMatch(/^conflict:/);
-      expect((await t.run(() => handle.query(snapshotQuery))).conversationId).toBe(before);
+      const next = await t.run(() => handle.executeUpdate(switchConversationUpdate, {args:[{userId:"user:42"}]}));
+      expect(next.conversationId).not.toBe(before);
+      await t.run(() => handle.signal(userMessageSignal, { clientMessageId:"b2",text:"параллельно" }));
+      await until(() => t.published.some(e => e.type==="assistant.message" && e.text==="видно 1: параллельно"));
+      const pending = (await t.run(() => handle.query(snapshotQuery))).pendingApprovals[0]!;
+      await t.run(() => handle.executeUpdate(decideApprovalUpdate, {args:[{
+        requestId:pending.requestId,decisionId:"d1",decision:"reject",userId:"user:42",
+      }]}));
+      await until(() => t.notifications.some(n=>n.notificationId.startsWith(before+"#")));
+      const snap = await t.run(()=>handle.query(snapshotQuery));
+      expect(snap.conversationId).toBe(next.conversationId);
+      expect(JSON.stringify(snap.messages)).not.toContain("закажи");
+      const result = await t.run(()=>handle.executeUpdate(readConversationUpdate,{args:[{userId:"user:42",conversationId:before!}]}));
+      expect(result.messages[0]?.text).toBe("закажи");
+      expect(JSON.stringify(result.messages)).not.toContain("параллельно");
+      expect(t.published.some(e=>e.type==="assistant.message" && e.originConversationId===next.conversationId)).toBe(true);
     } finally {
       await t.run(() => handle.terminate());
     }
@@ -184,3 +198,56 @@ it("Atlas and user reactions persist independently without new turns",async()=>{
   await h.terminate();
  }finally{await env.teardown()}
 },60000);
+
+it("answers in B while page creation in A is blocked, then archives the result under A", async () => {
+  let release!: () => void;
+  const barrier = new Promise<void>(resolve => {release = resolve;});
+  const env = await createAgentTestEnv({
+    tools: [tool("page.create@1")],
+    model: req => {
+      const subject = lastUserText(req.messages);
+      if (subject === "A" && !req.messages.some(m => m.role === "tool")) {
+        return callTools([{id:"long",tool:"page.create@1",input:{brief:"Report"}}]);
+      }
+      return reply("answer " + subject);
+    },
+    executeTool: async () => {
+      await barrier;
+      return {ok:true,output:{status:"passed",artifact:{path:"artifacts/page-builder/A/report.html",title:"Report",sha256:"b".repeat(64),electron:"45.7.0"}}};
+    },
+  });
+  try {
+    const h = await env.env.client.workflow.start("agentWorkflow",{
+      workflowId:"harness/acme/user:42",taskQueue:env.taskQueue,
+      args:[runInput({kind:"harness",agentId:"harness",task:undefined})],
+    });
+    try {
+      const select = (conversationId?: string) => h.executeUpdate(switchConversationUpdate,{args:[{userId:"user:42",conversationId}]});
+      await h.signal(userMessageSignal,{clientMessageId:"m1",text:"A"});
+      await until(()=>env.toolCalls.length===1);
+      const first = (await h.query(snapshotQuery)).conversationId!;
+      const other = (await select()).conversationId;
+      await h.signal(userMessageSignal,{clientMessageId:"m2",text:"B"});
+      await until(()=>env.published.some(e=>e.type==="assistant.message" && e.text==="answer B"));
+      expect(env.notifications).toHaveLength(0);
+      expect(env.modelCalls.at(-1)?.request.messages.map(m=>m.role)).toEqual(["user"]);
+      expect(env.modelCalls.at(-1)?.stream?.meta?.originConversationId).toBe(other);
+      release();
+      await until(()=>env.notifications.length===1);
+      await untilIdle();
+      async function untilIdle() {
+        for(let i=0;i<100;i++){
+          if ((await h.query(snapshotQuery)).status==="idle") return;
+          await new Promise(resolve=>setTimeout(resolve,50));
+        }
+        throw Error("not idle");
+      }
+      expect((await h.query(snapshotQuery)).conversationId).toBe(other);
+      expect(env.published.find(e=>e.type==="tool.finished" && e.tool==="page.create@1")).toMatchObject({originConversationId:first});
+      expect(env.usageReports[0]?.stepId).not.toBe(env.usageReports[1]?.stepId);
+      const restored = await select(first);
+      expect(restored.messages.map(m=>m.text)).toContain("answer A");
+      expect(JSON.stringify(restored.messages)).not.toContain("answer B");
+    } finally { await h.terminate(); }
+  } finally { release(); await env.teardown(); }
+},120_000);

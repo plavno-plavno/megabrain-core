@@ -1,3 +1,4 @@
+import { inspectProject, searchProject, revisionOf } from "./page-project.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -70,8 +71,22 @@ const LoadDataInput = z.object({
     .max(20),
 });
 
+// Reject the whole batch before the sandbox can invalidate the last successful build.
+const editablePath = z.string().regex(/^src\/(?!main\.tsx$|kit(?:\/|$))[A-Za-z0-9_./-]+\.(tsx|ts|jsx|js|css|json|svg|png|jpg|jpeg|webp|woff2)$/)
+  .refine(path => !path.includes("..") && !path.split("/").some(part => !part || part === "."));
+
+function draftHint(files: Record<string, unknown> = {}) {
+  const paths = Object.keys(files).filter(k => typeof files[k] === "string").sort().slice(0, 32);
+  return "Editable text paths (data): " + JSON.stringify(paths).slice(0, 900) +
+    (typeof files["src/App.tsx"] === "string" ? "" : ". Create src/App.tsx using files before reading or editing it.") +
+    " Template paths src/main.tsx and src/kit/ are not editable. Use read: {path, offset: 0}.";
+}
+
 const WriteFilesInput = z
   .object({
+    inspect: z.object({offset:z.number().int().nonnegative().optional()}).optional(),
+    search: z.object({text:z.string().min(1).max(256),path:z.string().max(512).optional()}).optional(),
+    patch: z.object({revision:z.string().length(64),edits:z.array(PageEdit).min(1).max(32)}).optional(),
     files: z.record(z.string(), z.union([z.string(), z.object({ base64: z.string() })])).optional(),
     delete: z.array(z.string()).optional(),
     reset: z.boolean().optional(),
@@ -86,7 +101,7 @@ const WriteFilesInput = z
   })
   .refine(v => {
     const write = Boolean(v.files || v.delete?.length || v.reset || v.plan);
-    return Number(write) + Number(!!v.read) + Number(!!v.edits) === 1;
+    return Number(write) + Number(!!v.inspect) + Number(!!v.search) + Number(!!v.patch) + Number(!!v.read) + Number(!!v.edits) === 1;
   }, { message: "Use read or edits alone, or supply files, delete, reset, or plan" });
 
 const BehaveInput = z.object({
@@ -464,16 +479,26 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
       name: "page.write_files",
       async execute(_key, raw, ctx) {
         const parsed = WriteFilesInput.safeParse(raw);
-        if (!parsed.success) throw new ToolError("invalid_input", parsed.error.issues[0]?.message ?? "invalid write_files input");
+        if (!parsed.success) {
+          const draft = await deps.sessions.getDraft(ctx.runId);
+          throw new ToolError("invalid_input", parsed.error.issues[0]?.message + ". " + draftHint(draft?.files));
+        }
+        for (const path of [...Object.keys(parsed.data.files ?? {}), ...(parsed.data.delete ?? [])]) {
+          if (!editablePath.safeParse(path).success) {
+            throw new ToolError("invalid_input", "Use editable source paths under src/, e.g. src/App.tsx. No writes applied. Keep src/main.tsx and src/kit/ unchanged.");
+          }
+        }
 
         let planPath: string | undefined;
         let session = await deps.sessions.get(ctx.runId);
 
+        if (parsed.data.inspect) return inspectProject(session, await deps.sessions.getDraft(ctx.runId), parsed.data.inspect.offset);
+        if (parsed.data.search) return searchProject(await deps.sessions.getDraft(ctx.runId), parsed.data.search.text, parsed.data.search.path);
         if (parsed.data.read) {
           const { path } = parsed.data.read;
           const draft = await deps.sessions.getDraft(ctx.runId);
           const text = draft?.files[path];
-          if (!session || typeof text !== "string") throw new ToolError("invalid_input", "No editable text file at that path");
+          if (!session || typeof text !== "string") throw new ToolError("invalid_input", draftHint(draft?.files));
           return { path, ...readSource(text, parsed.data.read) };
         }
         assertWritable(session);
@@ -508,9 +533,13 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
 
         let written: string[] = [];
         let deleted: string[] = [];
-        const previous = !parsed.data.reset && (parsed.data.edits || parsed.data.files)
+        const edits = parsed.data.patch?.edits ?? parsed.data.edits;
+        const previous = !parsed.data.reset && (edits || parsed.data.files)
           ? await deps.sessions.getDraft(ctx.runId) : undefined;
-        const patch = parsed.data.edits ? applyPageEdits(previous, parsed.data.edits) : undefined;
+        if (parsed.data.patch && parsed.data.patch.revision !== revisionOf(previous)) {
+          throw new ToolError("stale_revision", "Draft changed. Refresh with page.inspect or page.search. No writes applied.");
+        }
+        const patch = edits ? applyPageEdits(previous, edits) : undefined;
         const supplied = patch?.files ?? parsed.data.files;
         // A model may resend unchanged modules. Do not discard checks or charge a rebuild for them.
         const files = supplied && Object.fromEntries(Object.entries(supplied).filter(([path, content]) => {
@@ -829,6 +858,10 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
             ...(parsed.data.viewports ? { viewports: parsed.data.viewports } : {}),
           });
         } catch (e) {
+          if (e instanceof SandboxTransportError && e.status === 409 && /nothing built yet/i.test(e.message)) {
+            await deps.sessions.update(ctx.runId, invalidateBuild);
+            throw new ToolError("HTTP_409", "Sandbox has no current build. Call page.build before another check.");
+          }
           mapSandboxError(e);
         }
 

@@ -116,7 +116,7 @@ describe("quota-enforcement: agentWorkflow hard-stop & fallback", () => {
         return reply("После сброса всё работает!");
       },
       onReportUsage: (req) => {
-        if (req.stepId === "1:1") {
+        if (req.stepId.endsWith(":1:1")) {
           blocked = true;
           return { unitsCharged: 1_000, exhausted: true, exceeded: sessionExceeded };
         }

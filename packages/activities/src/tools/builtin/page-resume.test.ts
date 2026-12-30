@@ -41,6 +41,21 @@ function fixture() {
 }
 
 describe("page-builder recovery", () => {
+  it("inspects, searches and patches a revision without rewriting other files", async () => {
+    const {sessions,tools,request} = fixture();
+    await sessions.set({...ctx, parentRunId:"p", parentStreamKey:"chat", endpoint, planPath:"plan", updatedAt:"", maxIterations:8, iterations:1});
+    await sessions.saveDraft(ctx.runId,{files:{...files,"src/data.json":"{}"},deleted:[]});
+    const invoke = (input: unknown) => tools.get("page.write_files")!.execute("",input,ctx);
+    const project = await invoke({inspect:{}}) as {revision:string};
+    expect(project).toMatchObject({total:2,next:"build"});
+    expect(await invoke({search:{text:"Sales"}})).toMatchObject({revision:project.revision,matches:[{path:"src/App.tsx",line:1}]});
+    expect(request).not.toHaveBeenCalled();
+    const patch = {revision:project.revision,edits:[{path:"src/App.tsx",before:"Sales",after:"Profit"}]};
+    await expect(invoke({patch})).resolves.toMatchObject({written:["src/App.tsx"]});
+    await expect(invoke({patch})).rejects.toMatchObject({code:"stale_revision"});
+    expect(request).toHaveBeenCalledTimes(1);
+    expect((await sessions.getDraft(ctx.runId))?.files["src/data.json"]).toBe("{}");
+  });
   it("applies a batch of unique edits to the same revision and keeps the build when a match is unsafe", async () => {
     const { sessions, tools, request } = fixture();
     const path = "src/App.tsx";
@@ -49,6 +64,9 @@ describe("page-builder recovery", () => {
       updatedAt: "", maxIterations: 8, iterations: 1, lastBuild: { hash: "first", bytes: 1, durationMs: 1, typeErrors: [] } });
     await sessions.saveDraft(ctx.runId, { files: { [path]: original, "src/style.css": "body{}" }, deleted: [] });
     const write = (input: unknown) => tools.get("page.write_files")!.execute("", input, ctx);
+    await expect(write({ read: { path: "src/missing.tsx" } })).rejects.toThrow(/src\/style.css/);
+    await expect(write({ read: "wrong shape" })).rejects.toThrow(/src\/App.tsx/);
+    await expect(write({ files: { [path]: "changed", "src/kit/x.ts": "protected" } })).rejects.toThrow(/No writes applied/);
     await expect(write({ read: { path, line: 2 } })).resolves.toMatchObject({ line: 2, offset: 7 });
     await expect(write({ read: { path, find: "Sales" } })).resolves.toMatchObject({ content: original });
     const edit = { path, before: "Sales", after: "Net $&" };
@@ -117,6 +135,34 @@ describe("page-builder recovery", () => {
     expect(JSON.stringify(model.calls[1]?.prompt)).toContain("hover: scenario 1, action 1, assert 2");
     expect(request.mock.calls.map((c) => c[1])).toEqual(["/gate/review", "/behave", "/gate/review"]);
     expect((await sessions.get(ctx.runId))?.iterations).toBe(6);
+  });
+
+  it("reuses a published source only for the same owner, artifact and personal conversation", async () => {
+    const { sessions, sandbox } = fixture();
+    const artifactRef = "artifacts/page-builder/published/sales.html";
+    const make = (id:string) => ({...ctx,conversationId:"private",idempotencyKey:"key-"+id,toolCallId:id});
+    const start = vi.fn(async (_name: string, opts: {workflowId:string}) => ({result:async()=>{
+      if(start.mock.calls.length===1){
+        await sessions.saveDraft(opts.workflowId,{files,deleted:[]});
+        await sessions.update(opts.workflowId,cur=>({...cur,planPath:"artifacts/plan.json",lastSnapshot:{
+          status:"passed",artifactPath:artifactRef,reportPath:"artifacts/report.json",title:"Sales",mediaType:"text/html",
+          sha256:"a".repeat(64),buildHash:"old",electron:"45",chromium:"100",bytes:9,iterations:1,
+        }}));
+      }
+      return {status:"completed"};
+    }}));
+    const create=pageCreateTool({sessions,sandbox,farmTaskQueue:"farm",grantSpaceAccess:vi.fn(),
+      client:{workflow:{start}} as unknown as Client,permissions:{authorize:vi.fn()} as unknown as PermissionCache,
+      cortex:{getAgent:async()=>({status:"active",currentVersion:1})} as unknown as CortexClient});
+    const published=await create.execute("",{brief:"Sales"},make("first")) as {childRunId:string};
+    const request={brief:"Update",sourceRunId:published.childRunId,revise:{artifactRef,instructions:"Replace Sales"}};
+    const same=await create.execute("",request,make("second")) as {childRunId:string};
+    expect((await sessions.getDraft(same.childRunId))?.files).toEqual(files);
+    expect((await sessions.get(same.childRunId))?.lastSnapshot).toBeUndefined();
+    for(const [id,over] of [["third",{conversationId:"other"}],["fourth",{userId:"user:9"}]] as const){
+      const foreign=await create.execute("",request,{...make(id),...over}) as {childRunId:string};
+      expect(await sessions.getDraft(foreign.childRunId)).toBeUndefined();
+    }
   });
 
   it("closes the old sandbox, reauthorizes the draft and restores files without inheriting checks", async () => {

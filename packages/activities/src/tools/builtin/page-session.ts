@@ -80,6 +80,7 @@ export interface PageSessionState {
   readonly resumedFrom?: string;
   readonly resumable?: boolean;
   readonly parentStreamKey: string;
+  readonly conversationId?: string;
   /** Captured by page.create, never supplied by the child at review time. */
   readonly brief?: string;
   readonly revision?: string;
@@ -215,7 +216,7 @@ export interface ProgressStreamPublisher {
 /** Publishes a durable `page.progress` event into the parent conversation or Space thread Redis Stream. */
 export async function publishPageProgress(
   stream: ProgressStreamPublisher | undefined,
-  session: Pick<PageSessionState, "runId" | "parentRunId" | "parentStreamKey" | "spaceId" | "threadId" | "iterations" | "maxIterations"> | undefined,
+  session: Pick<PageSessionState, "runId" | "parentRunId" | "parentStreamKey" | "conversationId" | "spaceId" | "threadId" | "iterations" | "maxIterations"> | undefined,
   patch: {
     readonly phase: PageProgressPhase;
     readonly iteration?: number;
@@ -230,6 +231,7 @@ export async function publishPageProgress(
   if (!stream || !session?.parentStreamKey) return;
   const draft: StreamEventDraft = {
     type: "page.progress",
+    ...(session.conversationId ? {originConversationId:session.conversationId} : {}),
     ...(session.spaceId ? { spaceId: session.spaceId } : {}),
     ...(session.threadId ? { threadId: session.threadId } : {}),
     runId: session.runId,
