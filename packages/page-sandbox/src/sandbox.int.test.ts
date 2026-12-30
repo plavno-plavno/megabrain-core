@@ -54,6 +54,10 @@ export default function App() {
   return (
     <main className="font-sans p-4 bg-white">
       <h1 className="text-3xl font-semibold text-slate-900">Вклад «Надёжный»</h1>
+      <table><caption id="hidden-caption" className="sr-only">Описание таблицы</caption>
+        <tbody><tr><td>Данные</td></tr></tbody>
+      </table>
+      <p id="clipped-label" className="sr-only" style={{position:"static", width:40, height:16, clip:"auto", overflow:"hidden"}}>Visible clipped label</p>
       <section className="w-[600px] mt-4 rounded-xl bg-slate-100 p-4">
         <p className="text-slate-700">Ставка до 18% годовых</p>
       </section>
@@ -82,6 +86,8 @@ export default function App() {
     expect(rules.has("page-horizontal-overflow")).toBe(true);
     expect(rules.has("off-viewport")).toBe(true);
     expect(rules.has("text-clipped")).toBe(true);
+    expect(mobile?.issues.some(i => i.selector === "#hidden-caption")).toBe(false);
+    expect(mobile?.issues.some(i => i.selector === "#clipped-label" && i.rule === "text-clipped")).toBe(true);
     expect(rules.has("overlap")).toBe(true);
     expect(rules.has("image-broken")).toBe(true);
     expect(mobile?.consoleErrors.some((c) => c.message.includes("failed to load rates"))).toBe(true);

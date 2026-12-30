@@ -52,6 +52,8 @@ import {
   streamDeltaSink,
   VaultSecretReader,
   webFetchTool,
+  createWebTools,
+  type WebConfig,
   createNotifyActivities,
   createWatchActivities,
   DomainRateLimiter,
@@ -116,6 +118,7 @@ export interface RuntimeConfig {
   readonly vault: { readonly address: string; readonly token: string };
   readonly deepseek?: { readonly apiKey: string; readonly baseUrl?: string };
   readonly egressProxy?: string;
+  readonly web?: Pick<WebConfig, "provider" | "indexPath" | "tavilyKey">;
   /** MCP connections served by `mcp` queue workers. */
   readonly mcpConnections: readonly string[];
   /** Space service URL; without it, space tools and attachments are unavailable. */
@@ -465,6 +468,13 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
       }
     : undefined;
   const webFetch = o.webFetch ?? webFetchTool(cfg.egressProxy ? { proxyUrl: cfg.egressProxy } : {});
+  const web = createWebTools({
+    ...cfg.web, proxyUrl: cfg.egressProxy,
+    deepseekKey: async () => {
+      const c = (await runtimeCaches.getLlmConnections()).find(x => x.id === "deepseek" && x.kind === "deepseek");
+      return c?.status === "open" && c.auth.mode === "api_key" ? secrets.read(c.auth.secretRef) : undefined;
+    },
+  }, o.webFetch);
   const watchModel = cfg.watchModel ?? { provider: "deepseek", id: "deepseek-chat" };
   const resolveVisionModels =
     o.visionModelsResolver ??
@@ -498,7 +508,8 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
       ...(cfg.sandbox?.runScript ? { runScript: cfg.sandbox.runScript } : {}),
     });
   const handlers: ToolHandler[] = [
-    webFetch,
+    web.page,
+    web.search,
     ...watchTools({ client, webFetch, taskQueue: harnessTaskQueue, model: watchModel, channels: cfg.whatsapp ? ["email", "whatsapp"] : ["email"], ...(cfg.watchQuotas ? { quotas: cfg.watchQuotas } : {}) }),
     docParseTool(blobDocumentSource(blobs)),
     skillLoadTool({ specs, blobs, permissions }),
@@ -811,6 +822,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     async shutdown() {
       for (const w of workers) if (w.getState() === "RUNNING") w.shutdown();
       await running;
+      await web.close();
       await sandboxManager.closeAll();
       await relay?.close();
       await sender?.close();

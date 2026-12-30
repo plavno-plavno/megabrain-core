@@ -131,7 +131,11 @@ export class AgentPreview {
     this.buildId = opts.buildId;
     this.normalMotion = opts.normalMotion ?? false;
     this.allowHosts = opts.allowHosts ?? [];
-    this.hangTimeoutMs = opts.hangTimeoutMs ?? 5000;
+    // CPU-limited Electron containers can spend several seconds in screenshot
+    // encoding or accessibility checks. Keep the watchdog bounded on slow hosts.
+    const minimum = Number(process.env.SANDBOX_MIN_HANG_MS);
+    this.hangTimeoutMs = Math.max(opts.hangTimeoutMs ?? 5000,
+      Number.isFinite(minimum) ? Math.min(12_000, minimum) : 0);
     this.onEvent = opts.onEvent;
     this.files = opts.files;
     this.origin = `${SCHEME}://${opts.buildId}`;
@@ -155,7 +159,7 @@ export class AgentPreview {
   }
 
   async init(): Promise<void> {
-    await this.wc.loadURL("about:blank");
+    await this.raceAlive(this.wc.loadURL("about:blank"), 15_000, "preview init");
     const dbg = this.wc.debugger;
     dbg.attach("1.3");
     dbg.on("message", (_e, method, params) => this.onCdp(method, params as Record<string, unknown>));
@@ -306,7 +310,9 @@ export class AgentPreview {
   }
 
   private cdp(method: string, params?: object): Promise<unknown> {
-    return this.wc.debugger.sendCommand(method, params);
+    // Some CDP commands never settle when the renderer exits mid-command.
+    // Include screenshot/input commands and awaited JS promises in the deadline.
+    return this.raceAlive(this.wc.debugger.sendCommand(method, params), 25_000, method);
   }
 
   private raceAlive<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
@@ -320,7 +326,7 @@ export class AgentPreview {
         if (err) reject(err);
         else resolve(val as T);
       };
-      const onGone = (_e: unknown, d: { reason: string }) => finish(new Error(`renderer ${d.reason} during ${what}`));
+      const onGone = (_e: unknown, d: { reason: string }) => finish(new Error(`renderer crash (${d.reason}) during ${what}`));
       const timer = setTimeout(() => finish(new Error(`${what} timed out after ${ms} ms`)), ms);
       this.wc.on("render-process-gone", onGone);
       p.then((v) => finish(undefined, v), (e: unknown) => finish(e instanceof Error ? e : new Error(String(e))));
@@ -387,6 +393,7 @@ export class AgentPreview {
     let lastTick = -1;
     let lastProgress = Date.now();
     const kill = () => {
+      if (this.disposed || this.wc.isDestroyed()) return;
       clearInterval(this.heartbeat);
       this.emit({ kind: "hang" });
       if (!this.wc.isDestroyed()) this.wc.forcefullyCrashRenderer();

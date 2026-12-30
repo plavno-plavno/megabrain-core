@@ -51,6 +51,7 @@ export const PLATFORM_CONTEXT_TOOL_KEYS = [
 
 const REGISTRY_QUEUES: Readonly<Record<string, ToolQueue>> = {
   "web.fetch": "web-fetch",
+  "web.search": "web-fetch",
   "doc.parse": "docs",
   "doc.create": "docs",
   "doc.read": "docs",

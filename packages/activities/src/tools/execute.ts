@@ -86,6 +86,12 @@ export function createToolActivities(deps: ToolActivityDeps) {
       }
 
       const secrets = deps.secrets?.() ?? [];
+      // Sandbox requests and visual reviews can outlast the 30s Temporal
+      // heartbeat deadline. page.create manages its own child-run heartbeat.
+      let progress: unknown = { tool: route.name };
+      const timer = route.queue === "sandbox" || route.name === "page.review"
+        ? setInterval(() => ctx.heartbeat(progress), 10_000)
+        : undefined;
       try {
         const output = await handler.execute(input.tool, input.input, {
           runId: input.runId,
@@ -101,7 +107,10 @@ export function createToolActivities(deps: ToolActivityDeps) {
           ...(input.streamKey ? { streamKey: input.streamKey } : {}),
           ...(allowedConnections !== undefined ? { allowedConnections } : {}),
           signal: ctx.cancellationSignal,
-          heartbeat: (d) => ctx.heartbeat(d),
+          heartbeat: (d) => {
+            progress = d;
+            ctx.heartbeat(d);
+          },
         });
         const json = redactSecrets(JSON.stringify(output ?? null), secrets);
         if (Buffer.byteLength(json, "utf8") <= threshold) return { ok: true, output: JSON.parse(json) as unknown };
@@ -125,6 +134,8 @@ export function createToolActivities(deps: ToolActivityDeps) {
           type: "ToolFailure",
           message: redactSecrets(e instanceof Error ? e.message : String(e), secrets),
         });
+      } finally {
+        clearInterval(timer);
       }
     },
   };

@@ -68,12 +68,21 @@ export function pageChecks(opts: PageCheckOptions): PageCheckEvalResult {
     if (issues.length < opts.maxIssues) issues.push({ id: nextId++, ...i });
   };
 
+  // Screen-reader text intentionally occupies a clipped pixel. Check computed
+  // geometry so an ordinary label (even one named sr-only) still gets tested.
+  const visuallyHidden = (cs: CSSStyleDeclaration) =>
+    (cs.position === "absolute" || cs.position === "fixed") &&
+    parseFloat(cs.width) <= 1 && parseFloat(cs.height) <= 1 &&
+    (cs.clip === "rect(0px, 0px, 0px, 0px)" || cs.clipPath === "inset(50%)");
+
   const isVisible = (el: Element, cs: CSSStyleDeclaration) => {
+    if (visuallyHidden(cs)) return false;
     if (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse" || Number(cs.opacity) <= 0.01) {
       return false;
     }
     for (let p = el.parentElement; p && p !== document.documentElement; p = p.parentElement) {
       const pcs = getComputedStyle(p);
+      if (visuallyHidden(pcs)) return false;
       if (pcs.display === "none" || pcs.visibility === "hidden" || pcs.visibility === "collapse" || Number(pcs.opacity) <= 0.01) {
         return false;
       }

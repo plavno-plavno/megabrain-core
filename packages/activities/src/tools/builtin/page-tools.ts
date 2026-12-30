@@ -272,7 +272,8 @@ function mapSandboxError(e: unknown): never {
 export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
   const maxInputBytes = deps.maxInputBytes ?? DEFAULT_MAX_INPUT_BYTES;
   const doFetch = deps.fetch ?? fetch;
-  const readLocal = deps.readLocalFile ?? ((p: string) => fs.readFile(p));
+  const readLocal = (conn: SandboxConnection, p: string) =>
+    (deps.readLocalFile ?? conn.readOutput ?? fs.readFile)(p);
 
   const readSpaceText = async (runId: string, spacePath: string, budgetLeft: number): Promise<string> => {
     const first = await deps.space.call<{ text: string; total: number; truncated: boolean }>(runId, "POST", "/v1/files/read", {
@@ -691,7 +692,7 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
           const sc = res.scenarios[i]!;
           if (res.pass && sc.pass && sc.hoverProof && hoverProofs.length < 4) {
             const { path, hoverStep, assertStep } = sc.hoverProof;
-            const bytes = await readLocal(path);
+            const bytes = await readLocal(conn, path);
             const digest = createHash("sha256").update(bytes).digest("hex");
             const blobRef = `blob://page-sessions/${encodeURIComponent(ctx.runId)}/${res.hash.slice(0, 16)}/hover-${digest}.png`;
             await deps.blobs.putBytes(blobRef, bytes, "image/png");
@@ -703,7 +704,7 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
           let screenshotRef: string | undefined;
           if (sc.screenshot) {
             try {
-              const bytes = await readLocal(sc.screenshot);
+              const bytes = await readLocal(conn, sc.screenshot);
               screenshotRef = `blob://page-sessions/${encodeURIComponent(ctx.runId)}/${res.hash.slice(0, 16)}/behave-${i + 1}.png`;
               await deps.blobs.putBytes(screenshotRef, bytes, "image/png");
             } catch {
@@ -840,12 +841,12 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
           let annotatedBlobRef: string | undefined;
           if (r.screenshot) {
             try {
-              const bytes = await readLocal(r.screenshot);
+              const bytes = await readLocal(conn, r.screenshot);
               const ref = `blob://page-sessions/${encodeURIComponent(ctx.runId)}/${res.hash.slice(0, 16)}/${r.viewport}.png`;
               await deps.blobs.putBytes(ref, bytes, "image/png");
               blobRef = ref;
               if (r.thumbnail && (r.viewport === "desktop" || r.viewport === "deck")) {
-                const jpeg = await readLocal(r.thumbnail);
+                const jpeg = await readLocal(conn, r.thumbnail);
                 if (jpeg.byteLength <= MAX_THUMBNAIL_BYTES && jpeg[0] === 255 && jpeg[1] === 216 && jpeg[2] === 255) {
                   thumbnailDataUri = `data:image/jpeg;base64,${Buffer.from(jpeg).toString("base64")}`;
                 }
@@ -863,7 +864,7 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
           }
           if (r.annotated) {
             try {
-              const bytes = await readLocal(r.annotated);
+              const bytes = await readLocal(conn, r.annotated);
               annotatedBlobRef = `blob://page-sessions/${encodeURIComponent(ctx.runId)}/${res.hash.slice(0, 16)}/${r.viewport}.annotated.png`;
               await deps.blobs.putBytes(annotatedBlobRef, bytes, "image/png");
             } catch {
@@ -880,7 +881,10 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
             pass: r.pass,
             errors: r.errors,
             warnings: r.warnings,
-            issues: r.issues.slice(0, 30),
+            // Keep blocking errors ahead of repeated warnings in the bounded report.
+            issues: [...r.issues].sort((a, b) =>
+              Number((b as { severity?: string }).severity === "error") -
+              Number((a as { severity?: string }).severity === "error")).slice(0, 30),
             consoleErrors: r.consoleErrors.slice(0, 10),
             runtime: r.runtime.slice(0, 10),
             axe: r.axe.slice(0, 15),
@@ -1014,7 +1018,7 @@ export function pageSandboxTools(deps: PageSandboxToolsDeps): ToolHandler[] {
         if (!snap.ok || snap.hash !== hash || snap.gates?.runtime !== true || (snap.status === "best_effort" && !cosmeticOnly)) {
           throw new ToolError("GATE_NOT_MET", "Current HTML has no matching final runtime check");
         }
-        const htmlBuf = await readLocal(snap.htmlPath);
+        const htmlBuf = await readLocal(conn, snap.htmlPath);
         if (createHash("sha256").update(htmlBuf).digest("hex") !== snap.sha256) {
           throw new ToolError("GATE_NOT_MET", "HTML bytes changed after verification");
         }

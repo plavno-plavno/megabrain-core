@@ -338,6 +338,13 @@ export const ContextSearchResponse = z.object({
 export type ContextSearchResponse = z.infer<typeof ContextSearchResponse>;
 
 export const ContextReadRequest = z.object({
+  file: z.object({
+    mode: z.enum(["outline", "find", "slice"]),
+    view: z.enum(["text", "source"]).optional(),
+    from: z.number().int().min(0).max(16_777_216).optional(),
+    needle: z.string().trim().min(1).max(160).optional(),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  }).optional(),
   sourceId: z.string().min(1).max(1024),
   scope: z.string().min(1).max(200).optional(),
   versionId: z.string().min(1).max(200).optional(),
@@ -350,6 +357,13 @@ export const ContextReadRequest = z.object({
 export type ContextReadRequest = z.infer<typeof ContextReadRequest>;
 
 export const ContextReadResponse = z.object({
+  sha256: z.string().optional(),
+  bytes: z.number().int().nonnegative().optional(),
+  view: z.enum(["source", "text"]).optional(),
+  totalChars: z.number().int().nonnegative().optional(),
+  from: z.number().int().nonnegative().optional(),
+  next: z.number().int().nonnegative().optional(),
+  positions: z.array(z.number().int().nonnegative()).optional(),
   sourceId: z.string().min(1).max(1024),
   scope: z.string().min(1).max(200),
   title: z.string().max(500),

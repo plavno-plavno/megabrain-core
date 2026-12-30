@@ -1,3 +1,4 @@
+import { fileContext } from "./file-context.js";
 import { ApplicationFailure, Context } from "@temporalio/activity";
 import type { HarnessEngine, HarnessEngines } from "@megabrain/contracts/cortex";
 import type { AuthorAttribution } from "@megabrain/contracts";
@@ -83,10 +84,11 @@ export function createModelActivities(deps: ModelActivityDeps) {
               }
             : {}),
         };
+        const projected = input.agentId === "harness" ? fileContext(input.request) : input.request;
         // Only visible orchestrator turns. Planning, evaluations and silent runs keep their own prompts.
         const request = input.agentId === "harness" && stream && !input.request.responseSchema
-          ? withOrchestratorVoice(input.request, stream.meta?.spaceId ? "shared" : "private")
-          : input.request;
+          ? withOrchestratorVoice(projected, stream.meta?.spaceId ? "shared" : "private")
+          : projected;
         if (engine === "deepseek") {
           const { deepseekStep } = await import("./deepseek-harness.js");
           return { ...await deepseekStep(deps.port, request, hooks), engine };

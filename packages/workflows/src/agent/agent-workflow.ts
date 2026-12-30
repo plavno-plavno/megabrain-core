@@ -46,6 +46,7 @@ import {
 } from "./messages.js";
 import { onceSessionExpired, planApproval } from "./policy.js";
 import { artifactTool, callKey, decideStep, failedDelivery, missingReceipt, priorCalls, singleAttempt, stalled } from "./turn-control.js";
+import { confirmWebCall } from "./web-policy.js";
 import { WINDOW_CHARS, workingContext } from "./working-context.js";
 import type {
   AgentRunInput,
@@ -1169,6 +1170,10 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         untrustedContextReadInTurn: Boolean(t.untrustedContextRead),
       });
       let ask = plan.kind === "ask" ? plan : undefined;
+      if (call.tool.startsWith("web.") && patched("explicit-web-access-v1") && isHarness && tools.has("web.search@1") &&
+          confirmWebCall(call, messages, t.responseSeq, Boolean(t.localRead || t.untrustedContextRead))) {
+        ask = {kind:"ask",scope:"call",reason:"policy"};
+      }
       // Run attachments expose user files to the agent — only with user approval (spec `harness`, "Run attachments").
       const attach = call.tool === "run_agent" ? (call.input as { attach?: unknown[] } | undefined)?.attach : undefined;
       if (Array.isArray(attach) && attach.length > 0) ask = { kind: "ask", scope: "call", reason: "policy" };
@@ -1863,6 +1868,8 @@ export function summarizeToolCall(tool: string, input: unknown): string | undefi
       return name ? `Редактирует документ ${name}` : "Редактирует документ Word";
     case "image.analyze":
       return name ? `Анализирует изображение ${name}` : "Анализирует изображение";
+    case "web.search":
+      return rec?.scope === "internet" ? "Ищет в интернете" : "Ищет по прочитанным страницам";
     case "web.fetch":
       return host ? `Загружает страницу ${host}` : "Загружает веб-страницу";
     case "skill.load": {

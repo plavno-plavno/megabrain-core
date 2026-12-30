@@ -1,4 +1,5 @@
 import { externalChatCall, externalChatEnabled, mergeExternalChat } from "./external-chat.js";
+import { FILE_NAV_BYTES, navigateFile } from "./file-navigation.js";
 import { createHash, randomUUID } from "node:crypto";
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import type pg from "pg";
@@ -1649,6 +1650,7 @@ export function buildSpaceServer(opts: SpaceServerOptions): SpaceServerInstance 
       ...(b.conversationId ? { conversationId: b.conversationId } : {}),
     });
 
+    if (b.file && (!isIndexableFilePath(b.sourceId) || (b.scope && b.scope !== c.spaceId) || !canMemberRead(c))) throw notFound();
     if (b.sourceId.startsWith("external_chat/")) {
       if (!externalChatEnabled() || c.excludeConfidential || (b.scope && b.scope !== plan.primaryScope))
         throw new HttpError(403, "forbidden", "unavailable chat source");
@@ -1682,6 +1684,29 @@ export function buildSpaceServer(opts: SpaceServerOptions): SpaceServerInstance 
           throw new HttpError(403, "forbidden", "confidential context is blocked when external tools are enabled");
         }
       }
+    }
+
+    if (b.file) {
+      if (b.file.mode === "find" && !b.file.needle) throw new HttpError(400, "invalid_input", "file.needle is required for find");
+      if (b.anchor || b.versionId) throw new HttpError(400, "invalid_input", "Use file.sha256 for the current file without anchor or versionId");
+      const row = await db.as(c.tenant, c.spaceId, async (q) => {
+        if (!(await canRead(q, c, b.sourceId))) throw notFound();
+        return currentFile(q, b.sourceId);
+      });
+      if (!row) throw notFound();
+      if (!/\.(?:html?|txt|md|markdown|csv|tsv|log|jsonl?|ya?ml|xml|sql|[jt]sx?|css)$/i.test(row.path) || /^image\//i.test(row.media_type))
+        throw new HttpError(422, "unsupported_file", "Use document search or image analysis for this file");
+      if (Number(row.size) > FILE_NAV_BYTES) throw new HttpError(413, "too_large", "Use indexed context.search above 8 MiB");
+      if (b.file.sha256 && b.file.sha256 !== row.sha256) throw new HttpError(409, "version_changed", "File changed. Request a new outline");
+      const bytes = await objects.get(objects.key(c.tenant, c.spaceId, row.path), row.version_id === "null" ? undefined : row.version_id);
+      if (bytes.byteLength > FILE_NAV_BYTES || createHash("sha256").update(bytes).digest("hex") !== row.sha256)
+        throw new HttpError(409, "version_changed", "File changed. Request a new outline");
+      let source: string;
+      try { source = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
+      catch { throw new HttpError(422, "invalid_text", "UTF-8 text required"); }
+      const result = navigateFile(source, /\.html?$/i.test(row.path), b.file, b.maxChars);
+      return { sourceId: row.path, scope: c.spaceId, title: fileTitleFromPath(row.path), sha256: row.sha256, bytes: bytes.length,
+        ...result, containsSharedContext: isSharedOrOrgScope(c.spaceId), untrusted: true as const };
     }
 
     if (opts.context) {
