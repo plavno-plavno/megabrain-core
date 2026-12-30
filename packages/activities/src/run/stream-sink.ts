@@ -147,6 +147,7 @@ export interface PersonalSearchMessageMeta {
 }
 
 export interface PersonalPublishMeta {
+  readonly removed?: readonly string[];
   readonly tenant: string;
   readonly userId: string;
   readonly conversationId: string;
@@ -216,6 +217,8 @@ export function createStreamActivities(
       if (input.personalMeta && threadSync.workspaceSearch) {
         const pm = input.personalMeta;
         const scope = `personal:${pm.userId}`;
+        for (const id of pm.removed ?? [])
+          await threadSync.workspaceSearch.deleteDocument(pm.tenant, scope, "personal_message", pm.conversationId + ":" + id);
         const docs: SearchDocumentInput[] = [
           {
             tenant: pm.tenant,
@@ -260,7 +263,7 @@ export function createStreamActivities(
         const messageId = e.type === "thread.message" ? e.messageId : e.responseId;
         // For assistant replies in Space threads, ShownMessage.id is `runId` (fallback `responseId`).
         const searchMessageId = e.type === "thread.message" ? e.messageId : (e.runId ?? e.responseId);
-        const ts = e.ts ?? new Date().toISOString();
+        const ts = (e.type === "thread.message" ? e.editedAt : undefined) ?? e.ts ?? new Date().toISOString();
         const author: AuthorAttribution = e.author ?? { kind: "agent", id: "harness", name: "Оркестратор" };
         const preview = compactThreadPreview(e.text || "[вложения]");
         const mentionedUserIds = e.type === "thread.message" ? (input.threadMeta?.mentionedUserIds ?? []) : [];
@@ -308,6 +311,7 @@ export function createStreamActivities(
             });
         }
 
+        if(e.type==="thread.message"&&e.editedAt)continue;
         const res = await threadSync.threadState
           ?.recordMessage({
             tenant,

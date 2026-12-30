@@ -100,3 +100,65 @@ describe("harness: Несколько диалогов пользователя"
     }
   }, 120_000);
 });
+
+it("edits are versioned, forks isolate context, old replies keep their quoted version", async () => {
+  const env = await createAgentTestEnv({ model: (req) => reply("response to " + lastUserText(req.messages)) });
+  try {
+    const h = await env.env.client.workflow.start("agentWorkflow", {
+      workflowId: "variants",
+      taskQueue: env.taskQueue,
+      args: [runInput({ kind: "harness", task: undefined })],
+    });
+    const userId = "user:42";
+    const idle = async () => {
+      for (let i = 0; i < 100; i++) {
+        if ((await h.query(snapshotQuery)).status === "idle") return;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      throw Error("still busy");
+    };
+    const send = async (text: string, n: number) => {
+      await h.signal(userMessageSignal, { clientMessageId: "msg" + n, text });
+      await until(() => answers(env) >= n);
+      await idle();
+    };
+    await send("common", 1);
+    await send("first", 2);
+    await send("later", 3);
+    const conversationId = (await h.query(snapshotQuery)).conversationId!;
+    const read = async () => (await h.executeUpdate(readConversationUpdate, { args: [{ conversationId, userId }] })).messages;
+    const action = (a: object, actor = userId) =>
+      h.executeUpdate("messageAction", { args: [{ target: { conversationId }, action: a, userId: actor }] });
+    const initial = await read();
+    const ref = { messageId: initial[2]!.id, revision: 1 };
+    expect(await action({ ...ref, op: "edit", text: "no" }, "user:9")).toEqual({ error: "forbidden" });
+    expect(await action({ ...ref, op: "reply", text: "what?" })).toEqual({});
+    await until(() => answers(env) === 4);
+    await idle();
+    expect(lastUserText(env.modelCalls.at(-1)!.request.messages)).toContain("first");
+    expect(await action({ ...ref, op: "edit", text: "fixed" })).toEqual({});
+    expect(await action({ ...ref, op: "edit", text: "stale" })).toEqual({ error: "conflict" });
+    expect((await read())[6]?.replyTo?.text).toBe("first");
+    expect(await action({ ...ref, op: "history" })).toMatchObject({ history: [{ text: "first" }, { text: "fixed" }] });
+    expect(await action({ ...ref, revision: 2, op: "fork", text: "second" })).toEqual({});
+    await until(() => answers(env) === 5);
+    await idle();
+    const fork = await read();
+    expect(fork.map((x) => x.text)).toEqual(["common", "response to common", "second", "response to second"]);
+    expect(
+      env.modelCalls
+        .at(-1)!
+        .request.messages.map((m) => (m.role === "user" ? m.content : ""))
+        .filter(Boolean),
+    ).toEqual(["common", "second"]);
+    expect(fork[2]?.variant).toEqual({ index: 1, count: 2 });
+    expect(await action({ messageId: fork[2]!.id, revision: 1, op: "select", index: 0 })).toEqual({});
+    expect((await read())[4]?.text).toBe("later");
+    expect(await action({ ...ref, revision: 2, op: "select", index: 1 })).toEqual({});
+    expect(await read()).toEqual(fork);
+    expect(env.modelCalls).toHaveLength(5);
+    await h.terminate();
+  } finally {
+    await env.teardown();
+  }
+}, 60000);

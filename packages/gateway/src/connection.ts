@@ -176,7 +176,8 @@ export class ClientConnection {
           m.type === "task.cancel" ? "cancel" : "pause",
           async (spaceId) => (await this.deps.spaceAccess?.getMember(this.tenant, spaceId, this.userId))?.role,
         );
-        if (r === "forbidden" || r === "not_found") this.error(r === "forbidden" ? "forbidden" : "not_found", `task ${m.taskId} is not yours or does not exist`, m.type);
+        if (r === "forbidden" || r === "not_found")
+          this.error(r === "forbidden" ? "forbidden" : "not_found", `task ${m.taskId} is not yours or does not exist`, m.type);
         return;
       }
       case "stream.resume":
@@ -209,6 +210,20 @@ export class ClientConnection {
       case "files.write":
       case "files.delete":
         return this.onFiles(m);
+      case "conversations.action": {
+        const { target, requestId, action } = m;
+        let userName = this.userId;
+        if ("spaceId" in target) {
+          const member = await this.requireSpaceMember(target.spaceId, requestId, action.op !== "history");
+          if (!member) return;
+          userName = member.userName ?? userName;
+        }
+        const result = await this.deps.runtime
+          .interact?.(this.tenant, { ...m, userId: this.userId, userName, ...(this.deviceId ? { deviceId: this.deviceId } : {}) })
+          .catch(() => undefined);
+        this.socket.send({ type: "conversations.result", requestId, ...(result ?? { error: "unavailable" as const }) });
+        return;
+      }
       case "conversations.list":
       case "conversations.read":
       case "conversations.switch":
@@ -606,7 +621,7 @@ export class ClientConnection {
   }
 
   /** Owner harness conversations (spec "Listing and switching conversations"): responds with the same `requestId`. */
-  private async onConversations(m: Extract<ClientMessage, { type: `conversations.${string}` }>): Promise<void> {
+  private async onConversations(m: Extract<ClientMessage, { type: "conversations.list"|"conversations.switch"|"conversations.read" }>): Promise<void> {
     try {
       if (m.type === "conversations.list") {
         const snap = await this.snapshotWhenReady();
@@ -621,11 +636,21 @@ export class ClientConnection {
       }
       if (m.type === "conversations.read") {
         const r = await this.deps.runtime.conversation(this.tenant, this.userId, { kind: "read", conversationId: m.conversationId });
-        this.socket.send({ type: "conversations.transcript", requestId: m.requestId, conversationId: r.conversationId, messages: [...r.messages] });
+        this.socket.send({
+          type: "conversations.transcript",
+          requestId: m.requestId,
+          conversationId: r.conversationId,
+          messages: r.messages.map((m) => ({ ...m, originConversationId: r.conversationId })),
+        });
         return;
       }
       const r = await this.deps.runtime.conversation(this.tenant, this.userId, { kind: "switch", ...(m.conversationId ? { conversationId: m.conversationId } : {}) });
-      this.socket.send({ type: "conversations.switched", requestId: m.requestId, conversationId: r.conversationId, messages: [...r.messages] });
+      this.socket.send({
+        type: "conversations.switched",
+        requestId: m.requestId,
+        conversationId: r.conversationId,
+        messages: r.messages.map((m) => ({ ...m, originConversationId: r.conversationId })),
+      });
     } catch (e) {
       if (e instanceof ConversationError) this.error(e.code, e.message, m.requestId);
       else this.error("internal", e instanceof Error ? e.message : "internal error", m.requestId);
@@ -1231,8 +1256,14 @@ export class ClientConnection {
       this.socket.send({
         type: "stream.snapshot",
         cursor: last ?? "0-0",
-        messages: toShownMessages(snap?.messages ?? []),
-        pendingApprovals: (snap?.pendingApprovals ?? []).map((p) => ({ requestId: p.requestId, tool: p.tool, args: p.args, runId: this.harnessId, scope: p.scope })),
+        messages: toShownMessages(snap?.messages ?? []).map((m) => ({ ...m, originConversationId: snap?.conversationId })),
+        pendingApprovals: (snap?.pendingApprovals ?? []).map((p) => ({
+          requestId: p.requestId,
+          tool: p.tool,
+          args: p.args,
+          runId: this.harnessId,
+          scope: p.scope,
+        })),
         tasks: [],
       });
       sub = await this.deps.hub.subscribe(this.harnessId, last, send);

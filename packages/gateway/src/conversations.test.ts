@@ -44,7 +44,14 @@ describe("client-gateway: Список и переключение диалог�
     const { conn, sent } = connect(runtime);
     await conn.onMessage(JSON.stringify({ type: "conversations.switch", requestId: "r2", conversationId: "c-1" }));
     expect(runtime.conversationCalls).toEqual([{ userId: "user:2", action: { kind: "switch", conversationId: "c-1" } }]);
-    expect(sent).toEqual([{ type: "conversations.switched", requestId: "r2", conversationId: "c-1", messages: [{ role: "user", id: "0", text: "Остаток болтов" }] }]);
+    expect(sent).toEqual([
+      {
+        type: "conversations.switched",
+        requestId: "r2",
+        conversationId: "c-1",
+        messages: [{ role: "user", id: "0", originConversationId: "c-1", text: "Остаток болтов" }],
+      },
+    ]);
     await conn.onMessage(JSON.stringify({ type: "conversations.read", requestId: "r3", conversationId: "c-1" }));
     expect(sent[1]).toMatchObject({ type: "conversations.transcript", requestId: "r3", conversationId: "c-1" });
     await conn.dispose();
@@ -60,4 +67,31 @@ describe("client-gateway: Список и переключение диалог�
     expect(sent[1]).toMatchObject({ type: "error", code: "conflict", ref: "r5" });
     await conn.dispose();
   });
+});
+
+it("message actions take identity from the session and reject viewer writes before dispatch", async () => {
+  const calls: unknown[] = [];
+  const runtime = Object.assign(new FakeRuntime(), {
+    async interact(_tenant: string, input: unknown) {
+      calls.push(input);
+      return {};
+    },
+  });
+  const sent: ServerMessage[] = [];
+  const conn = new ClientConnection({ send: (m) => sent.push(m), close: () => undefined }, claims, {
+    runtime, gatewayId: "gw", spaceAccess: { getMember: async () => ({ role: "viewer" }) },
+  } as unknown as ConnectionDeps);
+  const request = {
+    type: "conversations.action", requestId: "id", target: { conversationId: "c-1" },
+    action: { op: "edit", messageId: "0", text: "fix", revision: 1 },
+  };
+  await conn.onMessage(JSON.stringify({ ...request, userId: "user:9" }));
+  expect(calls).toHaveLength(0);
+  await conn.onMessage(JSON.stringify({ ...request, target: { spaceId: "s", threadId: "t" } }));
+  expect(sent.at(-1)).toMatchObject({ type: "error", code: "forbidden" });
+  expect(calls).toHaveLength(0);
+  await conn.onMessage(JSON.stringify(request));
+  expect(calls).toMatchObject([{ ...request, userId: "user:2" }]);
+  expect(sent.at(-1)).toEqual({ type: "conversations.result", requestId: "id" });
+  await conn.dispose();
 });

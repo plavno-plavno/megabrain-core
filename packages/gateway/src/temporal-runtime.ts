@@ -45,7 +45,19 @@ export class TemporalRuntime implements RuntimePort {
     }
   }
 
-  async sendUserMessage(tenant: string, userId: string, msg: { clientMessageId: string; text: string; attachments?: string[]; deviceId?: string }): Promise<boolean> {
+  async interact(tenant: string, req: import("@megabrain/contracts").Interaction): Promise<import("@megabrain/contracts").ActionResult> {
+    const id =
+      "spaceId" in req.target ? spaceThreadWorkflowId(tenant, req.target.spaceId, req.target.threadId) : harnessWorkflowId(tenant, req.userId);
+    return this.client.workflow
+      .getHandle(id)
+      .executeUpdate("messageAction", { args: [req], updateId: "message:" + req.userId + ":" + req.requestId });
+  }
+
+  async sendUserMessage(
+    tenant: string,
+    userId: string,
+    msg: { clientMessageId: string; text: string; attachments?: string[]; deviceId?: string },
+  ): Promise<boolean> {
     try {
       await this.client.workflow.getHandle(harnessWorkflowId(tenant, userId)).signal(userMessageSignal, msg);
       return true;
@@ -87,7 +99,9 @@ export class TemporalRuntime implements RuntimePort {
       // Handover writes the conversation to storage: wait longer than for an approval decision.
       return await this.client.connection.withDeadline(Date.now() + this.updateTimeoutMs * 3, () =>
         action.kind === "switch"
-          ? handle.executeUpdate(switchConversationUpdate, { args: [{ userId, ...(action.conversationId ? { conversationId: action.conversationId } : {}) }] })
+          ? handle.executeUpdate(switchConversationUpdate, {
+              args: [{ userId, ...(action.conversationId ? { conversationId: action.conversationId } : {}) }],
+            })
           : handle.executeUpdate(readConversationUpdate, { args: [{ userId, conversationId: action.conversationId }] }),
       );
     } catch (e) {

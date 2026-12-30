@@ -21,8 +21,10 @@ import {
   proxyActivities,
   setHandler,
   upsertSearchAttributes,
+  uuid4,
   workflowInfo,
 } from "@temporalio/workflow";
+import { messageAction, quote, quotedText, version } from "../interactions.js";
 import { defineSearchAttributeKey, SearchAttributeType } from "@temporalio/common";
 import { withAttachments, type AuthorAttribution, type QuotaExceededDetail, type ShownMessage } from "@megabrain/contracts";
 import type { ThreadDecision, ThreadReview } from "@megabrain/contracts";
@@ -33,6 +35,7 @@ import type { StreamPublish } from "../agent/types.js";
 import type { SummarizeThreadInput, ThreadSummaryMessagePayload } from "../context/summarize-thread-workflow.js";
 
 export interface ThreadMessageInput {
+  readonly replyTo?: import("@megabrain/contracts").Quote;
   readonly clientMessageId: string;
   readonly userId: string;
   readonly userName: string;
@@ -242,7 +245,7 @@ function formatThreadPrompt(history: readonly ShownMessage[], latest: ThreadMess
     const files = m.attachments?.length ? ` [вложения: ${m.attachments.join(", ")}]` : "";
     return `[${who}]: ${m.text}${files}`;
   });
-  const current = withAttachments(latest.text, latest.attachments);
+  const current = withAttachments(quotedText(latest.text, latest.replyTo), latest.attachments);
   if (contextLines.length === 0) return current;
   const latestLabel = !isRawUserRef(latest.userName, latest.userId)
     ? latest.userName
@@ -267,7 +270,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
   const c = input.carried;
 
   let currentTitle=c?.title??input.title;
-  let messages: ShownMessage[] = c?.messages ? [...c.messages] : [];
+  let messages: (ShownMessage & { versions?: import("@megabrain/contracts").Revision[] })[] = c?.messages ? [...c.messages] : [];
   let updatedAt = c?.updatedAt ?? new Date(Date.now()).toISOString();
   const seenMessageIds = new Set(c?.seenMessageIds ?? []);
   const activeRuns = new Map<string, ActiveSpaceRun>((c?.activeRuns ?? []).map((r) => [r.runId, { ...r }]));
@@ -341,6 +344,57 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
     return true;
   });
 
+  setHandler(messageAction, async (req) => {
+    const a = req.action;
+    if (!("spaceId" in req.target) || req.target.spaceId !== input.spaceId || req.target.threadId !== input.threadId || archived || cancelled)
+      return { error: "forbidden" } as const;
+    if (!ready || closing) return { error: "busy" } as const;
+    const at = messages.findIndex((m) => m.id === a.messageId);
+    const row = messages[at];
+    if (!row) return { error: "not_found" } as const;
+    if (a.op === "history") return { history: [...(row.versions ?? []), version(row)] };
+    if ((row.revision ?? 1) !== a.revision) return { error: "conflict" } as const;
+    if (a.op === "reply") {
+      const clientMessageId = "m-" + uuid4();
+      const mentions = new Set(a.mentions);
+      if (row.author?.kind === "user" && row.author.id !== req.userId) mentions.add(row.author.id);
+      enqueueMessage({
+        clientMessageId,
+        userId: req.userId,
+        userName: req.userName,
+        text: a.text,
+        replyTo: quote(row),
+        ...(a.attachments ? { attachments: a.attachments } : {}),
+        mentions: [...mentions],
+      });
+      return {};
+    }
+    if (a.op !== "edit" || row.role !== "user" || row.author?.kind !== "user" || row.author.id !== req.userId) return { error: "forbidden" } as const;
+    const editedAt = new Date(Date.now()).toISOString();
+    const change = { text: a.text, revision: a.revision + 1, editedAt };
+    messages[at] = { ...row, ...change, versions: [...(row.versions ?? []), version(row)] };
+    updatedAt = editedAt;
+    await activities.publishStream({
+      streamKey: workflowId,
+      events: [
+        {
+          type: "thread.message",
+          messageId: row.id,
+          author: row.author,
+          spaceId: input.spaceId,
+          threadId: input.threadId,
+          seq: row.seq ?? at + 1,
+          ...change,
+          ...(row.attachments ? { attachments: row.attachments } : {}),
+          ...(row.ts ? { ts: row.ts } : {}),
+          ...(row.replyTo ? { replyTo: row.replyTo } : {}),
+        },
+      ],
+      threadMeta: { tenant: input.tenant, title: currentTitle },
+    });
+    return {};
+  });
+
   setHandler(threadSnapshotQuery, (): SpaceThreadSnapshot => ({
     ready,
     archived,
@@ -349,7 +403,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
     title: currentTitle,
     updatedAt,
     messageCount: messages.length,
-    messages,
+    messages: messages.map(({ versions, ...m }) => m),
     activeRuns: [...activeRuns.values()],
   }));
 
@@ -485,6 +539,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
       const shown: ShownMessage = {
         role: "user",
         id: msg.clientMessageId,
+        ...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
         text: msg.text,
         ...(msg.attachments?.length ? { attachments: [...msg.attachments] } : {}),
         spaceId: input.spaceId,
@@ -501,6 +556,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
           {
             type: "thread.message",
             messageId: msg.clientMessageId,
+            ...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
             spaceId: input.spaceId,
             threadId: input.threadId,
             author,

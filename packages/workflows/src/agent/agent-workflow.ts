@@ -22,6 +22,7 @@ import {
   workflowInfo,
   type ActivityOptions,
 } from "@temporalio/workflow";
+import { messageAction, quote, modelHistory, version, branch } from "../interactions.js";
 import { defineSearchAttributeKey, SearchAttributeType } from "@temporalio/common";
 import type { AgentEvent, ContextSearchHit, QuotaExceededDetail, QuotaTokenBudget, StreamEventDraft } from "@megabrain/contracts";
 import type { ReportUsageRequest, ReportUsageResponse } from "@megabrain/contracts/cortex";
@@ -444,6 +445,96 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     updatedAt: new Date(conversationUpdatedMs).toISOString(),
     ...(items?.length ? { messages: items } : {}),
   });
+  setHandler(messageAction, async (req) => {
+    const a = req.action;
+    if (
+      !isHarness ||
+      input.spaceId ||
+      input.userId !== req.userId ||
+      !("conversationId" in req.target) ||
+      req.target.conversationId !== conversationId
+    )
+      return { error: "forbidden" } as const;
+    if (!ready || switching || turn || queue.length || pending.size || taskResults.length || cancelled) return { error: "busy" } as const;
+    const at = messages.findIndex((m, i) => (m.messageId ?? String(i)) === a.messageId);
+    const row = messages[at];
+    if (!row) return { error: "not_found" } as const;
+    const shown = toShownMessages([{ ...row, messageId: a.messageId }])[0];
+    if (!shown) return { error: "not_found" } as const;
+    if (a.op === "history") return { history: [...(row.versions ?? []), version(shown)] };
+    if ((shown.revision ?? 1) !== a.revision) return { error: "conflict" } as const;
+    if (a.op !== "reply" && row.role !== "user") return { error: "forbidden" } as const;
+    switching = true;
+    try {
+      const now = new Date(Date.now()).toISOString();
+      const enqueue = (text: string, extra: Partial<QueuedMessage>) => {
+        const clientMessageId = "m-" + uuid4();
+        seenMessageIds.add(clientMessageId);
+        queue.push({ clientMessageId, text, ...extra, ...(req.deviceId ? { deviceId: req.deviceId } : {}) });
+        lastUserActivityMs = Date.now();
+      };
+      if (a.op === "reply") {
+        enqueue(a.text, { meta: { replyTo: quote(shown) }, ...(a.attachments ? { attachments: a.attachments } : {}) });
+      } else if (a.op === "edit" && row.role === "user") {
+        messages[at] = {
+          ...row,
+          versions: [...(row.versions ?? []), version(shown)],
+          content: withAttachments(a.text, shown.attachments),
+          meta: { ...row.meta, editedAt: now, revision: a.revision + 1 },
+        };
+        conversationUpdatedMs = Date.now();
+        await publish(
+          [{ type: "conversation.switched", conversationId }],
+          personalMetaFor([
+            {
+              role: "user",
+              messageId: a.messageId,
+              seq: shownSeqAt(messages, at),
+              text: a.text,
+              ts: now,
+              ...(shown.attachments ? { attachments: shown.attachments } : {}),
+            },
+          ]),
+        );
+      } else if (a.op === "fork" || a.op === "select") {
+        const next = await branch(
+          messages,
+          at,
+          a.op === "select" ? a.index : undefined,
+          (suffix) => run.storeTranscript({ runId: input.runId + "/variants/" + uuid4(), messages: suffix }),
+          (ref) => run.loadTranscript({ ref }),
+        );
+        if (!next) return { error: "conflict" } as const;
+        const removed = messages.slice(at).map((m, i) => m.messageId ?? String(at + i));
+        messages = next.messages;
+        conversationUpdatedMs = Date.now();
+        if (a.op === "fork")
+          enqueue(a.text, {
+            siblings: next.siblings,
+            meta: { variant: next.variant, ...(shown.replyTo ? { replyTo: shown.replyTo } : {}) },
+            ...(shown.attachments ? { attachments: shown.attachments } : {}),
+          });
+        const docs = messages
+          .slice(at)
+          .flatMap((m, i) =>
+            toShownMessages([{ ...m, messageId: m.messageId ?? String(at + i) }]).map((x) => ({
+              role: x.role,
+              messageId: x.id,
+              seq: shownSeqAt(messages, at + i),
+              text: x.text,
+              ts: now,
+              ...(x.attachments ? { attachments: x.attachments } : {}),
+            })),
+          );
+        await publish(a.op === "select" ? [{ type: "conversation.switched", conversationId }] : [], { ...personalMetaFor(docs), removed });
+      }
+      conversationUpdatedMs = Date.now();
+      return {};
+    } finally {
+      switching = false;
+    }
+  });
+
   const emitTurnCompleted = (t: TurnState): void => {
     const start = t.usageStart ?? ZERO;
     emit({
@@ -496,7 +587,16 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         break;
       }
       const next = queue.shift() as QueuedMessage;
-      const userIdx = messages.push({ role: "user", content: withAttachments(next.text, next.attachments) }) - 1;
+      const persistent = isHarness && !input.spaceId && patched("message-interactions-v1");
+      const mid = persistent ? (/^m-[a-f0-9-]{36}$/.test(next.clientMessageId) ? next.clientMessageId : "m-" + uuid4()) : undefined;
+      const userIdx =
+        messages.push({
+          role: "user",
+          ...(mid ? { messageId: mid } : {}),
+          ...(next.meta ? { meta: next.meta } : {}),
+          ...(next.siblings ? { siblings: next.siblings } : {}),
+          content: withAttachments(next.text, next.attachments),
+        }) - 1;
       turn = { steps: 0, tokens: 0, activeMs: 0, responseSeq: messages.length, localRead: false, calls: [], usageStart: usage };
       currentDevice = next.deviceId;
       if (isHarness && patched(SEARCH_INDEX_PATCH)) {
@@ -504,7 +604,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         const meta = personalMetaFor([
           {
             role: "user",
-            messageId: String(userIdx),
+            messageId: mid ?? String(userIdx),
             seq: shownSeqAt(messages, userIdx),
             text: next.text,
             ...(next.attachments?.length ? { attachments: [...next.attachments] } : {}),
@@ -518,6 +618,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         }
       }
     }
+    if (messages[turn.responseSeq - 1]?.meta && turn.steps === 0) await publish([{ type: "conversation.switched", conversationId }]);
     setStatus("running");
     if (onceSessionExpired(input.kind, lastUserActivityMs, Date.now())) onceApproved = new Set();
     const shouldRefreshQuota = isHarness && patched(TOKEN_QUOTAS_PATCH) && (quotaState !== undefined || quotaBlocked);
@@ -608,16 +709,31 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     }
     if (outcome.kind === "limit") {
       const limitIdx = messages.length;
+      const responseId =
+        interruptedId ??
+        (isHarness && patched("message-interactions-v1") ? workflowId.slice(0, 140) + "#limit-" + uuid4() : `${workflowId}#${messages.length}`);
       const limitSeq = shownSeqAt([...messages, { role: "assistant", content: outcome.message }], limitIdx);
       const limitTs = new Date(Date.now()).toISOString();
       if (isHarness) {
         conversationUpdatedMs = Date.now();
         await publish(
-          [{ type: "assistant.message", responseId: interruptedId ?? `${workflowId}#${messages.length}`, text: outcome.message }],
-          personalMetaFor([{ role: "assistant", messageId: String(limitIdx), seq: limitSeq, text: outcome.message, ts: limitTs }]),
+          [{ type: "assistant.message", responseId, text: outcome.message }],
+          personalMetaFor([
+            {
+              role: "assistant",
+              messageId: patched("message-interactions-v1") ? responseId : String(limitIdx),
+              seq: limitSeq,
+              text: outcome.message,
+              ts: limitTs,
+            },
+          ]),
         );
       }
-      messages.push({ role: "assistant", content: outcome.message });
+      messages.push({
+        role: "assistant",
+        content: outcome.message,
+        ...(isHarness && patched("message-interactions-v1") ? { messageId: responseId } : {}),
+      });
       if (!isHarness) {
         finalStatus = outcome.status;
         break;
@@ -705,7 +821,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     if (!patched(TOKEN_QUOTAS_PATCH)) return undefined;
     const res = await run.reportRunUsage({
       runId: input.runId,
-      stepId,
+      stepId: turn && messages.some((m) => m.meta?.variant) ? (messages[turn.responseSeq - 1]?.messageId ?? "original") + ":" + stepId : stepId,
       model: modelRef(),
       inputTokens: stepUsage.inputTokens,
       cachedInputTokens: stepUsage.cachedInputTokens ?? 0,
@@ -893,8 +1009,11 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       if (planning && limits().maxSteps < 2) {
         return { kind: "limit", status: "limit_exceeded", message: "Для распределения задач и сводки оркестратору нужны два шага." };
       }
-      const responseId = t.recoveringResponseId ?? `${workflowId}#${t.responseSeq}.${t.steps}`;
-      const contextual = t.ambientSnippets ? withTransientContext(messages, t.ambientSnippets) : messages;
+      const turnId = messages[t.responseSeq - 1]?.messageId;
+      const responseId =
+        t.recoveringResponseId ?? (turnId ? workflowId.slice(0, 140) + "#" + turnId + "-" + t.steps : `${workflowId}#${t.responseSeq}.${t.steps}`);
+      const visible = isHarness ? modelHistory(messages) : messages;
+      const contextual = t.ambientSnippets ? withTransientContext(visible, t.ambientSnippets) : visible;
       const continuation: ChatMessageData[] = t.recoveryHint
         ? [...(t.partialText ? [{ role: "assistant" as const, content: t.partialText }] : []), { role: "user", content: t.recoveryHint }]
         : [];
@@ -1025,6 +1144,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
           messages.push({
             role: "assistant",
             content: cited.text,
+            ...(turnId ? { messageId: responseId } : {}),
             ...(cited.citations.length ? { citations: cited.citations } : {}),
           }) - 1;
         // Farm agent response is not written to the conversation; the user receives the outcome via task.update and harness.
@@ -1033,7 +1153,15 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
           conversationUpdatedMs = Date.now();
           const ts = new Date(conversationUpdatedMs).toISOString();
           const items: PersonalSearchMessageMeta[] = cited.text
-            ? [{ role: "assistant", messageId: String(assistantIdx), seq: shownSeqAt(messages, assistantIdx), text: cited.text, ts }]
+            ? [
+                {
+                  role: "assistant",
+                  messageId: turnId ? responseId : String(assistantIdx),
+                  seq: shownSeqAt(messages, assistantIdx),
+                  text: cited.text,
+                  ts,
+                },
+              ]
             : [];
           await publish(
             [
@@ -1511,8 +1639,9 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     for (const r of results) {
       const verdict = r.status === "completed" ? "завершена" : r.status === "cancelled" ? "отменена" : "завершилась с ошибкой";
       const text = `Задача «${r.title}» (${r.agentId}) ${verdict}.${r.text ? `\n\n${r.text}` : ""}`;
-      const idx = messages.push({ role: "assistant", content: text }) - 1;
-      personalItems.push({ role: "assistant", messageId: String(idx), seq: shownSeqAt(messages, idx), text, ts });
+      const resultId = `${workflowId}#task:${r.taskId}`;
+      const idx = messages.push({ role: "assistant", content: text, ...(patched("message-interactions-v1") ? { messageId: resultId } : {}) }) - 1;
+      personalItems.push({ role: "assistant", messageId: messages[idx]?.messageId ?? String(idx), seq: shownSeqAt(messages, idx), text, ts });
       events.push({ type: "assistant.message", responseId: `${workflowId}#task:${r.taskId}`, text });
     }
     await publish(events, isHarness ? personalMetaFor(personalItems) : undefined);

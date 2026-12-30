@@ -11,8 +11,13 @@ import type {
 
 /** Everything the gateway does with the execution runtime (Temporal) behind a single interface — for serverless tests. */
 export interface RuntimePort {
+  interact?(tenant: string, request: import("@megabrain/contracts").Interaction): Promise<import("@megabrain/contracts").ActionResult>;
   /** Sends a turn to the user's harness `harness/{tenant}/{user}`; `false` if harness is not found. */
-  sendUserMessage(tenant: string, userId: string, msg: { clientMessageId: string; text: string; attachments?: string[]; deviceId?: string }): Promise<boolean>;
+  sendUserMessage(
+    tenant: string,
+    userId: string,
+    msg: { clientMessageId: string; text: string; attachments?: string[]; deviceId?: string },
+  ): Promise<boolean>;
   /** Sends a turn to a shared space thread `thread/{tenant}/{spaceId}/{threadId}`; `false` if thread is not found. */
   sendSpaceMessage(tenant: string, spaceId: string, threadId: string, msg: ThreadMessageInput): Promise<boolean>;
   /** Sends an approval decision to the workflow identified in the request ID. */
@@ -39,7 +44,11 @@ export interface RuntimePort {
    * User harness conversations: switch (or create new if `conversationId` is omitted) or read transcript.
    * Throws `ConversationError` with a protocol error code on failure.
    */
-  conversation(tenant: string, userId: string, action: { kind: "switch"; conversationId?: string } | { kind: "read"; conversationId: string }): Promise<ConversationResult>;
+  conversation(
+    tenant: string,
+    userId: string,
+    action: { kind: "switch"; conversationId?: string } | { kind: "read"; conversationId: string },
+  ): Promise<ConversationResult>;
   /** Completes the bridge activity with the device result; `gone` if the activity has already completed or expired. */
   completeDeviceCall(workflowId: string, activityId: string, result: unknown): Promise<"ok" | "gone">;
 }

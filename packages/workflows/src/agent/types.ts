@@ -44,10 +44,21 @@ export interface ToolCallData {
   readonly input: unknown;
 }
 
-export type ChatMessageData =
+export type ChatMessageData = {
+  readonly messageId?: string;
+  readonly meta?: import("@megabrain/contracts").MessageMeta;
+  readonly versions?: import("@megabrain/contracts").Revision[];
+  readonly siblings?: string[];
+} & (
   | { readonly role: "user"; readonly content: string }
-  | { readonly role: "assistant"; readonly content: string; readonly toolCalls?: readonly ToolCallData[]; readonly citations?: readonly CitationRef[] }
-  | { readonly role: "tool"; readonly toolCallId: string; readonly tool: string; readonly output: unknown; readonly isError?: boolean };
+  | {
+      readonly role: "assistant";
+      readonly content: string;
+      readonly toolCalls?: readonly ToolCallData[];
+      readonly citations?: readonly CitationRef[];
+    }
+  | { readonly role: "tool"; readonly toolCallId: string; readonly tool: string; readonly output: unknown; readonly isError?: boolean }
+);
 
 export interface UsageData {
   readonly inputTokens: number;
@@ -122,6 +133,8 @@ export interface TurnState {
 }
 
 export interface QueuedMessage {
+  readonly meta?: import("@megabrain/contracts").MessageMeta;
+  readonly siblings?: string[];
   readonly clientMessageId: string;
   readonly text: string;
   /** Owner's Space files attached to the utterance. */
@@ -227,6 +240,7 @@ export interface PersonalSearchMessageMeta {
 }
 
 export interface PersonalPublishMeta {
+  readonly removed?: readonly string[];
   readonly tenant: string;
   readonly userId: string;
   readonly conversationId: string;

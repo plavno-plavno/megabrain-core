@@ -35,7 +35,10 @@ describe("bounded recovery and effect checks", () => {
       await h.signal(userMessageSignal, { clientMessageId: "1", text: "Report" });
       await vi.waitFor(() => expect(env.published.some(e => e.type === "assistant.message")).toBe(true), { timeout: 12000 });
       const snap = await h.query(snapshotQuery);
-      expect(snap.messages).toEqual([{ role: "user", content: "Report" }, { role: "assistant", content: "Part one. Part two." }]);
+      expect(snap.messages).toEqual([
+        { role: "user", messageId: expect.stringMatching(/^m-/), content: "Report" },
+        { role: "assistant", messageId: expect.stringMatching(/^continuation#/), content: "Part one. Part two." },
+      ]);
       expect(env.usageReports).toHaveLength(3);
       expect(env.modelCalls[1]!.request.tools).toEqual([]);
       expect(new Set(env.modelCalls.map(c => c.stream?.responseId)).size).toBe(1);

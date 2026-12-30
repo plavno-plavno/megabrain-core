@@ -1,3 +1,4 @@
+import { MessageAction, InteractionResult, messageMeta, type MessageMeta } from "./interactions.js";
 /**
  * Client↔gateway protocol (`client-gateway` spec, concept 4.2).
  *
@@ -502,6 +503,7 @@ export const ClientMessage = z.union([
   FilesDownload,
   FilesWrite,
   FilesDelete,
+  MessageAction,
   ConversationsList,
   ConversationsRead,
   ConversationsSwitch,
@@ -546,6 +548,7 @@ export const CLIENT_MESSAGE_TYPES = [
   "files.download",
   "files.write",
   "files.delete",
+  "conversations.action",
   "conversations.list",
   "conversations.read",
   "conversations.switch",
@@ -617,6 +620,7 @@ export const AssistantMessage = z.object({
 });
 
 export const ThreadMessage = z.object({
+  ...messageMeta,
   type: z.literal("thread.message"),
   ...streamed,
   messageId: id,
@@ -786,6 +790,7 @@ export const QuotaExceeded = z.object({
 
 /** Dialog or thread message formatted for display. */
 export const ShownMessage = z.object({
+  ...messageMeta,
   role: z.enum(["user", "assistant"]),
   id: id,
   text: text,
@@ -1137,6 +1142,7 @@ export const ServerMessage = z.discriminatedUnion("type", [
   ConversationSwitched,
   ConversationsListing,
   ConversationsTranscript,
+  InteractionResult,
   ConversationsSwitched,
   ThreadsListing,
   ThreadCreated,
@@ -1280,15 +1286,25 @@ export function splitAttachments(content: string): { text: string; attachments?:
 }
 
 /** Dialog messages for display: user text without the attachments block and non-empty assistant replies, at most the last 1000. */
-export function toShownMessages(messages: readonly { role: string; content?: unknown; citations?: readonly CitationRef[] }[]): ShownMessage[] {
+export function toShownMessages(
+  messages: readonly { messageId?: string; meta?: MessageMeta; role: string; content?: unknown; citations?: readonly CitationRef[] }[],
+): ShownMessage[] {
   const out = messages.flatMap((m, i): ShownMessage[] => {
     if (typeof m.content !== "string") return [];
     if (m.role === "user") {
       const { text, attachments } = splitAttachments(m.content);
-      return [{ role: "user", id: `${i}`, text, ...(attachments ? { attachments } : {}) }];
+      return [{ role: "user", id: m.messageId ?? String(i), ...m.meta, text, ...(attachments ? { attachments } : {}) }];
     }
     return m.role === "assistant" && m.content
-      ? [{ role: "assistant", id: `${i}`, text: m.content, ...(m.citations?.length ? { citations: [...m.citations] } : {}) }]
+      ? [
+          {
+            role: "assistant",
+            id: m.messageId ?? String(i),
+            ...m.meta,
+            text: m.content,
+            ...(m.citations?.length ? { citations: [...m.citations] } : {}),
+          },
+        ]
       : [];
   });
   return out.slice(-1000);
@@ -1315,6 +1331,7 @@ const CLIENT_SCHEMAS: Record<ClientMessageType, z.ZodType<ClientMessage>> = {
   "files.download": FilesDownload,
   "files.write": FilesWrite,
   "files.delete": FilesDelete,
+  "conversations.action": MessageAction,
   "conversations.list": ConversationsList,
   "conversations.read": ConversationsRead,
   "conversations.switch": ConversationsSwitch,

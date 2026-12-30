@@ -653,3 +653,34 @@ it("workspace thread changes check titles, deduplicate posts, and archive",async
   expect(await h.result()).toMatchObject({archived:true});
  }finally{await t.teardown()}
 },60000);
+
+it("thread replies notify the author, edits require authorship and preserve quoted text", async () => {
+  const t = await createThreadEnv();
+  try {
+    const target = { spaceId: "spc_r", threadId: "thr_r" };
+    const h = await t.env.client.workflow.start("spaceThreadWorkflow", {
+      workflowId: spaceThreadWorkflowId("acme", target.spaceId, target.threadId),
+      taskQueue: t.taskQueue,
+      args: [{ tenant: "acme", ...target, title: "Chat", createdBy: "user:1" }],
+    });
+    const req = (userId: string, op: string) =>
+      h.executeUpdate("messageAction", {
+        args: [{ userId, userName: "B", target, action: { op, messageId: "src", revision: 1, text: "corrected" } }],
+      });
+    await h.executeUpdate("workspaceThreadAction", {
+      args: [{ expectedTitle: "Chat", op: "post", message: { clientMessageId: "src", userId: "user:1", userName: "A", text: "hello" } }],
+    });
+    expect(await req("user:2", "edit")).toEqual({ error: "forbidden" });
+    expect(await req("user:2", "reply")).toEqual({});
+    expect(await req("user:1", "edit")).toEqual({});
+    expect(await req("user:1", "edit")).toEqual({ error: "conflict" });
+    const snap = await h.query(threadSnapshotQuery);
+    expect(snap.messages[0]).toMatchObject({ revision: 2, text: "corrected" });
+    expect(snap.messages[0]).not.toHaveProperty("versions");
+    expect(snap.messages[1]?.replyTo).toMatchObject({ revision: 1, text: "hello", author: "A" });
+    expect(t.published.some((x) => x.threadMeta?.mentionedUserIds?.includes("user:1"))).toBe(true);
+    await h.terminate();
+  } finally {
+    await t.teardown();
+  }
+}, 60000);
