@@ -48,6 +48,7 @@ export interface ProcessConfig {
   readonly deepseek?: { readonly apiKey: string; readonly baseUrl?: string };
   readonly egressProxy?: string;
   readonly mcpConnections: readonly string[];
+  readonly taskSources?: string;
   readonly spaceUrl?: string;
   readonly spaceDbUrl?: string;
   readonly contextDbUrl?: string;
@@ -122,6 +123,7 @@ export function loadProcessConfig(env: NodeJS.ProcessEnv = process.env): Process
     ...(env.DEEPSEEK_API_KEY ? { deepseek: { apiKey: env.DEEPSEEK_API_KEY, ...(env.DEEPSEEK_BASE_URL ? { baseUrl: env.DEEPSEEK_BASE_URL } : {}) } } : {}),
     ...(env.MB_EGRESS_PROXY ? { egressProxy: env.MB_EGRESS_PROXY } : {}),
     mcpConnections: list(env.MB_MCP_CONNECTIONS),
+    ...(env.MB_TASK_SOURCES ? { taskSources: env.MB_TASK_SOURCES } : {}),
     ...(env.MB_SPACE_URL ? { spaceUrl: env.MB_SPACE_URL } : {}),
     ...(env.MB_SPACE_DB ? { spaceDbUrl: env.MB_SPACE_DB } : {}),
     ...(env.MB_CONTEXT_DB ? { contextDbUrl: env.MB_CONTEXT_DB } : {}),

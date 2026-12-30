@@ -11,3 +11,4 @@ export * from "./run/index.js";
 export * from "./watch/index.js";
 export * from "./notify/index.js";
 export * from "./context/index.js";
+export * from "./recurring.js";

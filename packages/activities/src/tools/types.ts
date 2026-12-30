@@ -16,6 +16,7 @@ export interface ToolCallContext {
   /** Shared Space and thread context when invoked inside a collaborative Space. */
   readonly spaceId?: string;
   readonly threadId?: string;
+  readonly conversationId?: string;
   /** Parent conversation/thread stream key for publishing durable progress events (e.g. `page.progress`). */
   readonly streamKey?: string;
   /** Verified `mcp:<id>` connection IDs granted to this run (derived from capability token tools). */
@@ -58,6 +59,7 @@ export interface ExecuteToolInput {
   readonly deviceId?: string;
   readonly spaceId?: string;
   readonly threadId?: string;
+  readonly conversationId?: string;
   readonly streamKey?: string;
 }
 

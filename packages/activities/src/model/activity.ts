@@ -1,3 +1,5 @@
+import { fileContext } from "./file-context.js";
+import {clarifySpaceSummary,prepareTaskPlanning,resolveTaskTimes} from "./task-planning.js";
 import { ApplicationFailure, Context } from "@temporalio/activity";
 import type { HarnessEngine, HarnessEngines } from "@megabrain/contracts/cortex";
 import type { AuthorAttribution } from "@megabrain/contracts";
@@ -83,15 +85,44 @@ export function createModelActivities(deps: ModelActivityDeps) {
               }
             : {}),
         };
+        const projected = input.agentId === "harness" ? fileContext(input.request) : input.request;
         // Only visible orchestrator turns. Planning, evaluations and silent runs keep their own prompts.
-        const request = input.agentId === "harness" && stream && !input.request.responseSchema
-          ? withOrchestratorVoice(input.request, stream.meta?.spaceId ? "shared" : "private")
-          : input.request;
-        if (engine === "deepseek") {
-          const { deepseekStep } = await import("./deepseek-harness.js");
-          return { ...await deepseekStep(deps.port, request, hooks), engine };
+        const voiced = input.agentId === "harness" && stream && !input.request.responseSchema
+          ? withOrchestratorVoice(projected, stream.meta?.spaceId ? "shared" : "private")
+          : projected;
+        const now = Date.now();
+        const request = stream ? prepareTaskPlanning(voiced, now) : voiced;
+        const clarification = stream && clarifySpaceSummary(request);
+        if (stream && clarification) {
+          await deps.sink?.delta(stream.key, stream.responseId, clarification, stream.meta);
+          return { text: clarification, finishReason: "stop", toolCalls: [],
+            usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 }, ...(engine ? {engine} : {}) };
         }
-        const response = await deps.port.call(request, hooks);
+        const output = engine === "deepseek"
+          ? await (await import("./deepseek-harness.js")).deepseekStep(deps.port, request, hooks)
+          : await deps.port.call(request, hooks);
+        // A punctuation-only stop before any action is not a confirmation. Never retry a tool.
+        const lastMessage = request.messages.at(-1);
+        if (stream && request !== voiced && lastMessage?.role === "user" && output.finishReason === "stop"
+          && !output.toolCalls.length && /^[\s.?!…]*$/u.test(output.text)) {
+          const text = /[а-яё]/iu.test(lastMessage.content)
+            ? "Не удалось обработать запрос. Поручения остались без изменений. Повторите запрос."
+            : "I couldn't process the request. No tasks were changed. Please try again.";
+          if (deps.sink) {
+            await deps.sink.flush?.(stream.key, stream.responseId);
+            await deps.sink.reset(stream.key, stream.responseId, stream.meta);
+            await deps.sink.delta(stream.key, stream.responseId, text, stream.meta);
+          }
+          return { ...output, text, ...(engine ? { engine } : {}) };
+        }
+        const response = (stream || input.agentId) && request.tools.some((t) => t.key === "create_task")
+          ? resolveTaskTimes(output, now, request)
+          : output;
+        if (stream && deps.sink && response.text !== output.text) {
+          await deps.sink.flush?.(stream.key, stream.responseId);
+          await deps.sink.reset(stream.key, stream.responseId, stream.meta);
+          await deps.sink.delta(stream.key, stream.responseId, response.text, stream.meta);
+        }
         return engine ? { ...response, engine } : response;
       } catch (e) {
         if (e instanceof ModelError) {

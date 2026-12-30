@@ -4,6 +4,7 @@
  */
 import {
   ContextAnchor,
+  ContextReadRequest,
   ContextMemberInput,
   ContextModality,
   ContextShareMode,
@@ -30,6 +31,7 @@ const ContextSearchArgs = z.object({
 });
 
 const ContextReadArgs = z.object({
+  file: ContextReadRequest.shape.file,
   sourceId: z.string().min(1).max(1024),
   scope: z.string().min(1).max(256).optional(),
   versionId: z.string().min(1).max(200).optional(),
@@ -94,12 +96,12 @@ export function contextTools(space: SpaceClient): ToolHandler[] {
         if (!parsed.success) throw new ToolError("invalid_input", "expected { sourceId, scope?, versionId?, anchor?, expandSiblings?, maxChars? }");
         const res = await space.call<ContextReadResponse>(ctx.runId, "POST", "/v1/context/read", {
           ...parsed.data,
+          maxChars: Math.min(parsed.data.maxChars ?? 4000, 8000),
           ...(ctx.threadId ? { threadId: ctx.threadId } : {}),
         });
-        return {
-          ...res,
-          untrusted: true as const,
-        };
+        // Space also serves rich clients. Sending duplicate block bodies defeats maxChars.
+        const { blocks, ...fragment } = res;
+        return { ...fragment, ...(blocks?.length ? { blockCount: blocks.length } : {}), untrusted: true as const };
       },
     },
     {
