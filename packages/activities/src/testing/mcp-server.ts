@@ -16,7 +16,7 @@ export interface TestMcpServer {
  * Test "ERP" MCP server (streamable HTTP, stateless): `stock.get` returns stock balance, `po.create` responds
  * with an error echoing the authorization header — mimicking a poorly written external system.
  */
-export async function startTestMcpServer(expectedSecret: string): Promise<TestMcpServer> {
+export async function startTestMcpServer(expectedSecret: string, configure?: (server: McpServer) => void): Promise<TestMcpServer> {
   const calls = new Map<string, number>();
   const operationKeys: unknown[] = [];
   const http: Server = createServer(async (req, res) => {
@@ -39,6 +39,7 @@ export async function startTestMcpServer(expectedSecret: string): Promise<TestMc
       calls.set("po.create", (calls.get("po.create") ?? 0) + 1);
       return { isError: true, content: [{ type: "text", text: `upstream rejected request with header ${auth}` }] };
     });
+    configure?.(mcp);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     res.on("close", () => {
       void transport.close();

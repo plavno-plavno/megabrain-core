@@ -12,6 +12,7 @@ import {
   CancellationScope,
   condition,
   defineQuery,
+  defineUpdate,
   defineSignal,
   getExternalWorkflowHandle,
   isCancellation,
@@ -300,6 +301,22 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
   });
 
   setHandler(wakeSignal, () => undefined);
+  const pendingPosts = new Set<string>();
+  let closing = false;
+  const post = defineUpdate<boolean, [TaskResult]>("postJobResult");
+  setHandler(post, async (result) => {
+    const id = result.taskId;
+    if (!ready || closing || archived || cancelled !== undefined || !/^job-result:[a-f0-9]{32}$/.test(id)
+        || result.status !== "completed" || !result.text || result.text.length > 4000) return false;
+    if (!pendingPosts.has(id)) {
+      if (messages.some(m => m.runId === id)) return true;
+      pendingPosts.add(id);
+      results.push(result);
+    }
+    // Ack only after the normal transcript and stream publication have completed.
+    await condition(() => !pendingPosts.has(id));
+    return true;
+  });
 
   setHandler(threadSnapshotQuery, (): SpaceThreadSnapshot => ({
     ready,
@@ -620,7 +637,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
       const r = results.shift() as TaskResult;
       const runInfo = activeRuns.get(r.taskId);
       activeRuns.delete(r.taskId);
-      if (!runInfo || r.status !== "completed") delete participation.pending;
+      if (!pendingPosts.has(r.taskId) && (!runInfo || r.status !== "completed")) delete participation.pending;
 
       const author: AuthorAttribution = {
         kind: "agent",
@@ -648,7 +665,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
           ts,
           seq,
         });
-        if (participation.pending) schedule(participation, messages, participation.pending.userId, Date.now());
+        if (!pendingPosts.has(r.taskId) && participation.pending) schedule(participation, messages, participation.pending.userId, Date.now());
         await activities.publishStream({
           streamKey: workflowId,
           events: [
@@ -671,6 +688,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
           },
         });
       }
+      pendingPosts.delete(r.taskId);
     }
 
     if (threadSummaryEnabled && nextSeq - lastSummarizedSeq >= THREAD_SUMMARY_IMMEDIATE_THRESHOLD) {
@@ -678,6 +696,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
     }
 
     if (cancelled !== undefined) {
+      if (pendingPosts.size) continue;
       archived = true;
       upsertSearchAttributes([{ key: SA_STATUS_KEY, value: "archived" }]);
       await CancellationScope.nonCancellable(async () => {
@@ -704,6 +723,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
     }
 
     if (queue.length === 0 && results.length === 0 && needsContinueAsNew()) {
+      closing = true;
       await condition(allHandlersFinished);
       const inline = sizeOf(messages) <= INLINE_TRANSCRIPT_BYTES;
       const transcriptRef = inline ? undefined : await activities.storeTranscript({ runId: `${input.spaceId}/${input.threadId}`, messages });

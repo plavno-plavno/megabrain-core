@@ -115,6 +115,27 @@ async function waitUntil(check: () => Promise<boolean>, timeoutMs = 10_000): Pro
 }
 
 describe("collaborative-spaces: SpaceThreadWorkflow", () => {
+  it("acknowledges a job once after publication, without invoking mentioned agents", async () => {
+    const test = await createThreadEnv();
+    try {
+      const handle = await test.env.client.workflow.start("spaceThreadWorkflow", {
+        workflowId: spaceThreadWorkflowId("acme", "spc_1", "thr_1"),
+        taskQueue: test.taskQueue,
+        args: [{tenant: "acme", spaceId: "spc_1", threadId: "thr_1", title: "Jobs", createdBy: "u1"}],
+      });
+      const taskId = "job-result:" + "a".repeat(32);
+      const post = () => handle.executeUpdate("postJobResult", {args: [{taskId, agentId:"analyst", title:"Report", status:"completed", text:"@sales summary"}]});
+      expect(await Promise.all([post(),post()])).toEqual([true,true]);
+      expect(test.published).toHaveLength(1);
+      expect(await post()).toBe(true);
+      expect((await handle.query(threadSnapshotQuery)).messages).toMatchObject([{runId:taskId, text:"@sales summary"}]);
+      expect(test.dispatchCalls).toHaveLength(0);
+      await handle.signal(cancelSignal, {reason:"done"});
+      await handle.result();
+    } finally {
+      await test.teardown();
+    }
+  }, 30000);
   it("сохраняет переписку коллег без LLM, дедуплицирует по clientMessageId и публикует thread.message", async () => {
     const testEnv = await createThreadEnv();
     try {

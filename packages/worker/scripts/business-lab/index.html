@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Meridian0 · Стенд поручений</title>
+    <link rel="stylesheet" href="/lab.css" />
+    <script src="/lab.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <div class="mark">M<span>0</span></div>
+      <b>Meridian0</b><span class="divider"></span>Стенд поручений<span id="health" role="status">Подключение</span>
+    </header>
+    <main>
+      <aside>
+        <h2>Сценарии <small id="count"></small></h2>
+        <div id="tabs">
+          <button data-mode="all" aria-pressed="true">Все</button><button data-mode="code">Код</button
+          ><button data-mode="hybrid">Гибрид</button>
+        </div>
+        <nav id="list" aria-label="Сценарии"></nav>
+      </aside>
+      <article>
+        <div class="eyebrow"><span id="caseId"></span><span id="mode"></span></div>
+        <div class="title">
+          <h1 id="title"></h1>
+          <button id="reset">Сбросить заказ</button>
+        </div>
+        <section class="prompt">
+          <div class="row">
+            <h3>1. Поручение для чата</h3>
+            <button id="copy">Скопировать</button>
+          </div>
+          <textarea id="ask" rows="3" maxlength="600" aria-label="Поручение"></textarea>
+          <div id="lab-actions">
+            <div class="row">
+              <small>Только данные выбранного демозаказа. Запрос расходует токены модели.</small><button id="plan">Составить план</button>
+            </div>
+            <div id="preview" aria-live="polite"></div>
+            <div id="run" aria-live="polite"></div>
+            <div id="feedback" role="status"></div>
+          </div>
+        </section>
+        <section>
+          <div class="row">
+            <h3>2. События заказа</h3>
+            <button id="play">▶ Запустить</button>
+          </div>
+          <div id="steps"></div>
+          <p id="expected"></p>
+          <small id="hint"></small>
+        </section>
+        <div class="row">
+          <h3>Данные систем</h3>
+          <button id="save" disabled>Сохранить изменения</button>
+        </div>
+        <div id="editor"></div>
+        <p id="status" role="status"></p>
+        <section class="history">
+          <h3>Журнал изменений</h3>
+          <div id="events"></div>
+        </section>
+      </article>
+    </main>
+  </body>
+</html>

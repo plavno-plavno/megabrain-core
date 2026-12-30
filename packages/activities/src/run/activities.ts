@@ -1,3 +1,4 @@
+import { taskGuidance } from "../model/task-planning.js";
 import type { SYSTEM_TOOLS, QuotaTokenBudget } from "@megabrain/contracts";
 import type { ReportUsageRequest, ReportUsageResponse } from "@megabrain/contracts/cortex";
 import { combineApproval, DOC_TOOL_KEYS, PAGE_CREATE_TOOL_KEY, PLATFORM_CONTEXT_TOOL_KEYS, specTools, type AgentSpec, type LocalToolName } from "@megabrain/contracts";
@@ -158,18 +159,25 @@ export function createRunActivities(deps: RunActivityDeps) {
     }
     throw e;
   }
-  async function systemTools(kind: RunKind, spec: AgentSpec): Promise<RunToolData[]> {
+  async function systemTools(kind: RunKind, spec: AgentSpec, inThread: boolean): Promise<RunToolData[]> {
     const out: RunToolData[] = [];
     const add = (key: (typeof SYSTEM_TOOLS)[number], approval: RunToolData["approval"] = "never", risk: RunToolData["risk"] = "read") =>
       out.push({ key, ...SYSTEM_DESCRIPTORS[key], approval, risk, source: "system" });
     if (spec.skills.length) add("skill.load");
     if (deps.imageAnalyze) add("image.analyze");
+    if ((kind === "harness" || inThread) && spec.capabilities.canCreateWatch) {
+      add("create_task", "always", "write");
+      add("list_task_sources");
+      if (!inThread) {
+        add("list_tasks");
+        add("control_task", "always", "write");
+      }
+    }
     if (kind === "harness") {
       add("list_agents");
       if (spec.capabilities.canRunAgents.length) add("run_agent", "never", "write");
       if (spec.capabilities.canCreateWatch) {
-        // A watch starts only after user confirmation (spec `watches`, "Creation with confirmation").
-        add("create_watch", "always", "write");
+        // Existing watches remain manageable. New monitoring uses create_task.
         add("list_watches");
         add("cancel_watch", "never", "write");
       }
@@ -285,8 +293,11 @@ export function createRunActivities(deps: RunActivityDeps) {
           });
         }
       }
-      tools.push(...(await systemTools(input.kind, spec)));
+      tools.push(...(await systemTools(input.kind, spec, inSpace)));
       let system = ctx.system;
+      if (tools.some((t) => t.key === "create_task")) {
+        system += taskGuidance(inSpace);
+      }
       if (autoPageCreate) {
         system +=
           "\nДля создания или доработки HTML-страницы используй page.create@1. При доработке существующего HTML укажи исходный путь в revise.artifactRef и правки в revise.instructions. Передай в brief исходные требования пользователя, включая данные, внешний вид и поведение. Сообщай о готовности только после получения пути artifact.path. При best_effort укажи оставшиеся замечания. При ошибке сообщи, что страница не опубликована, и объясни причину. Если есть resumeRunId, продолжи текущую страницу через page.create@1 с этим resumeRunId и исходным брифом, не начинай заново. После повторного отказа сохрани черновик до следующей просьбы пользователя. Не показывай служебные ID.";

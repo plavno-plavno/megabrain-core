@@ -186,6 +186,27 @@ describe("agent-workflow: Сбой вызова модели", () => {
 });
 
 describe("agent-workflow: Activity стрима и heartbeat", () => {
+  it("заменяет пустой ответ до первого действия и не повторяет запрос модели", async () => {
+    const fake = new FakeLanguageModel([{ text: ["."] }]);
+    const port = new AiSdkModelPort(() => fake);
+    const calls = vi.spyOn(port, "call");
+    const sink = { reset: vi.fn(async () => {}), delta: vi.fn(async () => {}) };
+    const env = new MockActivityEnvironment();
+    const result = await env.run(createModelActivities({ port, sink }).callModel, {
+      request: {
+        model: { provider: "fake", id: "x" },
+        messages: [{ role: "user", content: "Напомни через 15 минут" }],
+        tools: [{ key: "create_task", description: "задача", inputSchema: {} }],
+      },
+      stream: { key: "k", responseId: "r" },
+    });
+    expect(calls).toHaveBeenCalledTimes(1);
+    expect(result.text).toContain("без изменений");
+    expect(result.toolCalls).toHaveLength(0);
+    expect(sink.reset).toHaveBeenCalledOnce();
+    expect(sink.delta).toHaveBeenLastCalledWith("k", "r", result.text, undefined);
+  });
+
   it("при attempt>1 sink.reset вызывается один раз до первого delta; delta получает фрагменты", async () => {
     const fake = new FakeLanguageModel([{ text: ["a", "b"] }]);
     const port = new AiSdkModelPort(() => fake);

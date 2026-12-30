@@ -135,6 +135,11 @@ const spaceUrl = `http://127.0.0.1:${Number(process.env.MB_SPACE_PORT ?? 18480)}
 console.log(`space: ${spaceUrl}`);
 
 const rt = await createRuntime({
+  web: {
+    provider: process.env.MB_WEB_PROVIDER as "native" | "deepseek" | "tavily" | undefined,
+    indexPath: process.env.MB_WEB_INDEX_PATH,
+    tavilyKey: async () => process.env.MB_TAVILY_API_KEY,
+  },
   kafkaBrokers: brokers,
   temporalAddress: "127.0.0.1:7233",
   namespace: "acme",
@@ -148,6 +153,7 @@ const rt = await createRuntime({
   ...(process.env.DEEPSEEK_API_KEY ? { deepseek: { apiKey: process.env.DEEPSEEK_API_KEY } } : {}),
   watchModel: { provider: "armada", id: "qwen3.8-27b-nfp4" },
   mcpConnections,
+  ...(real && process.env.MB_TASK_SOURCES ? { taskSources: process.env.MB_TASK_SOURCES, taskEventBrokers: brokers } : {}),
   harnessTaskQueue: "harness-dev",
   farmTaskQueue: "farm-dev",
   unversioned: true,
@@ -309,6 +315,7 @@ async function bootstrapCortex(): Promise<void> {
   const { token: admin, user } = (await login.json()) as { token: string; user: { id: number } };
   const risk: Record<string, string> = {
     "web.fetch": "read",
+    "web.search": "read",
     "doc.parse": "read",
     "doc.create": "read",
     "doc.read": "read",
@@ -338,8 +345,8 @@ async function bootstrapCortex(): Promise<void> {
     const next = [...new Set([...permissions, ...add])];
     if (next.length !== permissions.length) await call("PUT", `/api/v1/roles/${id}/grants`, admin, { permissions: next });
   };
-  await addGrants("superuser", ["agent:run:harness", "agent:publish:harness"]);
-  await addGrants("employee", ["agent:run:harness"]);
+  await addGrants("superuser", ["agent:run:harness", "agent:publish:harness", "tool:use:web.fetch", "tool:use:web.search"]);
+  await addGrants("employee", ["agent:run:harness", "tool:use:web.fetch", "tool:use:web.search"]);
   const dbs = await call<{ databases: { id: string; status: string; tools: { name: string; riskClass: string | null }[] }[] }>("GET", "/api/v1/admin/databases", admin);
   const open = dbs.databases.filter((d) => d.status === "open");
   const su = roleId("superuser");

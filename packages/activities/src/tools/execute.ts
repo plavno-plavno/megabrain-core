@@ -97,6 +97,7 @@ export function createToolActivities(deps: ToolActivityDeps) {
           agentId: input.agentId,
           ...(input.deviceId ? { deviceId: input.deviceId } : {}),
           ...(input.spaceId ? { spaceId: input.spaceId } : {}),
+          ...(input.conversationId ? { conversationId: input.conversationId } : {}),
           ...(input.threadId ? { threadId: input.threadId } : {}),
           ...(input.streamKey ? { streamKey: input.streamKey } : {}),
           ...(allowedConnections !== undefined ? { allowedConnections } : {}),

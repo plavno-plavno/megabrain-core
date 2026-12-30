@@ -27,3 +27,4 @@ export {
   type ResolvedRerankerRuntime,
 } from "./reranker-client.js";
 export { createThreadParticipation } from "./thread-participation.js";
+export { taskGuidance, prepareTaskPlanning, resolveTaskTimes } from "./task-planning.js";

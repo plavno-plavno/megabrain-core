@@ -24,10 +24,12 @@ export interface WebFetchResult {
   readonly title: string;
   readonly text: string;
   readonly truncated: boolean;
+  readonly cacheable?: boolean;
 }
 
-function checkHost(url: URL): void {
-  const host = url.hostname.replace(/^\[|\]$/g, "");
+export function checkHost(url: URL): void {
+  if (url.username || url.password) throw new ToolError("blocked_address", "URL credentials are forbidden");
+  const host = url.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "");
   if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".internal") || host.endsWith(".local")) {
     throw new ToolError("blocked_address", `host ${host} is internal`);
   }
@@ -83,13 +85,14 @@ export function webFetchTool(opts: WebFetchOptions = {}): ToolHandler {
         const { text: body, truncated } = await readLimited(res, maxBytes);
         const contentType = res.headers.get("content-type") ?? "";
         const page = /html/i.test(contentType) ? htmlToText(body) : { title: "", text: body };
-        return { url: url.toString(), status: res.status, contentType, title: page.title, text: page.text, truncated };
+        const cacheable = !/no-store|private/i.test(res.headers.get("cache-control") ?? "") && !res.headers.has("set-cookie");
+        return { url: url.toString(), status: res.status, contentType, title: page.title, text: page.text, truncated, ...(!cacheable ? { cacheable } : {}) };
       }
     },
   };
 }
 
-async function readLimited(res: Response, maxBytes: number): Promise<{ text: string; truncated: boolean }> {
+export async function readLimited(res: Response, maxBytes: number): Promise<{ text: string; truncated: boolean }> {
   if (!res.body) return { text: "", truncated: false };
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];

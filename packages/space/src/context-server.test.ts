@@ -1288,3 +1288,24 @@ describe("space HTTP Stage 5 (org scopes, confidential policy, metadata-only Gov
     await app.close();
   });
 });
+
+it("navigates only the current authorized Space file and checks the pinned hash",async()=>{
+ const {db}=createFakeSpaceDb();
+ const {objects}=createVersionedObjectStore();
+ const verifier={verifySpaceCaller:async()=>({sub:"user:1",tenant:"acme",space_id:"shared:spc_a",space_role:"editor",iat:1796000000})} as unknown as TokenVerifier;
+ const app=buildSpaceServer({db,objects,verifier,technicalTokens:["tech"],context:new InMemoryContextStore()});
+ const headers={authorization:"Bearer local"};
+ const sourceId="docs/metrics.html";
+ try{
+ const write=await app.inject({method:"POST",url:"/v1/files/write",headers,payload:{path:sourceId,content:"<table><tr><td>Cost</td><td>428</td></tr></table>",mediaType:"text/html"}});
+ expect(write.statusCode).toBe(200);
+ const read=(file:Record<string,unknown>,extra:Record<string,unknown>={})=>app.inject({method:"POST",url:"/v1/context/read",headers,payload:{sourceId,file,...extra}});
+ const result=await read({mode:"find",needle:"cost",sha256:write.json().sha256});
+ expect(result.statusCode).toBe(200);
+ expect(result.json()).toMatchObject({text:expect.stringContaining("428"),untrusted:true});
+ expect((await read({mode:"slice",sha256:"0".repeat(64)})).statusCode).toBe(409);
+ expect((await read({mode:"find"})).statusCode).toBe(400);
+ expect((await read({mode:"outline"},{scope:"shared:spc_b"})).statusCode).toBe(404);
+ expect((await read({mode:"outline"},{sourceId:"external_chat/example"})).statusCode).toBe(404);
+ }finally{await app.close();}
+});

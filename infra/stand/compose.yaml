@@ -165,7 +165,7 @@ services:
     entrypoint: ["/bin/sh", "-c"]
     command:
       - >-
-        for t in mb.agent.events mb.cortex.events mb.space.events; do
+        for t in mb.agent.events mb.cortex.events mb.space.events mb.in.${MB_TENANT}.tasks; do
           rpk topic describe $$t -X brokers=redpanda:9092 >/dev/null 2>&1 ||
           rpk topic create $$t -p 3 -X brokers=redpanda:9092;
         done

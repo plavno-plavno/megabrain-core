@@ -20,6 +20,7 @@ const request = z.discriminatedUnion("op", [
     vector,
   }),
   z.object({ op: z.literal("read"), scope: z.string(), sourceId: z.string(), versionId: z.string().optional() }),
+  z.object({ op: z.literal("sources"), scope: z.string(), owner: z.string() }),
   z.object({ op: z.literal("watch"), scope: z.string(), owner: z.string(), binding: z.uuid() }),
 ]);
 const tables = `meridian_connectors.messages m JOIN meridian_connectors.bindings b USING(tenant,binding_id,generation)`;
@@ -160,6 +161,7 @@ export class ChatIndex {
     const allowed = sources.filter((s) => ["active", "paused"].includes(s.state));
     // Any unclassified model, including embeddings and Watch evaluation, is external.
     const models = allowed.filter((s) => s.externalModels || process.env.MB_CONNECTORS_LOCAL_MODELS === "1");
+    if (q.op === "sources") return models.filter(s => s.owner === q.owner && s.audience === q.scope && s.state === "active").map(s => s.id);
     const ids = models.map((s) => s.id);
     return this.transaction(async (db) => {
       if (q.op === "prepare" || q.op === "commit") {
