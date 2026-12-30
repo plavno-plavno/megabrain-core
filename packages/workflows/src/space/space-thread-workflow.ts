@@ -27,7 +27,7 @@ import {
 import { atlas,atlasEmoji,changeReaction,messageAction, quote, quotedText, version } from "../interactions.js";
 import { defineSearchAttributeKey, SearchAttributeType } from "@temporalio/common";
 import { withAttachments, type AuthorAttribution, type QuotaExceededDetail, type ShownMessage } from "@megabrain/contracts";
-import type { ThreadDecision, ThreadReview } from "@megabrain/contracts";
+import type { Quote, Revision, ThreadDecision, ThreadReview } from "@megabrain/contracts";
 import { IDLE_MS, INITIATIVE_PREFIX, reviewWindow, schedule, type Participation } from "./participation.js";
 import { QUEUE_ACTIVITY_OPTIONS, toolTaskQueue } from "../agent/dispatch.js";
 import { cancelSignal, taskResultSignal, userMessageSignal, wakeSignal, type TaskResult } from "../agent/messages.js";
@@ -35,7 +35,7 @@ import type { StreamPublish } from "../agent/types.js";
 import type { SummarizeThreadInput, ThreadSummaryMessagePayload } from "../context/summarize-thread-workflow.js";
 
 export interface ThreadMessageInput {
-  readonly replyTo?: import("@megabrain/contracts").Quote;
+  readonly replyTo?: Quote;
   readonly clientMessageId: string;
   readonly userId: string;
   readonly userName: string;
@@ -271,7 +271,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
   const c = input.carried;
 
   let currentTitle=c?.title??input.title;
-  let messages: (ShownMessage & { versions?: import("@megabrain/contracts").Revision[] })[] = c?.messages ? [...c.messages] : [];
+  let messages: (ShownMessage & { versions?: Revision[] })[] = c?.messages ? [...c.messages] : [];
   let updatedAt = c?.updatedAt ?? new Date(Date.now()).toISOString();
   const seenMessageIds = new Set(c?.seenMessageIds ?? []);
   const activeRuns = new Map<string, ActiveSpaceRun>((c?.activeRuns ?? []).map((r) => [r.runId, { ...r }]));
@@ -395,6 +395,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
         {
           type: "thread.message",
           messageId: row.id,
+          ...(row.addressedAgentIds ? { addressedAgentIds: row.addressedAgentIds } : {}),
           author: row.author,
           spaceId: input.spaceId,
           threadId: input.threadId,
@@ -557,7 +558,14 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
         }
       }
       const author: AuthorAttribution = { kind: "user", id: msg.userId, name: msg.userName };
+      // Preserve explicit recipients from the original signal, including during replay.
+      // An unsolicited agent response must never turn the preceding post into a request.
+      const requested = [...new Set((msg.mentions ?? [])
+        .filter((m) => m.startsWith("agent:") && m.length > 6)
+        .map((m) => m.slice(6)))];
+      const recipients = requested.length ? { addressedAgentIds: requested } : {};
       const shown: ShownMessage = {
+        ...recipients,
         role: "user",
         id: msg.clientMessageId,
         ...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
@@ -577,6 +585,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
           {
             type: "thread.message",
             messageId: msg.clientMessageId,
+            ...recipients,
             ...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
             spaceId: input.spaceId,
             threadId: input.threadId,
@@ -634,9 +643,6 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
           threadMeta: { tenant: input.tenant, title: currentTitle } });
         continue;
       }
-      const requested = [...new Set((msg.mentions ?? [])
-        .filter((m) => m.startsWith("agent:") && m.length > 6)
-        .map((m) => m.slice(6)))];
       // Old histories dispatched only the first mention. User mentions never start a run.
       const teamEnabled = (requested.length > 1 || msg.mentions?.includes("team:auto")) && patched("space-agent-teams-v1");
       const autoTeam = teamEnabled && msg.mentions?.includes("team:auto") && requested.length === 1 && requested[0] === "harness";
@@ -831,7 +837,11 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
     if (queue.length === 0 && results.length === 0 && needsContinueAsNew()) {
       closing = true;
       await condition(allHandlersFinished);
-      const inline = sizeOf(messages) <= INLINE_TRANSCRIPT_BYTES;
+      // Preserve the pre-upgrade command sequence when replaying a completed rollover.
+      const measured = patched("thread-addressed-agents-v1")
+        ? messages
+        : messages.map(({ addressedAgentIds, ...row }) => row);
+      const inline = sizeOf(measured) <= INLINE_TRANSCRIPT_BYTES;
       const transcriptRef = inline ? undefined : await activities.storeTranscript({ runId: `${input.spaceId}/${input.threadId}`, messages });
       const carried: SpaceThreadCarried = {
         format: 1,

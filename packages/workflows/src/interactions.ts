@@ -9,6 +9,7 @@ export function quote(m: ShownMessage): Quote {
     messageId: m.id,
     revision: m.revision ?? 1,
     author: m.author?.id === "harness" ? "Атлас" : (m.author?.name ?? (m.role === "assistant" ? "Атлас" : "Вы")),
+    ...(m.author?.kind === "agent" ? { agentId: m.author.id } : {}),
     text: m.text.slice(0, 4000),
     ...(m.attachments?.length ? { attachments: m.attachments.slice(0, 10) } : {}),
   };

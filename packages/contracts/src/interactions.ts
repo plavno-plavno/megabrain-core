@@ -6,6 +6,7 @@ const ref = { messageId: id, revision };
 export const quoteSchema = z.object({
   ...ref,
   author: id,
+  agentId: id.optional(),
   text: z.string().max(4000),
   attachments: z.array(z.string().max(1024)).max(10).optional(),
 });
@@ -60,6 +61,7 @@ export type ReactionEvent = z.infer<typeof ReactionEvent>;
 export const messageMeta = {
   ts: z.string().max(40).optional(),
   reactions: reactions.optional(),
+  addressedAgentIds: z.array(id).max(20).optional(),
   originConversationId: id.optional(),
   revision: revision.optional(),
   editedAt: z.string().optional(),
@@ -71,6 +73,7 @@ export type Revision = { revision: number; text: string; editedAt?: string };
 export type MessageMeta = {
   ts?: string;
   reactions?: Reactions;
+  addressedAgentIds?: string[];
   originConversationId?: string;
   revision?: number;
   editedAt?: string;
