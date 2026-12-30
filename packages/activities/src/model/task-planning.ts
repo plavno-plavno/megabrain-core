@@ -31,6 +31,13 @@ export function taskGuidance(inSpace: boolean) {
   );
 }
 
+// A how-to question about scheduled work must keep access to the product guide.
+// Only inspect the current speaker's request, never quotations or ambient snippets.
+function asksForHelp(request: ModelRequest, text: string) {
+  return /^(?:(?:подскажи|поясни|расскажи|объясни|покажи|please|explain|show me)[, ]+)?(?:как|где|зачем|почему|что такое|how|where|why|what is)\s/iu.test(text)
+    && request.tools.some((t) => t.key === "skill.load");
+}
+
 const taskTools = new Set(["create_task", "list_task_sources", "list_tasks", "control_task", "list_watches", "cancel_watch"]);
 const intent =
   /^(?:(?:пожалуйста|please)[, ]+)?(?:напомни(?:те)?\s|напоминай\s|поставь(?:те)? (?:мне )?напоминание|следи(?:те)? (?:по событиям |за )|отслеживай(?:те)? |подпишись на события|кажд(?:ые|ый|ую|ое) (?:\d|день|утро|вечер|час|минут|сутки)|раз в \d+ |при каждом событии|проверяй .{0,80}каждые |(?:покажи|отмени|приостанови|возобнови|перезапусти) .{0,36}поручени|remind me |set a reminder |watch events |every (?:day|morning|hour|\d+ ))/iu;
@@ -49,6 +56,7 @@ export function prepareTaskPlanning(request: ModelRequest, now: number): ModelRe
   const user = request.messages[last];
   if (user?.role !== "user") return request;
   const text = currentRequest(user.content);
+  if (asksForHelp(request, text)) return request;
   const editing = /^(?:(?:измени|поменяй|перенеси) .{0,80}поручени|(?:update|change|edit|reschedule) .{0,80}\bjob\b)/iu.test(text);
   const webTask =
     /(?:сайт|страниц|курс[аы]? |нацбанк|нб рб|https?:\/\/|web.page|web.api|exchange rate)/iu.test(text) &&
@@ -167,6 +175,7 @@ export function clarifySpaceSummary(request: ModelRequest): string | undefined {
   if (user?.role !== "user") return;
   const text = currentRequest(user.content);
   if (
+    asksForHelp(request, text) ||
     mixed.test(text) ||
     text.length > 450 ||
     !/every\s+\d+\s+minutes?|каждые\s+\d+\s+мин/iu.test(text) ||

@@ -41,6 +41,7 @@ import { startChatRelay } from "../dist/chat-index.js";
 import { handleSpaceEvent, startSpaceEventsConsumer } from "../dist/context-ingest.js";
 import { startCortexEventsConsumer } from "../dist/cortex-events.js";
 import { createRuntime } from "../dist/runtime.js";
+import { atlasHelp } from "./atlas-help/index.ts";
 import { selectStandModel, updateHarnessModel } from "./stand-model.ts";
 
 const cortexUrl = process.env.MB_CORTEX_URL ?? "http://127.0.0.1:3100";
@@ -50,22 +51,22 @@ const brokers = (process.env.MB_KAFKA_BROKERS ?? "127.0.0.1:19092").split(",").f
 
 const runtimeToken = process.env.MB_CORTEX_RUNTIME_TOKEN;
 const real = Boolean(runtimeToken);
+const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret" };
+const blobs = new S3BlobStore({ bucket: s3.bucket, config: { endpoint: s3.endpoint, credentials: { accessKeyId: s3.accessKeyId, secretAccessKey: s3.secretAccessKey } } });
+const HARNESS_INSTRUCTIONS =
+  "Ты персональный помощник сотрудника компании. Отвечай кратко, на языке собеседника. По умолчанию используй английский. Просьбы следить за страницей оформляй через create_task. " +
+  "Для вопросов о заказах, складе, кадрах и продажах используй инструменты баз данных: сначала посмотри схему (список таблиц), потом запрашивай данные. " +
+  "Создание заказа — только по явной просьбе пользователя.";
+const stubHelp = real ? undefined : await atlasHelp(blobs, HARNESS_INSTRUCTIONS);
 const stub = real
   ? undefined
   : await startStub((c) => {
+      for (const v of Object.values(c.agents.harness?.versions ?? {})) Object.assign(v, stubHelp);
       const template = c.users["user:42"];
       if (!template) throw new Error("stub fixture has no user:42");
       for (const u of users) c.users[u] = { ...template, email: `${u.replace(":", "-")}@acme.local`, phone: null };
       for (const a of Object.values(c.agents)) for (const v of Object.values(a.versions)) v.model = { provider: "armada", id: "qwen3.8-27b-nfp4" };
     });
-
-const s3 = { endpoint: "http://127.0.0.1:18333", bucket: "megabrain", accessKeyId: "megabrain", secretAccessKey: "megabrain-dev-secret" };
-const blobs = new S3BlobStore({ bucket: s3.bucket, config: { endpoint: s3.endpoint, credentials: { accessKeyId: s3.accessKeyId, secretAccessKey: s3.secretAccessKey } } });
-const HARNESS_INSTRUCTIONS =
-  "Ты персональный помощник сотрудника компании. Отвечай кратко, на языке собеседника. По умолчанию используй английский. Просьбы следить за страницей оформляй через create_watch. " +
-  "Для вопросов о заказах, складе, кадрах и продажах используй инструменты баз данных: сначала посмотри схему (список таблиц), потом запрашивай данные. " +
-  "Создание заказа — только по явной просьбе пользователя.";
-if (!real) await blobs.putText("blob://specs/harness/1/instructions.md", HARNESS_INSTRUCTIONS);
 
 // Cortex mode: runtime MCP handlers are created from the list of open cortex connections at startup
 // (new connections added in the console require restarting the stack).
@@ -382,14 +383,12 @@ async function bootstrapCortex(): Promise<void> {
     version: 1,
     owner: { tenant: "acme", createdBy: `user:${user.id}` },
     model: primary ?? { provider: "armada", id: "qwen3.8-27b-nfp4" },
-    instructions: "blob://specs/harness/1/instructions.md",
-    skills: [],
+    ...(await atlasHelp(blobs, HARNESS_INSTRUCTIONS)),
     tools: [...Object.keys(BUILTIN_DESCRIPTORS).map((n) => ({ ref: `registry:${n}@1` })), ...dbTools.filter((t) => t.allow.length)],
     limits: { maxSteps: 30, maxTokens: 200000, timeout: "10m" },
     capabilities: { canCreateWatch: true, canRunAgents: [] },
   };
   const up = await call<{ agentId: string; version: number }>("POST", "/internal/v1/agents/versions", env("MB_CORTEX_CI_TOKEN"), { spec });
-  await blobs.putText(`blob://specs/harness/${up.version}/instructions.md`, HARNESS_INSTRUCTIONS);
   await call("POST", `/api/v1/agents/harness/versions/${up.version}/publish`, admin, {});
   console.log(`cortex: harness v${up.version} uploaded and published (db: ${dbTools.map((t) => t.ref).join(", ") || "none"})`);
 }

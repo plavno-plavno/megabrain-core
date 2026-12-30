@@ -182,3 +182,17 @@ it("направляет почасовой мониторинг в Jobs и со
   const plan = TaskRequest.parse(resolve({ kind: "interval", everyMinutes: 60 }, { untilCancelled: true, finish: "repeat" }, text));
   expect(plan.expiresAt).toBe("9999-12-31T00:00:00.000Z");
 });
+
+it("keeps help available for scheduling questions without breaking real monitoring requests", () => {
+  const guided = (text: string) => {
+    const req = request(text);
+    return { ...req, system: taskGuidance(true), tools: [...req.tools, { key: "skill.load", description: "", inputSchema: {} }] };
+  };
+  for (const text of ["Как в Meridian настроить поручение для проверки страницы каждый час?", "How do I monitor a web page?"]) {
+    const req = guided(text);
+    expect(prepareTaskPlanning(req, now)).toBe(req);
+  }
+  expect(clarifySpaceSummary(guided("Объясни, как настроить сводку этого треда каждые 10 минут?"))).toBeUndefined();
+  const action = guided("Контекст переписки в треде:\n[A]: Как следить за сайтом?\n\nТекущий запрос (B):\nСледи за курсом нацбанка каждый час");
+  expect(prepareTaskPlanning(action, now).tools.map((t) => t.key)).toEqual(["list_task_sources"]);
+});
