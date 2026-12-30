@@ -196,7 +196,7 @@ export default function App() {
   const [q, setQ] = useState("");
   const visible = ROWS.filter((r) => r.region.toLowerCase().includes(q.toLowerCase()));
   return (
-    <Dashboard title="Продажи по регионам" subtitle="Загружено из Space inbox/sales.csv">
+    <Dashboard title="Уточнить заголовок" subtitle="Загружено из Space inbox/sales.csv">
       <div className="pk-grid-2">
         <KpiCard label="Регионов" value={visible.length} status={{ kind: "on_track", label: "Активно" }} />
         <KpiCard label="Источник" value="CSV" hint="Space grant" />
@@ -228,6 +228,17 @@ export default function App() {
       },
       ctx,
     );
+    // Correct one heading in the draft. Verify that the actual Electron sandbox
+    // builds the patched revision and keeps the separate imported dataset.
+    const edit = (input: unknown) => tools.get("page.write_files")!.execute("page.write_files@1", input, ctx);
+    const info = await edit({ inspect: {} }) as { revision: string };
+    const before = "Уточнить заголовок";
+    expect(await edit({ search: { text: before } })).toMatchObject({
+      revision: info.revision, matches: [{ path: "src/App.tsx" }],
+    });
+    const patch = { revision: info.revision, edits: [{ path: "src/App.tsx", before, after: "Продажи по регионам" }] };
+    expect(await edit({ patch })).toMatchObject({ written: ["src/App.tsx"] });
+    await expect(edit({ patch })).rejects.toMatchObject({ code: "stale_revision" });
     const build2 = (await tools.get("page.build")!.execute("page.build@1", {}, ctx)) as { ok: boolean; hash: string; iterations: number };
     expect(build2.ok).toBe(true);
     expect(build2.iterations).toBe(2);
