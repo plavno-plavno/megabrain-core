@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { ActivityNotFoundError, type Client, WorkflowNotFoundError, WorkflowUpdateFailedError } from "@temporalio/client";
-import type { ThreadSummary } from "@megabrain/contracts";
+import type { ActionResult, Interaction, ThreadSummary } from "@megabrain/contracts";
 import type { CortexSpaceRole } from "@megabrain/contracts/cortex";
 import {
   cancelSignal,
@@ -45,7 +45,7 @@ export class TemporalRuntime implements RuntimePort {
     }
   }
 
-  async interact(tenant: string, req: import("@megabrain/contracts").Interaction): Promise<import("@megabrain/contracts").ActionResult> {
+  async interact(tenant: string, req: Interaction): Promise<ActionResult> {
     const id =
       "spaceId" in req.target ? spaceThreadWorkflowId(tenant, req.target.spaceId, req.target.threadId) : harnessWorkflowId(tenant, req.userId);
     return this.client.workflow

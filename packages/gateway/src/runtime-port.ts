@@ -1,4 +1,4 @@
-import type { ThreadSummary } from "@megabrain/contracts";
+import type { ActionResult, Interaction, ThreadSummary } from "@megabrain/contracts";
 import type { CortexSpaceRole } from "@megabrain/contracts/cortex";
 import type {
   ApprovalDecisionAck,
@@ -11,7 +11,7 @@ import type {
 
 /** Everything the gateway does with the execution runtime (Temporal) behind a single interface — for serverless tests. */
 export interface RuntimePort {
-  interact?(tenant: string, request: import("@megabrain/contracts").Interaction): Promise<import("@megabrain/contracts").ActionResult>;
+  interact?(tenant: string, request: Interaction): Promise<ActionResult>;
   /** Sends a turn to the user's harness `harness/{tenant}/{user}`; `false` if harness is not found. */
   sendUserMessage(
     tenant: string,
