@@ -268,6 +268,8 @@ Publish Space governance events to `mb.cortex.events` (`OutboxService`) and sign
 
 ### 6.4 Multiplayer Approvals & MCP Auth Modes
 
+> The [approval routing proposal](space-approval-routing.md) revisits the owner fallback and shared delivery below. It keeps action details private to the designated recipient and gives other participants a progress status.
+
 - **Who approves:**
   - `read`: no approval (`never`).
   - `write` / `external`: the **initiating user** (must be `owner` or `editor`), unless `steered` triggers because colleagues joined the turn (`othersJoinedTurn = true`), in which case the initiator (or a Space Owner) must confirm with the updated context shown clearly.
