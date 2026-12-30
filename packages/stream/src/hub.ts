@@ -20,6 +20,9 @@ export type SubscribeResult = { readonly stale: true } | { readonly stale: false
  * blocking `XREAD` on a dedicated connection; events are fanned out to subscribers in `O(1)` by `streamKey`.
  */
 export class StreamHub {
+  /** Non-blocking Redis connection shared by gateway projections. */
+  get storage(): Redis { return this.port.redis; }
+
   private readonly byKey = new Map<string, Set<Subscription>>();
   private totalSubs = 0;
   private readonly reader: Redis;
