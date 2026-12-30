@@ -20,7 +20,7 @@ test("Atlas advertises the guide but loads its body only on request", async () =
   assert.doesNotMatch(system, /Орбита/);
   const guide = await loadSkill(spec, "meridian-help", blobs);
   assert.ok(guide);
-  for (const label of ["Орбита", "Новый ответ в ветке", "Наблюдатель", "Подключить контекст", "Отменить поручение", "Аккаунт по QR", "#mac-help"]) {
+  for (const label of ["Орбита", "Новый ответ в ветке", "Наблюдатель", "Подключить контекст", "Отменить поручение", "Аккаунт по QR", "Новый диалог", "Навигация с Атласом", "#mac-help"]) {
     assert.ok(guide.includes(label), label);
   }
   const text = await blobs.getText(cfg.instructions);
