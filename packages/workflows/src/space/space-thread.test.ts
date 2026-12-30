@@ -690,3 +690,67 @@ it("thread replies notify the author, edits require authorship and preserve quot
     await t.teardown();
   }
 }, 60000);
+
+it("reviews replies to Atlas promptly, respects silence and leaves explicit @ calls to the agent", async () => {
+  const calls: ThreadReview[] = [];
+  const t = await createThreadEnv({ review: async input => {
+    calls.push(input);
+    const last = input.messages.at(-1)!;
+    if (last.text === "ладно извини братан") return { action: "react", emoji: "🤝", anchor: last.seq };
+    if (last.text === "А документ остался?") return { action: "reply", text: "Да, он на месте.", version: 6 };
+    return { action: "silent" };
+  } });
+  try {
+    const target = { spaceId: "s", threadId: "t" };
+    const user = { userId: "user:1", userName: "Дмитрий" };
+    const thread = await t.env.client.workflow.start("spaceThreadWorkflow", {
+      workflowId: "thread/acme/s/t", taskQueue: t.taskQueue,
+      args: [{ tenant: "acme", ...target, title: "План", createdBy: user.userId }],
+    });
+    const snap = () => thread.query(threadSnapshotQuery);
+    const post = (text: string, mentions?: string[]) =>
+      thread.signal(threadMessageSignal, { ...user, clientMessageId: text, text, mentions });
+    const reply = async (messageId: string, text: string, mentions?: string[]) => {
+      expect(await thread.executeUpdate("messageAction", {
+        args: [{ ...user, target, action: { op: "reply", messageId, revision: 1, text, mentions } }],
+      })).toEqual({});
+      await waitUntil(async () => (await snap()).messages.at(-1)?.text === text);
+      await t.env.sleep("4 seconds");
+    };
+    await post("Хватит напоминать", ["agent:harness"]);
+    await waitUntil(async () => (await snap()).activeRuns.length === 1);
+    const source = "run-space-1";
+    const quote = "Понял, снимаю. Документ на месте.";
+    await thread.signal(taskResultSignal, { taskId: source, agentId: "harness", status: "completed",
+      title: "Итог", text: quote, artifacts: [] });
+    await waitUntil(async () => (await snap()).messageCount === 2);
+    await post("🥳");
+    await reply(source, "ладно извини братан");
+    await waitUntil(async () => !!(await snap()).messages[3]?.reactions);
+    expect(calls[0]?.mode).toBe("direct");
+    expect(calls[0]?.messages.at(-1)).toEqual({ seq: 4, kind: "human", speaker: "P1", quotedAtlas: quote, text: "ладно извини братан" });
+    expect((await snap()).messages[3]?.reactions?.items).toEqual([{ actor: "agent:harness", name: "Атлас", emoji: "🤝" }]);
+    expect((await snap()).messages[2]?.reactions).toBeUndefined();
+    await reply(source, "А документ остался?");
+    await waitUntil(async () => (await snap()).messages.at(-1)?.text === "Да, он на месте.");
+    await reply((await snap()).messages.at(-1)!.id, "Можно не отвечать");
+    await waitUntil(async () => calls.length === 3);
+    await t.env.sleep("5 hours");
+    expect((await snap()).messageCount).toBe(7);
+    expect(calls).toHaveLength(3);
+    await reply("🥳", "Ответ человеку");
+    await post("/quiet");
+    await reply(source, "Тихо");
+    await post("/participate");
+    await reply(source, "Проверь документ", ["agent:harness"]);
+    await waitUntil(async () => t.dispatchCalls.length === 2);
+    await thread.signal(taskResultSignal, { taskId: "run-space-2", agentId: "harness", status: "completed",
+      title: "Итог", text: "Проверил.", artifacts: [] });
+    await waitUntil(async () => (await snap()).messages.at(-1)?.text === "Проверил.");
+    await t.env.sleep("5 hours");
+    expect(calls).toHaveLength(3);
+    await thread.terminate();
+  } finally {
+    await t.teardown();
+  }
+}, 60000);

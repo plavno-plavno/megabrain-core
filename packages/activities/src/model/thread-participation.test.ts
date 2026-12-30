@@ -1,7 +1,7 @@
 import { MockActivityEnvironment } from "@temporalio/testing";
 import { describe, expect, it, vi } from "vitest";
 import type { ThreadReview } from "@megabrain/contracts";
-import { createThreadParticipation, validateDecision } from "./thread-participation.js";
+import { createThreadParticipation, participationRequest, validateDecision } from "./thread-participation.js";
 
 const input: ThreadReview = { tenant: "acme", userId: "user:3", spaceId: "s", threadId: "t", stage: "pause", mode: "open",
   messages: [{ kind: "human", speaker: "P1", text: "Первый вариант?", seq: 5 },
@@ -61,4 +61,26 @@ it("accepts only a single approved Atlas reaction to the most recent human durin
  expect(validateDecision(input,{...react,text:"👍 OK"},7)).toEqual(silent);
  expect(validateDecision({...input,stage:"idle"},react,7)).toEqual(silent);
  expect(validateDecision({...input,mode:"reserved"},react,7)).toEqual(silent);
+});
+
+it("offers a quoted Atlas reply a single bounded choice, even without a previous initiative", () => {
+  const direct: ThreadReview = { ...input, mode: "direct", messages: [
+    { kind: "human", speaker: "P1", seq: 9, text: "🥳" },
+    { kind: "human", speaker: "P1", seq: 10, text: "ладно извини братан", quotedAtlas: "Понял, снимаю." },
+  ] };
+  const request = participationRequest(direct, { provider: "test", id: "test" }, 4000);
+  expect(request.tools).toEqual([]);
+  expect(request.system).toContain("прямой ответ");
+  expect(request.system).not.toContain("Тебя не вызывали");
+  expect(request.messages).toEqual([{ role: "user", content: JSON.stringify(direct.messages) }]);
+  const react = { action: "react", anchor: 10, text: "🤝" };
+  expect(validateDecision(direct, react, 6)).toEqual({ action: "react", anchor: 10, emoji: "🤝" });
+  const reply = { action: "reply", anchor: 10, text: "Всё хорошо!" };
+  expect(validateDecision(direct, reply, 6)).toEqual({ action: "reply", version: 6, text: reply.text });
+  for (const invalid of [{ ...react, anchor: 9 }, { ...reply, anchor: 9 }, { ...react, text: "🤝 👍" },
+    { ...reply, text: "Понял, снимаю." }, ...["silent", "wait", "remind", "mediate", "joke"].map(action => ({ ...reply, action }))]) {
+    expect(validateDecision(direct, invalid, 6)).toEqual(silent);
+  }
+  expect(validateDecision({ ...direct, stage: "idle" }, react, 6)).toEqual(silent);
+  expect(validateDecision({ ...input, mode: "direct" }, { ...react, anchor: 6 }, 6)).toEqual(silent);
 });

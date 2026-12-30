@@ -9,18 +9,22 @@ export interface Participation {
   lastReview?: number;
   lastPost?: number;
   lastPostSeq?: number;
-  pending?: { at: number; stage: ThreadReview["stage"]; userId: string };
+  pending?: { at: number; stage: ThreadReview["stage"]; userId: string; directSeq?: number };
 }
 
 // Only a human message can open a new opportunity. Task results can postpone it,
 // while an unsolicited post consumes it permanently, even across Continue-As-New.
-export function schedule(state: Participation, messages: readonly ShownMessage[], userId: string, now: number) {
+export function schedule(state: Participation, messages: readonly ShownMessage[], userId: string, now: number, direct = false) {
   delete state.pending;
   if (state.muted) return;
   const recent = messages.slice(-16).filter(m => (m.seq ?? 0) > (state.sinceSeq ?? 0));
   const humans = recent.filter(m => m.role === "user" && (m.seq ?? 0) > (state.lastPostSeq ?? 0) && m.text.trim());
   if (!humans.length) return;
   const last = recent.at(-1)!;
+  if (direct && last.seq && last === humans.at(-1) && last.replyTo?.agentId === "harness") {
+    state.pending = { stage: "pause", userId, directSeq: last.seq, at: now + 2500 };
+    return;
+  }
   const hot = humans.filter(m => m.ts && now - Date.parse(m.ts) <= 2 * MINUTE).length >= 5;
   const possibleReply = state.lastPost !== undefined && now - state.lastPost < 10 * MINUTE && humans.length <= 2;
   const pause = possibleReply || humans.length >= 2 || last.role === "assistant";
@@ -33,8 +37,13 @@ export function schedule(state: Participation, messages: readonly ShownMessage[]
     : { stage: "idle", userId, at: now + IDLE_MS };
 }
 
+function excerpt(text: string) {
+  return text.length > 900 ? text.slice(0, 450) + " … " + text.slice(-450) : text;
+}
+
 export function reviewWindow(state: Participation, messages: readonly ShownMessage[], now: number): Pick<ThreadReview, "mode" | "messages"> {
-  const recent = messages.slice(-16).filter(m => (m.seq ?? 0) > (state.sinceSeq ?? 0));
+  const directSeq = state.pending?.directSeq;
+  const recent = messages.slice(directSeq ? -5 : -16).filter(m => (m.seq ?? 0) > (state.sinceSeq ?? 0));
   const people = new Map<string, number>();
   const rows: ThreadReview["messages"] = [];
   let humanCount = 0;
@@ -49,9 +58,10 @@ export function reviewWindow(state: Participation, messages: readonly ShownMessa
       m.id.startsWith(INITIATIVE_PREFIX) && !m.runId ? "initiative" : "orchestrator";
     // Never include attachment references, raw user IDs or private context.
     const speaker = human ? "P" + people.get(m.author.id) : kind === "agent" ? m.author.name.slice(0, 80) : "harness";
-    const text = m.text.length > 900 ? m.text.slice(0, 450) + " … " + m.text.slice(-450) : m.text;
-    rows.push({ kind, seq: m.seq, speaker, text });
+    const quote = m.seq === directSeq && m.replyTo?.agentId === "harness" ? { quotedAtlas: excerpt(m.replyTo.text) } : {};
+    rows.push({ kind, seq: m.seq, speaker, text: excerpt(m.text), ...quote });
   }
+  if (directSeq) return { messages: rows, mode: "direct" };
   const sincePost = now - (state.lastPost ?? 0);
   const mode = !state.lastPost || humanCount >= 5 || sincePost >= 30 * MINUTE ? "open"
     : humanCount <= 2 && sincePost < 10 * MINUTE ? "reply" : "reserved";

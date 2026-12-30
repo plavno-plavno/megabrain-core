@@ -27,7 +27,7 @@ import {
 import { atlas,atlasEmoji,changeReaction,messageAction, quote, quotedText, version } from "../interactions.js";
 import { defineSearchAttributeKey, SearchAttributeType } from "@temporalio/common";
 import { withAttachments, type AuthorAttribution, type QuotaExceededDetail, type ShownMessage } from "@megabrain/contracts";
-import type { Quote, Revision, ThreadDecision, ThreadReview } from "@megabrain/contracts";
+import type { Quote, ReactionEmoji, Revision, ThreadDecision, ThreadReview } from "@megabrain/contracts";
 import { IDLE_MS, INITIATIVE_PREFIX, reviewWindow, schedule, type Participation } from "./participation.js";
 import { QUEUE_ACTIVITY_OPTIONS, toolTaskQueue } from "../agent/dispatch.js";
 import { cancelSignal, taskResultSignal, userMessageSignal, wakeSignal, type TaskResult } from "../agent/messages.js";
@@ -345,7 +345,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
     return true;
   });
 
-  function reaction(at:number,by:{actor:string;name:string},emoji:import("@megabrain/contracts").ReactionEmoji|null){
+  function reaction(at:number,by:{actor:string;name:string},emoji: ReactionEmoji | null){
     const source=messages[at];
     if(!source)return;
     const reactions=changeReaction(source.reactions,by,emoji);
@@ -388,6 +388,10 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
     const editedAt = new Date(Date.now()).toISOString();
     const change = { text: a.text, revision: a.revision + 1, editedAt };
     messages[at] = { ...row, ...change, versions: [...(row.versions ?? []), version(row)] };
+    if (participation.pending?.directSeq !== undefined && participation.pending.directSeq === row.seq) {
+      // Replace the plan so a verdict already in flight cannot land on the edited text.
+      schedule(participation, messages, req.userId, Date.now(), true);
+    }
     updatedAt = editedAt;
     await activities.publishStream({
       streamKey: workflowId,
@@ -455,6 +459,10 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
     delete review.done;
     if (participation.pending !== plan || activeRuns.size || queue.length || results.length || archived || cancelled !== undefined) return;
     delete participation.pending;
+    if (plan.directSeq !== undefined) {
+      if (messages.at(-1)?.seq !== plan.directSeq || participation.muted) return;
+      if (verdict.action !== "reply" && !(verdict.action === "react" && verdict.anchor === plan.directSeq)) return;
+    }
     if (plan.stage === "pause" && verdict.action === "wait") {
       participation.pending = { stage: "idle", userId: plan.userId, at: Date.parse(updatedAt) + IDLE_MS };
       return;
@@ -535,7 +543,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
         ? Math.max(1, Date.parse(updatedAt) + THREAD_SUMMARY_IDLE_MS - Date.now()) : THREAD_SUMMARY_IDLE_MS : Infinity;
       const reviewDelay = plan ? Math.max(1, plan.at - Date.now()) : Infinity;
       if (!await condition(hasPendingWork, Math.min(summaryDelay, reviewDelay)) && !hasPendingWork()) {
-        if (plan && !activeRuns.size && reviewDelay <= summaryDelay) startReview(plan);
+        if (plan && participation.pending === plan && !activeRuns.size && reviewDelay <= summaryDelay) startReview(plan);
         else if (summarize && !activeRuns.size) await maybeScheduleSummary(THREAD_SUMMARY_IDLE_THRESHOLD);
         continue;
       }
@@ -612,7 +620,13 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
           delete participation.pending;
           continue;
         }
-        schedule(participation, messages, msg.userId, Date.now());
+        const direct = msg.replyTo?.agentId === "harness" && patched("atlas-direct-replies-v1");
+        if (direct && (requested.length || msg.mentions?.some(m => m.startsWith("team:")))) {
+          // An explicitly selected agent already owns this turn.
+          delete participation.pending;
+        } else {
+          schedule(participation, messages, msg.userId, Date.now(), direct);
+        }
       }
 
       const follow = msg.mentions?.find((m) => m.startsWith("team:follow:"));
