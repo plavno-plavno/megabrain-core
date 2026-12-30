@@ -194,6 +194,37 @@ describe("page-generation: Единый инструмент делегиров�
     expect(JSON.stringify(out)).not.toContain("Страница готова!");
   });
 
+  it("hands off a live page on worker shutdown without cancelling it or releasing its sandbox", async () => {
+    const controller = new AbortController();
+    const signal = vi.fn();
+    const release = vi.fn();
+    const closeSpaceRun = vi.fn();
+    const start = vi.fn(async () => ({
+      signal,
+      result: () => {
+        controller.abort(new Error("WORKER_SHUTDOWN"));
+        return new Promise(() => {});
+      },
+    }));
+    const tool = pageCreateTool({
+      client: { workflow: { start } } as unknown as Client,
+      cortex: { getAgent: async () => ({ status: "active", currentVersion: 1 }) } as unknown as CortexClient,
+      permissions: { authorize: async () => ({}) } as unknown as PermissionCache,
+      farmTaskQueue: "farm",
+      sessions: new MemoryPageSessionStore(),
+      sandbox: { release } as unknown as SandboxManager,
+      closeSpaceRun,
+    });
+    await expect(tool.execute("page.create@1", { brief: "Test" }, makeCtx({ signal: controller.signal })))
+      .rejects.toThrow("WORKER_SHUTDOWN");
+    expect(start).toHaveBeenCalledWith("agentWorkflow", expect.objectContaining({
+      workflowIdConflictPolicy: "USE_EXISTING", workflowIdReusePolicy: "REJECT_DUPLICATE",
+    }));
+    expect(signal).not.toHaveBeenCalled();
+    expect(release).not.toHaveBeenCalled();
+    expect(closeSpaceRun).not.toHaveBeenCalled();
+  });
+
   it("Проброс отмены родительского запуска отправляет cancelSignal дочернему workflow и освобождает ресурсы", async () => {
     const controller = new AbortController();
     const signalSpy = vi.fn(async () => {});

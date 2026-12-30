@@ -364,6 +364,7 @@ export function pageCreateTool(deps: PageCreateDeps): ToolHandler {
           taskQueue: deps.farmTaskQueue,
           workflowId: childRunId,
           workflowIdConflictPolicy: "USE_EXISTING",
+          workflowIdReusePolicy: "REJECT_DUPLICATE",
           args: [
             {
               runId: childRunId,
@@ -395,7 +396,17 @@ export function pageCreateTool(deps: PageCreateDeps): ToolHandler {
         ctx.heartbeat({ childRunId });
       }, heartbeatMs);
 
+      // Temporal retries the parent activity on another worker. Keep the child
+      // and its grants alive across shutdown, but still honour user cancellation.
+      let interrupt!: (reason: unknown) => void;
+      const shutdown = new Promise<never>((_, reject) => { interrupt = reject; });
+      let handingOff = false;
       const onAbort = () => {
+        if (ctx.signal.reason?.message === "WORKER_SHUTDOWN") {
+          handingOff = true;
+          interrupt(ctx.signal.reason);
+          return;
+        }
         void handle.signal("cancel", { reason: "parent_cancelled" }).catch(() => {});
       };
       ctx.signal.addEventListener("abort", onAbort, { once: true });
@@ -404,16 +415,19 @@ export function pageCreateTool(deps: PageCreateDeps): ToolHandler {
       let childRunStatus: string;
       let childQuota: QuotaExceededDetail | undefined;
       try {
-        const result = (await handle.result()) as { status?: string; quota?: QuotaExceededDetail } | undefined;
+        const result = (await Promise.race([handle.result(), shutdown])) as { status?: string; quota?: QuotaExceededDetail } | undefined;
         childRunStatus = result?.status ?? "completed";
         childQuota = result?.quota;
-      } catch {
+      } catch (error) {
+        if (handingOff) throw error;
         childRunStatus = ctx.signal.aborted ? "cancelled" : "failed";
       } finally {
         clearInterval(hbTimer);
         ctx.signal.removeEventListener("abort", onAbort);
-        await closeGrants(ctx, childRunId);
-        await deps.sandbox.release(childRunId).catch(() => {});
+        if (!handingOff) {
+          await closeGrants(ctx, childRunId);
+          await deps.sandbox.release(childRunId).catch(() => {});
+        }
       }
 
       const finalSession = await deps.sessions.get(childRunId);

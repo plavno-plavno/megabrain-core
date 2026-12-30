@@ -22,6 +22,35 @@ function makePermissions(allowed: Set<string>) {
   return { get: async () => ({ allows: (k: string) => allowed.has(k) }) };
 }
 
+it.each(["page.check", "page.build", "page.behave", "page.review", "page.snapshot"])(
+  "%s keeps the activity alive during long calls and clears its timer",
+  async (name) => {
+    vi.useFakeTimers();
+    try {
+      const heartbeat = vi.fn();
+      const tool = name + "@1";
+      const acts = createToolActivities({
+        context: () => ({ cancellationSignal: new AbortController().signal, heartbeat }),
+        permissions: makePermissions(new Set([tool])),
+        blobs: new MemoryBlobStore(),
+        handlers: [{ name, async execute(_key, _input, ctx) {
+          ctx.heartbeat({ phase: name });
+          await new Promise(resolve => setTimeout(resolve, 35_000));
+          throw new ToolError("check_failed", "failed");
+        } }],
+      });
+      const result = acts.executeTool({ ...baseInput, tool });
+      await vi.advanceTimersByTimeAsync(35_000);
+      expect(await result).toMatchObject({ ok: false, error: { code: "check_failed" } });
+      expect(heartbeat).toHaveBeenCalledTimes(4);
+      expect(heartbeat).toHaveBeenLastCalledWith({ phase: name });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
 describe("tool-execution: Повтор после сбоя воркера", () => {
   it("handler получает idempotencyKey и повторный вызов с тем же ключом не повторяет эффект", async () => {
     const store = new Map<string, unknown>();
