@@ -9,6 +9,27 @@ describe("client-gateway: Действительный токен", () => {
   });
   afterAll(async () => t?.close());
 
+  it("сообщает о доступе даже до подписки на Space и только адресату", async () => {
+    const recipient = await t.connect(await t.sessionToken("user:42", "dev-1"));
+    const other = await t.connect(await t.sessionToken("user:7", "dev-2"));
+    const event = { tenant: "acme", spaceId: "spc_invite", userId: "user:42" };
+    try {
+      await t.gateway.revokeSpace({ ...event, tenant: "elsewhere", kind: "member_role_changed", role: "owner" });
+      for (const role of ["viewer", "editor"]) {
+        await t.gateway.revokeSpace({ ...event, kind: "member_role_changed", role });
+        await recipient.waitFor((m) => m.type === "space.member_role_changed" && m.role === role);
+      }
+      await t.gateway.revokeSpace({ ...event, kind: "member_removed" });
+      await recipient.waitFor((m) => m.type === "space.member_removed");
+      await t.gateway.revokeSpace({ ...event, userId: "user:7", kind: "member_role_changed", role: "viewer" });
+      await other.waitFor((m) => m.type === "space.member_role_changed");
+      expect(other.received.filter((m) => m.type.startsWith("space."))).toHaveLength(1);
+      expect(recipient.received.some((m) => m.type === "space.member_role_changed" && m.role === "owner")).toBe(false);
+    } finally {
+      await Promise.all([recipient.close(), other.close()]);
+    }
+  });
+
   it("соединение открывается с действительным токеном", async () => {
     const token = await t.sessionToken("user:42", "dev-1");
     const c = await t.connect(token);

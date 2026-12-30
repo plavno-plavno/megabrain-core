@@ -217,13 +217,20 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
         }
         return n;
       }
-      if (msg.kind === "roster_changed" || (msg.kind === "member_role_changed" && msg.role !== "viewer")) return 0;
+      if (msg.kind === "roster_changed") return 0;
+      if ((msg.kind === "member_role_changed" || msg.kind === "member_removed") && !msg.userId) return 0;
       let n = 0;
       const reason = msg.kind === "archived" ? "space was archived" : "space access revoked";
       for (const c of connections) {
         if (c.tenant !== msg.tenant) continue;
         if (msg.userId && c.userId !== msg.userId) continue;
-        n += await c.revokeSpace(msg.spaceId, reason);
+        if (msg.kind === "member_role_changed") {
+          if (msg.role === "viewer") n += await c.revokeSpace(msg.spaceId, reason);
+          if (msg.role === "owner" || msg.role === "editor" || msg.role === "viewer") c.membershipChanged(msg.spaceId, msg.role);
+        } else if (msg.kind === "archived" || msg.kind === "member_removed") {
+          c.membershipLost(msg.spaceId, msg.kind === "archived");
+          n += await c.revokeSpace(msg.spaceId, reason);
+        }
       }
       return n;
     },

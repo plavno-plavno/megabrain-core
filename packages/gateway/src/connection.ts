@@ -1276,6 +1276,23 @@ export class ClientConnection {
     await this.deps.runtime.completeDeviceCall(pending.workflowId, pending.activityId, outcome);
   }
 
+  /** Only send the access change. The user's authenticated Space list supplies invitation details. */
+  membershipChanged(spaceId: string, role: "owner" | "editor" | "viewer"): void {
+    if (this.closed) return;
+    this.socket.send({ type: "space.member_role_changed", spaceId, role });
+    // Subscribe to newly accessible spaces without waiting for a reconnect.
+    if (this.deps.listUserSpaces) void this.pushUnreadSnapshot().catch(() => undefined);
+  }
+
+  membershipLost(spaceId: string, archived: boolean): void {
+    if (this.closed) return;
+    if (archived) {
+      if (this.spaceRefs.has(spaceId) || this.activitySubs.has(spaceId)) this.socket.send({ type: "space.archived", spaceId });
+    } else {
+      this.socket.send({ type: "space.member_removed", spaceId });
+    }
+  }
+
   /** Close subscriptions for a revoked/archived Space while keeping the connection open for the personal harness. */
   async revokeSpace(spaceId: string, reason: string): Promise<number> {
     if (this.closed) return 0;
