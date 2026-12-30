@@ -47,6 +47,7 @@ export interface ToolHandler {
 export interface ExecuteToolInput {
   readonly verificationOnly?: boolean;
   readonly teamBatch?: string;
+    checkApprover?: boolean;
   readonly runId: string;
   readonly workflowId: string;
   readonly toolCallId: string;

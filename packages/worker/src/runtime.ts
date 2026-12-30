@@ -586,6 +586,10 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
   ];
   const tools = createToolActivities({
     handlers, permissions, blobs,
+    async canApprove(spaceId, userId) {
+      const member = await cortex.getSpaceMember(spaceId, userId);
+      return member.spaceId === spaceId && member.userId === userId && ["editor","owner"].includes(member.role);
+    },
     async claimTeamWrite(key, runId) {
       // Keep ownership for this batch across retries, worker restarts and late sibling calls.
       return (await redis.set(key, runId, "EX", 86400, "NX")) === "OK" || (await redis.get(key)) === runId;

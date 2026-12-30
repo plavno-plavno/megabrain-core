@@ -11,6 +11,7 @@ export const RUN_REVOKED_ERROR_TYPE = "RunRevoked";
 export const QUOTA_EXCEEDED_ERROR_TYPE = "QuotaExceededError";
 
 export interface ToolActivityDeps {
+  readonly canApprove?: (spaceId: string, userId: string) => Promise<boolean>;
   readonly claimTeamWrite?: (key: string, runId: string) => Promise<boolean>;
   readonly handlers: readonly ToolHandler[];
   /** Verifying a call against the authorization token (spec `run-authorization`, "Local token verification"). */
@@ -48,6 +49,10 @@ export function createToolActivities(deps: ToolActivityDeps) {
       const route = routeTool(input.tool);
       const handler = handlerFor(input.tool);
       if (!route || !handler) return { ok: false, error: { code: "tool_unavailable", message: `tool ${input.tool} is not available` } };
+
+      if (input.checkApprover && input.spaceId && !(await deps.canApprove?.(input.spaceId, input.userId))) {
+        return { ok: false, error: { code: "denied", message: "Space access changed before execution." } };
+      }
 
       // Registry and connection tools are authorized only by the run's authorization token.
       let allowedConnections: string[] | undefined;

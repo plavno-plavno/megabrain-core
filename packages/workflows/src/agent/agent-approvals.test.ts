@@ -112,12 +112,17 @@ describe("agent-workflow: Второе решение и посторонний 
       t.env.client.workflow.start("agentWorkflow", {
         taskQueue: t.taskQueue,
         workflowId: `wf-second-decision-${Date.now()}`,
-        args: [runInput({ kind: "farm" })],
+        args: [runInput({ kind: "farm", spaceId:"spc_a", threadId:"thread", streamKey:"thread/acme/spc_a/thread" })],
       }),
     );
     try {
       await until(() => t.published.some((e) => e.type === "approval.request"));
       const reqEvent = t.published.find((e) => e.type === "approval.request") as { requestId: string };
+
+      const batch = t.streamPublishes.find(p => p.events.some(e=>e.type==="approval.request"));
+      expect(batch?.agentEvents).toContainEqual(expect.objectContaining({type:"approval.requested",user:"user:42",requestId:reqEvent.requestId}));
+      expect(batch?.events).toContainEqual(expect.objectContaining({type:"task.update",status:"waiting_approval",initiatedBy:"user:42"}));
+      expect(reqEvent).toMatchObject({spaceId:"spc_a",expiresAt:expect.any(String)});
 
       // An unauthorized user cannot submit a decision.
       await expect(

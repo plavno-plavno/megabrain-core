@@ -1,6 +1,6 @@
 /** Agent loop types (spec `agent-workflow`; design, decisions 2, 4, 7, 8). Data only: workflow code is deterministic. */
 import type { HarnessEngine } from "@megabrain/contracts/cortex";
-import type { AgentEvent, ApprovalPolicy, CitationRef, ContextSearchHit, QuotaExceededDetail, QuotaTokenBudget, StreamEventDraft } from "@megabrain/contracts";
+import type { AgentEvent, MessageMeta, Revision, ApprovalPolicy, CitationRef, ContextSearchHit, QuotaExceededDetail, QuotaTokenBudget, StreamEventDraft } from "@megabrain/contracts";
 
 export type RunKind = "harness" | "farm";
 export type RiskClassName = "read" | "write" | "external" | "irreversible";
@@ -46,8 +46,8 @@ export interface ToolCallData {
 
 export type ChatMessageData = {
   readonly messageId?: string;
-  readonly meta?: import("@megabrain/contracts").MessageMeta;
-  readonly versions?: import("@megabrain/contracts").Revision[];
+  readonly meta?: MessageMeta;
+  readonly versions?: Revision[];
   readonly siblings?: string[];
 } & (
   | { readonly role: "user"; readonly content: string }
@@ -84,6 +84,7 @@ export type ApprovalScope = "call" | "session";
 
 /** Pending approval request; carried across Continue-As-New. */
 export interface PendingApproval {
+  readonly expiresAt?: string;
   readonly requestId: string;
   readonly toolCallId: string;
   readonly tool: string;
@@ -133,7 +134,7 @@ export interface TurnState {
 }
 
 export interface QueuedMessage {
-  readonly meta?: import("@megabrain/contracts").MessageMeta;
+  readonly meta?: MessageMeta;
   readonly siblings?: string[];
   readonly clientMessageId: string;
   readonly text: string;

@@ -14,6 +14,7 @@ import {
 } from "@megabrain/contracts";
 import type { SessionTokenClaims, UserSpaceSummary } from "@megabrain/contracts/cortex";
 import {
+  inboxStream,
   emptyCategoryTotals,
   matchSpacesInMemory,
   type DeviceBridge,
@@ -181,7 +182,7 @@ export class ClientConnection {
         return;
       }
       case "stream.resume":
-        return this.onResume(m.cursor);
+        return this.onResume(m.cursor, m.approvalInbox === true);
       case "space.subscribe":
         return this.onSpaceSubscribe(m);
       case "space.unsubscribe":
@@ -285,6 +286,13 @@ export class ClientConnection {
       }
     }
     const send = (e: StreamEvent): void => {
+      // Older retained Redis entries contain raw approvals; never replay them to subscribers.
+      if (e.type === "approval.request" || e.type === "approval.resolved") return;
+      if (e.type === "tool.started" && e.summary) {
+        const {summary: _summary, ...safe} = e;
+        this.socket.send(safe);
+        return;
+      }
       const ids = e.type === "thread.message" && !e.addressedAgentIds ? recipients.get(e.messageId) : undefined;
       this.socket.send(ids && e.type === "thread.message" ? { ...e, addressedAgentIds: ids } : e);
     };
@@ -1241,6 +1249,55 @@ export class ClientConnection {
     }
   }
 
+  private inboxRevision = 0;
+  private inboxEnabled = false;
+  private readonly blockedSpaces = new Set<string>();
+  private readonly legacyPending = new Map<string, {spaceId: string; threadId: string}>();
+  private legacySeq = 0;
+
+  private async refreshInbox(): Promise<void> {
+    const revision = ++this.inboxRevision;
+    const rows = await this.deps.hub.approvals(this.tenant, this.userId);
+    const spaces = [...new Set(rows.flatMap(r => r.spaceId ? [r.spaceId] : []))];
+    const allowed = new Set<string>();
+    await Promise.all(spaces.map(async space => {
+      const member = await this.deps.spaceAccess?.getMember(this.tenant, space, this.userId);
+      if (member && member.userId === this.userId && member.spaceId === space && member.role !== "viewer") allowed.add(space);
+    }));
+    if (this.closed || revision !== this.inboxRevision) return;
+    const items = rows.filter(row => row.initiatedBy === this.userId &&
+      (!row.spaceId || (allowed.has(row.spaceId) && !this.blockedSpaces.has(row.spaceId))) &&
+      (row.outcome || !row.expiresAt || Date.parse(row.expiresAt) > Date.now()));
+    if (this.inboxEnabled) {
+      this.socket.send({type:"approval.inbox",items});
+      return;
+    }
+    // Older clients only understand individual cards. Synthetic cursors below the
+    // first Redis entry cannot skip real messages on the next thread subscription.
+    for (const row of items) {
+      if (!row.spaceId || !row.threadId || row.outcome || this.legacyPending.has(row.requestId)) continue;
+      this.legacyPending.set(row.requestId,{spaceId:row.spaceId,threadId:row.threadId});
+      this.socket.send({...row, type:"approval.request", cursor:"0-"+(++this.legacySeq)});
+    }
+    for (const [requestId,context] of this.legacyPending) {
+      const current = items.find(r=>r.requestId===requestId);
+      if (current && !current.outcome) continue;
+      this.legacyPending.delete(requestId);
+      this.socket.send({type:"approval.resolved",...context,requestId,cursor:"0-"+(++this.legacySeq),outcome:current?.outcome ?? "withdrawn"});
+    }
+  }
+
+  private async subscribeInbox(): Promise<void> {
+    const key = inboxStream(this.tenant,this.userId);
+    this.subscriptions.get(key)?.();
+    const refresh = () => {void this.refreshInbox().catch(()=>this.error("unavailable","Cannot refresh approvals","approval.inbox"));};
+    const cursor = await this.deps.hub.lastCursor(key);
+    let sub = await this.deps.hub.subscribe(key, cursor, refresh);
+    if (sub.stale) sub = await this.deps.hub.subscribe(key, undefined, refresh);
+    if (!sub.stale) this.subscriptions.set(key,sub.unsubscribe);
+    await this.refreshInbox();
+  }
+
   private async onDecision(requestId: string, decisionId: string, decision: "approve" | "reject"): Promise<void> {
     const workflowId = requestId.split("|")[0];
     if (!workflowId) {
@@ -1248,20 +1305,40 @@ export class ClientConnection {
       return;
     }
     try {
+      if (workflowId !== this.harnessId) {
+        // Legacy request ids do not carry trustworthy space or recipient information.
+        const snap = await this.deps.runtime.snapshot(workflowId);
+        const owner = snap?.approvalOwner;
+        if (!owner || owner.userId !== this.userId || owner.tenant !== this.tenant ||
+            !snap?.pendingApprovals.some(p=>p.requestId===requestId)) throw new ApprovalRejectedError();
+        if (owner.spaceId) {
+          const access = this.deps.spaceAccess;
+          if (!access || this.blockedSpaces.has(owner.spaceId)) throw new ApprovalRejectedError();
+          await access.invalidate(this.tenant,owner.spaceId,this.userId);
+          const member = await access.getMember(this.tenant,owner.spaceId,this.userId);
+          if (!member || member.role === "viewer" || member.userId !== this.userId || member.spaceId !== owner.spaceId)
+            throw new ApprovalRejectedError();
+        }
+      }
       await this.deps.runtime.decideApproval(workflowId, { requestId, decisionId, decision, userId: this.userId });
     } catch (e) {
       if (e instanceof ApprovalRejectedError) {
-        this.error("conflict", "approval request is already decided, withdrawn or not addressed to you", "approval.decision");
+        this.error("conflict", "Approval unavailable", "approval.decision");
+        if (this.inboxEnabled) await this.refreshInbox();
         return;
       }
       this.error("timeout", "approval decision was not confirmed in time, retry", "approval.decision");
     }
   }
 
-  private async onResume(cursor: string | undefined): Promise<void> {
+  private async onResume(cursor: string | undefined, inbox: boolean): Promise<void> {
+    this.inboxEnabled = inbox;
     this.subscriptions.get(this.harnessId)?.();
     this.subscriptions.delete(this.harnessId);
-    const send = (e: StreamEvent): void => this.socket.send(e);
+    const send = (e: StreamEvent): void => {
+      if (inbox && (e.type === "approval.request" || e.type === "approval.resolved")) return;
+      this.socket.send(e);
+    };
     let sub = await this.deps.hub.subscribe(this.harnessId, cursor, send);
     if (sub.stale) {
       // Cursor is older than retained history: send workflow snapshot instead of silently skipping (spec "Cursor outside retained stream").
@@ -1271,7 +1348,7 @@ export class ClientConnection {
         type: "stream.snapshot",
         cursor: last ?? "0-0",
         messages: toShownMessages(snap?.messages ?? []).map((m) => ({ ...m, originConversationId: snap?.conversationId })),
-        pendingApprovals: (snap?.pendingApprovals ?? []).map((p) => ({
+        pendingApprovals: inbox ? [] : (snap?.pendingApprovals ?? []).map((p) => ({
           requestId: p.requestId,
           tool: p.tool,
           args: p.args,
@@ -1284,6 +1361,7 @@ export class ClientConnection {
       if (sub.stale) return;
     }
     this.subscriptions.set(this.harnessId, sub.unsubscribe);
+    await this.subscribeInbox();
   }
 
   private async snapshotWhenReady() {
@@ -1324,7 +1402,9 @@ export class ClientConnection {
   /** Only send the access change. The user's authenticated Space list supplies invitation details. */
   membershipChanged(spaceId: string, role: "owner" | "editor" | "viewer"): void {
     if (this.closed) return;
+    if (role !== "viewer") this.blockedSpaces.delete(spaceId);
     this.socket.send({ type: "space.member_role_changed", spaceId, role });
+    void this.refreshInbox().catch(()=>undefined);
     // Subscribe to newly accessible spaces without waiting for a reconnect.
     if (this.deps.listUserSpaces) void this.pushUnreadSnapshot().catch(() => undefined);
   }
@@ -1341,6 +1421,8 @@ export class ClientConnection {
   /** Close subscriptions for a revoked/archived Space while keeping the connection open for the personal harness. */
   async revokeSpace(spaceId: string, reason: string): Promise<number> {
     if (this.closed) return 0;
+    this.blockedSpaces.add(spaceId);
+    void this.refreshInbox().catch(()=>undefined);
     this.activitySubs.get(spaceId)?.();
     this.activitySubs.delete(spaceId);
     const refs = this.spaceRefs.get(spaceId);

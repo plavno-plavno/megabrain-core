@@ -63,6 +63,7 @@ export interface ToolActivities {
     runId: string;
     workflowId: string;
     teamBatch?: string;
+    checkApprover?: boolean;
     toolCallId: string;
     tool: string;
     input: unknown;

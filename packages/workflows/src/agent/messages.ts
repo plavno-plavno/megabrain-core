@@ -47,6 +47,7 @@ export const switchConversationUpdate = defineUpdate<ConversationResult, [{ user
 export const readConversationUpdate = defineUpdate<ConversationResult, [{ userId: string; conversationId: string }]>("readConversation");
 
 export interface RunSnapshot {
+  readonly approvalOwner?: { tenant: string; userId: string; spaceId?: string; threadId?: string; runId: string };
   /** `false` while a new execution run is loading the conversation and initializing: the snapshot is incomplete and must be requested again later. */
   readonly ready: boolean;
   readonly status: "running" | "waiting_approval" | "idle" | RunStatus;

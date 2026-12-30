@@ -269,6 +269,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         if (d.userId !== input.userId) throw new Error("approval decision is accepted only from the approver");
         if (decidedRequests.has(d.requestId)) throw new Error("approval request is already decided");
         if (!pending.has(d.requestId)) throw new Error("unknown approval request");
+        const deadline = pending.get(d.requestId)?.expiresAt;
+        if (deadline && Date.parse(deadline) <= Date.now()) throw new Error("approval expired");
       },
     },
   );
@@ -277,6 +279,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     status,
     agent: { id: input.agentId, version: agentVersion },
     messages,
+    approvalOwner: { tenant: input.tenant, userId: input.userId, runId: input.runId,
+      ...(input.spaceId ? { spaceId: input.spaceId } : {}), ...(input.threadId ? { threadId: input.threadId } : {}) },
     pendingApprovals: [...pending.values()],
     usage,
     conversationId,
@@ -428,6 +432,13 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
               } as StreamEventDraft),
         )
       : events;
+    // A thread only needs progress. The activity routes the private approval separately.
+    if (input.spaceId && !isSilentDelegated && events.some(e=>e.type==="approval.request" || e.type==="approval.resolved")
+      && patched("private-approval-progress-v1")) {
+      decorated.push({type:"task.update",taskId:workflowId,kind:"agent_run",title:taskTitle,
+        status:pending.size ? "waiting_approval":"running",initiatedBy:input.userId,spaceId:input.spaceId,
+        ...(input.threadId ? {threadId:input.threadId}:{}), ...(spaceAuthor ? {author:spaceAuthor}:{})});
+    }
     const batch = agentEvents;
     agentEvents = [];
     await run.publishStream({
@@ -1370,6 +1381,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
           args: cs.workspacePlan ?? (typeof call.input === "object" && call.input !== null ? (call.input as Record<string, unknown>) : { input: call.input }),
           scope: ask.scope,
           policy: tool.approval,
+          ...(input.spaceId && patched("space-approval-deadline-v1") ? {expiresAt:new Date(Date.now()+86400000).toISOString()} : {}),
           ...(emitReason ? { reason: emitReason } : {}),
         };
         pending.set(requestId, req);
@@ -1382,6 +1394,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
             requestId,
             tool: call.tool,
             args: req.args,
+            ...(req.expiresAt ? {expiresAt:req.expiresAt}:{}),
             runId: input.runId,
             agent: { id: input.agentId, version: agentVersion },
             scope: ask.scope,
@@ -1395,7 +1408,19 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     if (cs.status === "waiting") {
       const requestId = `${workflowId}|${call.id}`;
       setStatus("waiting_approval");
-      await condition(() => decisions.has(requestId) || cancelled !== undefined || needsContinueAsNew());
+      const readyForDecision = () => decisions.has(requestId) || cancelled !== undefined || needsContinueAsNew();
+      const deadline = pending.get(requestId)?.expiresAt;
+      if (!deadline) await condition(readyForDecision);
+      else if (!(await condition(readyForDecision, Math.max(1, Date.parse(deadline)-Date.now()))) && !readyForDecision()) {
+        pending.delete(requestId);
+        decidedRequests.add(requestId);
+        setStatus("running");
+        emit({ type:"approval.decided", requestId, tool:call.tool, decision:"expired", decidedBy:"user" });
+        await publish([{type:"approval.resolved",requestId,outcome:"expired"}]);
+        cs.status="done";
+        cs.result=toolError(call,"expired","Approval expired. Do not retry without a new instruction.");
+        return "ok";
+      }
       if (!decisions.has(requestId)) {
         if (cancelled) throw new CancelledDuringWait();
         return "continue_as_new";
@@ -1450,12 +1475,13 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       cs.result = toolError(call, "limit_exceeded", "The action was not started because the budget was exhausted.");
       return "ok";
     }
-    const summary = summarizeToolCall(call.tool, call.input);
+    const summary = input.spaceId ? undefined : summarizeToolCall(call.tool, call.input);
     if (!isSilentDelegated) await publish([{ type: "tool.started", toolCallId: call.id, tool: call.tool, ...(summary ? { summary } : {}) }]);
     const started = Date.now();
     let out: ToolOutcomeData;
     try {
       out = await acts.executeTool({
+        ...(input.spaceId && decidedRequests.has(`${workflowId}|${call.id}`) ? {checkApprover:true}:{}),
         ...(input.verificationOnly ? { verificationOnly: true } : {}),
         ...(input.teamBatch ? { teamBatch: input.teamBatch } : {}),
         runId: input.runId,

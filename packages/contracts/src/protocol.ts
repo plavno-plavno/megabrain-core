@@ -363,6 +363,7 @@ export const TaskPause = z.object({ type: z.literal("task.pause"), taskId: id })
 
 export const StreamResume = z.object({
   type: z.literal("stream.resume"),
+  approvalInbox: z.boolean().optional(),
   /** Cursor of the last received event; without a cursor, streams from the start of retained history. */
   cursor: Cursor.optional(),
 });
@@ -725,6 +726,7 @@ export const PageProgress = z.object({
 
 export const ApprovalRequest = z.object({
   type: z.literal("approval.request"),
+  expiresAt: z.string().optional(),
   ...streamed,
   spaceId: id.optional(),
   threadId: id.optional(),
@@ -750,6 +752,15 @@ export const ApprovalResolved = z.object({
   requestId: id,
   outcome: z.enum(["approved", "rejected", "withdrawn", "expired"]),
 });
+
+/** Out-of-band private projection. Independent of conversation and thread cursors. */
+export const ApprovalInbox = z.object({
+  type: z.literal("approval.inbox"),
+  items: z.array(ApprovalRequest.omit({type:true,cursor:true}).extend({
+    initiatedBy: id, at: z.string(), outcome: ApprovalResolved.shape.outcome.optional(),
+  })),
+});
+export type ApprovalInbox = z.infer<typeof ApprovalInbox>;
 
 export const TaskUpdate = z.object({
   type: z.literal("task.update"),
@@ -1119,6 +1130,7 @@ export const ErrorMessage = z.object({
 });
 
 export const ServerMessage = z.discriminatedUnion("type", [
+  ApprovalInbox,
   ReactionEvent,
   AssistantDelta,
   AssistantReset,

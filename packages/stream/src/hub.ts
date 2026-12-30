@@ -1,3 +1,4 @@
+import { readInbox } from "./approval-inbox.js";
 import type { Redis } from "ioredis";
 import type { StreamEvent } from "@megabrain/contracts";
 import { parseCursor, type RedisStreamPort } from "./redis-stream.js";
@@ -77,6 +78,8 @@ export class StreamHub {
   lastCursor(streamKey: string): Promise<string | undefined> {
     return this.port.lastCursor(streamKey);
   }
+
+  approvals(tenant: string, user: string) { return readInbox(this.port, tenant, user); }
 
   get size(): number {
     return this.totalSubs;

@@ -1,6 +1,7 @@
 import { AgentEvent, type AuthorAttribution, type StreamEventDraft } from "@megabrain/contracts";
 import type { Redis } from "ioredis";
 import {
+  recordApproval,
   compactThreadPreview,
   formatMessageBodyForSearch,
   stripAttachmentsForSearch,
@@ -196,7 +197,17 @@ export function createStreamActivities(
         for (const e of input.agentEvents) pipe.xadd(outbox.key ?? AGENT_EVENTS_OUTBOX, "*", "e", JSON.stringify(AgentEvent.parse(e)));
         await pipe.exec();
       }
-      for (const e of input.events) await port.publish(input.streamKey, e);
+      for (const e of input.events) {
+        if (e.type === "approval.request" || e.type === "approval.resolved") {
+          const addressed = await recordApproval(port, e, input.agentEvents ?? []);
+          // Never fall back to broadcasting a private request, including old workflow histories.
+          if (input.streamKey.startsWith("thread/") || e.spaceId) {
+            if (!addressed) throw new Error("Space approval missing its workflow recipient");
+            continue;
+          }
+        }
+        await port.publish(input.streamKey, e);
+      }
 
       if (!threadSync) return;
 

@@ -11,6 +11,7 @@ export {
   type StreamPortOptions,
   type StreamRecord,
 } from "./redis-stream.js";
+export { recordApproval, inboxStream } from "./approval-inbox.js";
 export { StreamHub, type StreamListener, type SubscribeResult } from "./hub.js";
 export { PresenceRegistry, SpacePresenceRegistry, type DevicePresence, type SpaceMemberPresence } from "./presence.js";
 export {
