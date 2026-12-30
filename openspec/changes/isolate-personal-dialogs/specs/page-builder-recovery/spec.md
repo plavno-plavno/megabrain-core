@@ -1,10 +1,18 @@
 # Spec Delta
 ## Purpose
-Keep page generation within a bounded number of fruitless calls.
+Быстрое исправление страниц с контролем версии и расходов.
 ## ADDED Requirements
-### Requirement: Bound exploration
-The builder SHALL expose available editable paths and stop repeated read failures without automatically launching another build.
-#### Scenario: Missing source
-- **WHEN** a builder guesses unavailable source files
-- **THEN** it receives the actual editable paths and instructions for creating missing files
-- **AND** repeated failures without progress stop the attempt and preserve a resumable draft when available
+### Requirement: Правки проекта
+Page Builder SHALL предоставлять состояние проекта, буквальный поиск и точечную замену для авторизованного черновика.
+#### Scenario: Изменилась версия
+- **WHEN** между поиском и правкой исходники изменились
+- **THEN** правка отклоняется без изменения файлов и проверок
+#### Scenario: Исправление опубликованной страницы
+- **WHEN** тот же владелец в исходном диалоге запрашивает доработку страницы с доступными исходниками
+- **THEN** новая сессия получает копию исходников и проходит проверки заново
+### Requirement: Остановка неудачных попыток
+Агент SHALL ограничивать повторы и сохранять доступный черновик после остановки.
+#### Scenario: Недоступный путь
+- **WHEN** агент запрашивает отсутствующий исходник
+- **THEN** возвращается ограниченный список доступных путей
+- **AND** серия неудачных попыток останавливается без повторной генерации в том же ходе

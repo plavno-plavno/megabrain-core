@@ -1,13 +1,13 @@
 # Spec Delta
 ## Purpose
-Allow independent personal turns with one authenticated owner.
+Независимая работа в нескольких личных диалогах.
 ## ADDED Requirements
-### Requirement: Preserve the source of each personal turn
-The service SHALL process independent dialogs concurrently, order messages within each dialog and preserve approvals and access checks.
-#### Scenario: Leave a running turn
-- **WHEN** an owner opens B while A waits for a tool
-- **THEN** B can answer before A finishes and only A receives the delayed answer and artifacts
-- **AND** the owner is notified without copying the answer to B
-#### Scenario: Read another user's dialog
-- **WHEN** a caller supplies another owner's identity
-- **THEN** the workflow denies the read or switch
+### Requirement: Изоляция выполняющихся ходов
+Сервис SHALL исполнять ходы разных диалогов независимо и сохранять порядок сообщений внутри одного диалога.
+#### Scenario: Переход во время работы
+- **WHEN** владелец открывает Б во время ожидания инструмента или согласования в А
+- **THEN** ответ в Б может завершиться раньше А, а поздний ответ и пути файлов из А остаются в А
+- **AND** владелец получает уведомление без текста ответа
+#### Scenario: Чужой диалог
+- **WHEN** пользователь запрашивает чужую историю или пытается принять чужое согласование
+- **THEN** запрос отклоняется

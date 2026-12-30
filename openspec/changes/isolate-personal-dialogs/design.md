@@ -1,10 +1,14 @@
 # Design
 ## Context
-The owner harness owns history, quota and approval authority. The selected transcript is currently also the mutable input of the running turn.
+Один процесс Temporal обслуживает все личные диалоги владельца. Раньше смена диалога заменяла историю, которую использовал текущий ход.
 ## Goals / Non-Goals
-Keep the selected conversation shared across the owner's devices. Allow concurrent work across conversations. Preserve the existing client protocol.
+Владелец может открыть другой диалог и получить ответ, пока предыдущий ход ждёт инструмент или согласование. Выбор диалога остаётся общим для устройств одного аккаунта. Квоты сохраняются.
 ## Decisions
-Capture a transcript and id at dispatch. Keep busy transcripts addressable until they can be archived. Preserve ordering per id and defer rollover until work drains. Tag personal stream events and filter at the gateway. Keep private approvals outside the visible transcript. Use a Temporal patch for history compatibility.
-A page read is not a write. Report bounded path hints and count exploration separately from verified progress. Stop automatic re-delegation on a failed attempt.
+- При запуске ход получает ссылку на собственную историю, идентификатор, устройство и область отмены. Для одного владельца одновременно исполняется до четырёх ходов в разных диалогах. Внутри каждого диалога сохраняется порядок сообщений.
+- Активный диалог остаётся доступным для чтения и возврата. После завершения фонового хода процесс сохраняет историю в архиве. При переносе процесса Temporal дожидается окончания параллельной работы или переносит единственный ход с ожидающим согласованием.
+- Шлюз сверяет originConversationId с выбором владельца как для новых событий, так и при восстановлении соединения. Это касается текста ответа, прогресса страницы и результатов инструментов. Личные согласования идут в отдельный почтовый ящик владельца.
+- Page Builder видит операции page.inspect, page.search и page.patch только при наличии права page.write_files. Они работают с черновиком текущего запуска через существующую последовательную очередь песочницы. Поиск буквальный, до 12 фрагментов. В ответе inspect до 40 путей за раз. Ревизия охватывает исходники и удаления. Изменение требует совпадения ревизии и однозначного текста замены.
+- При доработке личной страницы сервер находит подтверждение публикации в истории текущего диалога. Предыдущая сессия должна совпадать по владельцу, организации, диалогу и пути. Исходники доступны до часа с последней записи в Redis. Новая попытка проходит авторизацию, сборку и проверки заново. После истечения срока остаётся обычная доработка HTML.
+- После пяти ошибок чтения или 24 запросов на изучение без записи исходников агент останавливается. При потере сборки проверка сбрасывает устаревшее состояние. Два конфликта проверки без новой сборки останавливают запуск. При ошибке генерации для следующей попытки нужен новый запрос.
 ## Risks / Trade-offs
-Bound parallelism and retain quota checks. Validate the exact overlap and delayed completion with Temporal. Keep older clients compatible and avoid printing user content in diagnostics.
+Смена диалога может кратковременно отклоняться при переносе процесса, смене истории или наличии ещё не разобранного входящего сообщения. Прошлые опубликованные страницы без исходников нельзя восстановить из кеша задним числом. Срок хранения черновика ограничен.

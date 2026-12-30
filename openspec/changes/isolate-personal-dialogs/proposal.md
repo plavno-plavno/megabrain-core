@@ -1,14 +1,15 @@
 # Proposal
 ## Why
-A page generation occupied the only personal conversation for over thirteen minutes. The builder repeatedly guessed unavailable paths and retried the entire generation.
+Один долгий запуск генерации страницы блокировал остальные личные диалоги владельца. При неудаче агент многократно читал несуществующие файлы и повторно запускал генерацию.
 ## What Changes
-- Allow an owner to leave a busy personal chat and work in another one. Route late results to their source and notify the owner.
-- Report the editable file inventory, bound unsuccessful exploration and retain the draft without an automatic second attempt.
+- Разделить историю и выполнение ходов в разных личных диалогах. Отправлять владельцу уведомление о завершении фонового хода.
+- Показывать Page Builder состояние проекта и доступные пути. Дать ему поиск по исходникам и точечные правки с проверкой версии.
+- Сохранять исходники новых личных страниц в пределах срока хранения сессии. Останавливать бесплодные повторы.
 ## Capabilities
 ### New Capabilities
 - dialog-execution
 - page-builder-recovery
 ### Modified Capabilities
-Existing owner archive and page verification contracts remain compatible.
+Существующие проверки владельца и допуска страницы к публикации сохраняются.
 ## Impact
-Temporal agent, stream, gateway and built-in page tools. No user data migration or increased token quotas.
+Изменения касаются Temporal, шлюза, инструментов страниц и обработки потока событий. Клиент продолжает использовать прежние команды.

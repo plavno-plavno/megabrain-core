@@ -1,18 +1,18 @@
 # Test Plan
 ## Уровни тестов
-Unit tests for tools and gateway. Temporal integration for scheduling.
+Модульные тесты инструментов и шлюза, интеграционные тесты с локальным Temporal и воспроизведение истории.
 ## Исполнители
-Core developers run Vitest and TypeScript checks.
+Разработчики Core запускают Vitest и TypeScript.
 ## Матрица трассировки
 ### dialog-execution
-Switch, overlap, return, unauthorized read, filtering, notification.
+agent-conversations, agent-can, agent-approvals, agent-quotas и gateway/conversations.
 ### page-builder-recovery
-Missing path, malformed read, repeated errors, saved draft.
+page-generation, page-resume, page-create и deepseek-harness.
 ## Ручные проверки
-Verify deployed version and worker readiness without posting to a user chat.
+После выкладки проверить готовность сервиса и контрольные суммы. Не отправлять сообщения от имени пользователя.
 ## Сквозные сценарии
-Hold the first response, answer in a second conversation and return to the first.
+Задержать результат генерации в А, ответить в Б, завершить А и вернуться. Найти фрагмент, заменить его и повторить правку со старой ревизией.
 ## Критерии приёмки
-No mixed responses or duplicate automatic generation.
+Нет смешанных ответов, повторной генерации после неудачи или перезаписи более новой версии.
 ## Данные и стенды
-Use synthetic messages and a temporary Temporal test environment.
+Синтетические диалоги, тестовый сервер Temporal, воспроизведение полученных ранее результатов без вызова модели.
