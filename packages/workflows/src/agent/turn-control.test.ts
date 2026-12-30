@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { callTools, reply, tool } from "../testing/agent-env.js";
-import { callKey, decideStep, failedDelivery, missingReceipt, orderReceipt, singleAttempt, stalled } from "./turn-control.js";
+import { callKey, decideStep, deliveryFailure, missingReceipt, orderReceipt, singleAttempt, stalled } from "./turn-control.js";
 import { workingContext, WINDOW_CHARS } from "./working-context.js";
 import type { ChatMessageData, TurnState } from "./types.js";
 
@@ -14,10 +14,25 @@ describe("turn decisions", () => {
       { role: "tool", tool: edit, toolCallId: "a", isError: true, output: { error: { code: "conflict" } } },
       { role: "tool", tool: edit, toolCallId: "b", output: { content: { path: "b" } } },
     ];
-    expect(failedDelivery(history, 0)).toBe(edit);
+    expect(deliveryFailure(history, 0)).toEqual({ tool: edit });
     history.push({ role: "assistant", content: "", toolCalls: [{ id: "c", tool: edit, input: { path: "a" } }] },
       { role: "tool", tool: edit, toolCallId: "c", output: { content: { path: "a" } } });
-    expect(failedDelivery(history, 0)).toBeUndefined();
+    expect(deliveryFailure(history, 0)).toBeUndefined();
+  });
+
+  it("preserves replay behavior and never exposes internal file errors", () => {
+    const tool = "doc.create@1";
+    const history: ChatMessageData[] = [
+      { role: "assistant", content: "", toolCalls: [{ id: "a", tool, input: "{bad" }] },
+      { role: "tool", tool, toolCallId: "a", isError: true, output: { error: { code: "invalid_input" } } },
+      { role: "assistant", content: "", toolCalls: [{ id: "b", tool, input: { slug: "memo" } }] },
+      { role: "tool", tool, toolCallId: "b", output: { path: "memo.docx" } },
+    ];
+    expect(deliveryFailure(history, 0, false)).toEqual({ tool });
+    expect(deliveryFailure(history, 0)).toBeUndefined();
+    history.push({ role: "tool", tool, toolCallId: "b", isError: true,
+      output: { error: { code: "not_found", message: "private data" } } });
+    expect(deliveryFailure(history, 0)).toEqual({ tool });
   });
 
   it("never dispatches truncated actions, filtered output or malformed batches", () => {

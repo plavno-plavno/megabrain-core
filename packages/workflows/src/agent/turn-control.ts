@@ -85,9 +85,28 @@ export function missingReceipt(tool: RunTool, input: unknown, output: unknown): 
       obj.success === false || obj.error || obj.status === "failed" || (typeof obj.text === "string" && !obj.text.trim())));
 }
 
-/** Validate actual delivery attempts. Free text alone cannot prove that an action was completed. */
-export function failedDelivery(messages: readonly ChatMessageData[], start: number): string | undefined {
-  const failed = new Map<string, string>();
+interface DeliveryFailure {
+  tool: string;
+  reason?: string;
+}
+
+// Only surface known messages. Raw tool errors can contain private data.
+function fileFailureReason(code: unknown, message: unknown): string | undefined {
+  if (code === "not_found" && message === "space does not exist") {
+    return "Файл не сохранён. Файловое хранилище этого пространства ещё не подключено. Повторите запрос позже.";
+  }
+  if (code === "quota_exceeded" && message === "space quota would be exceeded") {
+    return "Файл не сохранён. Недостаточно места в хранилище пространства.";
+  }
+  if (code === "forbidden") return "Файл не сохранён. Недостаточно прав для этой операции.";
+  if (code === "invalid_input") return "Файл не создан. Инструмент получил некорректные параметры.";
+  return undefined;
+}
+
+/** Keep the original failure keys and messages when replaying pre-patch histories. */
+export function deliveryFailure(messages: readonly ChatMessageData[], start: number, recoverFiles = true): DeliveryFailure | undefined {
+  const failed = new Map<string, DeliveryFailure>();
+  let malformedCreate: DeliveryFailure | undefined;
   const targets = new Map<string, string>();
   for (let i = start; i < messages.length; i++) {
     const m = messages[i]!;
@@ -107,10 +126,21 @@ export function failedDelivery(messages: readonly ChatMessageData[], start: numb
     // Redirected HTML saves are fulfilled by the separate page builder.
     const key = error?.code === "page_verification_required" || name === "page.create"
       ? "page.create" : JSON.stringify([name, targets.get(m.toolCallId)]);
-    if (!m.isError) failed.delete(key);
-    else failed.set(key, m.tool);
+    // A rejected payload with no destination never reached storage. A subsequent
+    // valid create can recover it, but cannot clear failures for other named files.
+    const reason = recoverFiles && artifactTool(name) ? fileFailureReason(error?.code, error?.message) : undefined;
+    if (reason && name === "doc.create" && !targets.has(m.toolCallId) && m.isError && error?.code === "invalid_input") {
+      malformedCreate = { tool: m.tool, reason };
+      continue;
+    }
+    if (!m.isError) {
+      failed.delete(key);
+      if (name === "doc.create" && targets.has(m.toolCallId)) malformedCreate = undefined;
+    } else {
+      failed.set(key, { tool: m.tool, ...(reason ? { reason } : {}) });
+    }
   }
-  return failed.values().next().value;
+  return failed.values().next().value ?? malformedCreate;
 }
 
 type Result = Extract<ChatMessageData, {role: "tool"}>;

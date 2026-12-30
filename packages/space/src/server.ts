@@ -618,7 +618,12 @@ export function buildSpaceServer(opts: SpaceServerOptions): SpaceServerInstance 
             [b.tenant, spaceId, kind, ownerUser, ownerUser],
           );
       // Repeated provisioning does not create a second space, but applies the quota.
-      if (r.rowCount === 0 && b.quotaBytes) await q.query("UPDATE spaces SET quota_bytes = $1", [b.quotaBytes]);
+      if (r.rowCount === 0 && b.quotaBytes) {
+        await q.query(
+          "UPDATE spaces SET quota_bytes = $1 WHERE tenant = $2 AND space_id = $3 AND quota_bytes IS DISTINCT FROM $1",
+          [b.quotaBytes, b.tenant, spaceId],
+        );
+      }
       return { created: r.rowCount === 1 };
     });
   });

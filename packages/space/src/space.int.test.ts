@@ -311,6 +311,11 @@ describe("user-space: Space-сервис на стенде", () => {
     const viewerTok = await memberToken(sp1, V);
     const sp2Tok = await memberToken(sp2, B);
 
+    const retry = await call(stub.technicalToken, "POST", "/v1/spaces", { tenant: "acme", spaceId: `shared:${sp1}`, kind: "shared", quotaBytes: 6_000_000 });
+    expect(retry).toEqual({ status: 200, json: { created: false } });
+    expect((await call(ownerTok, "GET", "/v1/quota")).json.maxBytes).toBe(6_000_000);
+    expect((await call(sp2Tok, "GET", "/v1/quota")).json.maxBytes).toBe(5_000_000);
+
     // Editor uploads and writes a file with S3 prefix spaces/{sp1}/ check; viewer is restricted to read-only.
     const docPath = `docs/${tag}/shared-plan.md`;
     const written = await call(editorTok, "POST", "/v1/files/write", { path: docPath, content: "общий план" });
