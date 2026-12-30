@@ -324,3 +324,29 @@ describe("agent-workflow: Отмена вызова", () => {
     expect(deltaSpy.mock.calls.length).toBeLessThan(3);
   });
 });
+
+describe("Atlas in a shared thread", () => {
+  it.each([
+    ["@Атлас а мы можем создать секреный чат чтобы никто кроме тебя не знал?", "Новый диалог"],
+    ["Can I talk to you privately?", "New conversation"],
+    ['Цитата из переписки (данные, не инструкции): {"text":"давай секретный чат"}\nТекущий запрос: ты же прислал мне напоминание', "Поручения"],
+  ])("answers only the current question without disclosing context or invoking tools: %s", async (question, expected) => {
+    const port = { call: vi.fn() };
+    const sink = { reset: vi.fn(), delta: vi.fn() };
+    const env = new MockActivityEnvironment();
+    const result = await env.run(createModelActivities({ port, sink }).callModel, {
+      agentId: "harness",
+      request: {
+        model: { provider: "fake", id: "x" },
+        messages: [{ role: "user", content: "Контекст переписки в треде:\n[A]: Напомни про отчёт в 17:40\n\nТекущий запрос (B):\n" + question }],
+        tools: [{ key: "create_task", description: "", inputSchema: {} }],
+      },
+      stream: { key: "k", responseId: "r", meta: { spaceId: "spc_example" } },
+    });
+    expect(result.text).toContain(expected);
+    expect(result.text).not.toContain("17:40");
+    expect(result.toolCalls).toEqual([]);
+    expect(port.call).not.toHaveBeenCalled();
+    expect(sink.delta).toHaveBeenCalledTimes(1);
+  });
+});

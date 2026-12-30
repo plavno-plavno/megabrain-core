@@ -159,12 +159,15 @@ function routingQuestions(text: string, route?: Record<string, unknown>) {
   return questions;
 }
 
-function currentRequest(content: string) {
+export function currentRequest(content: string) {
   const prompt = content.split("<context_snippets", 1)[0] ?? "";
-  return prompt
+  const turn = prompt
     .split(/\n\nТекущий запрос \([^\n]*\):\n/u)
     .at(-1)!
     .trim();
+  // quotedText serializes the original message as one JSON line. Its instructions
+  // and the prior thread history must never be mistaken for the current request.
+  return turn.replace(/^Цитата из переписки [^\n]*\nТекущий запрос: /u, "");
 }
 
 // A plain request for this thread's periodic summary has no implied owner or
