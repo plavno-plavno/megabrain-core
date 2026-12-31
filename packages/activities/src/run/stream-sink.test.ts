@@ -82,8 +82,33 @@ describe("streamDeltaSink coalescing (perf-commonize-stage-2, Task 1.2)", () => 
       request: { model: { provider: "f", id: "x" }, messages: [{ role: "user", content: "hi" }], tools: [] },
       stream: { key: "s2", responseId: "r2" },
     });
-    expect(pub2).toHaveLength(1);
+    expect(pub2).toHaveLength(2);
     expect(pub2[0]!.fast).toBe(true);
-    expect(pub2[0]!.draft).toMatchObject({ type: "assistant.delta", responseId: "r2", text: "Привет, мир!" });
+    expect(pub2[0]!.draft).toMatchObject({ type: "assistant.delta", responseId: "r2", text: "При" });
+    expect(pub2[1]!.draft).toMatchObject({ type: "assistant.delta", responseId: "r2", text: "вет, мир!" });
   });
+});
+
+it("flushes the first visible text once per step and records only durations and scope", async () => {
+  const { port, published } = createRecordingPort();
+  const onFirstText = vi.fn();
+  const acts = createModelActivities({
+    sink: streamDeltaSink(port, { coalesceMs: 5000 }), onFirstText,
+    port: { async call(_, hooks) {
+      await hooks!.onDelta?.(" ");
+      expect(published).toHaveLength(0);
+      await hooks!.onDelta?.("hello");
+      expect(published[0]?.draft).toMatchObject({ text: " hello", runId: "private" });
+      await hooks!.onDelta?.(" world");
+      expect(published).toHaveLength(1);
+      return { text: " hello world", toolCalls: [], finishReason: "stop", usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3 } };
+    } },
+  });
+  await new MockActivityEnvironment().run(acts.callModel, {
+    request: { model: { provider: "f", id: "x" }, messages: [], tools: [] },
+    stream: { key: "s", responseId: "r", meta: { spaceId: "s", threadId: "t", runId: "private" } },
+  });
+  expect(published[1]?.draft).toMatchObject({ text: " world" });
+  expect(onFirstText.mock.calls).toEqual([[{ scope: "space", queueMs: expect.any(Number), setupMs: expect.any(Number),
+    modelMs: expect.any(Number), publishMs: expect.any(Number) }]]);
 });

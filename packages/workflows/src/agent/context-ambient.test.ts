@@ -388,3 +388,27 @@ describe("context-ambient Temporal workflow (Tasks 4.3, 4.4, 4.5)", () => {
     });
   }, 60_000);
 });
+
+it("schedules Space context and running status together after setup, retrieving only once", async () => {
+  const input = runInput({ spaceId: "spc_q4", threadId: "t", streamKey: "thread/acme/spc_q4/t" });
+  const t = await createAgentTestEnv({
+    onRetrieveContext: async () => ({ hits: SAMPLE_HITS, containsSharedContext: true, degraded: false }),
+    model: () => reply("Проверено [S1]"),
+  });
+  try {
+    const handle = await t.env.client.workflow.start("agentWorkflow", {
+      workflowId: input.runId, taskQueue: t.taskQueue, args: [input],
+    });
+    await handle.result();
+    const events = (await handle.fetchHistory()).events ?? [];
+    const work = (name: string) => events.flatMap((e) => {
+      const a = e.activityTaskScheduledEventAttributes;
+      return a?.activityType?.name === name ? [Number(a.workflowTaskCompletedEventId)] : [];
+    });
+    expect(work("retrieveContext")).toHaveLength(1);
+    expect(work("retrieveContext")[0]).toBeGreaterThan(work("prepareRun")[0]!);
+    expect(work("retrieveContext")[0]).toBe(work("publishStream")[0]);
+    expect(work("callModel")[0]).toBeGreaterThan(work("retrieveContext")[0]!);
+    expect(JSON.stringify(t.modelCalls[0]?.request.messages)).toContain("context_snippets");
+  } finally { await t.teardown(); }
+}, 45000);

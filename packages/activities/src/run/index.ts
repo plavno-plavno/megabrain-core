@@ -21,5 +21,5 @@ export {
   type RunSetupData,
   type RunToolData,
 } from "./activities.js";
-export { createSpaceThreadActivities, type SpaceThreadActivityDeps } from "./space-thread.js";
+export { createSpaceThreadActivities, spaceAgentRunId, type SpaceThreadActivityDeps } from "./space-thread.js";
 export { createProvisioningActivities, ensureHarness, HARNESS_AGENT_ID, harnessId, type CreateSpace, type HarnessStarterDeps } from "./harness.js";

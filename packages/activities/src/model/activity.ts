@@ -40,6 +40,10 @@ export interface ModelActivityDeps {
   readonly sink?: DeltaSink;
   /** At most one heartbeat per this interval, in ms. */
   readonly heartbeatEveryMs?: number;
+  /** Per streamed model step, without user, model, thread or message identifiers. */
+  readonly onFirstText?: (sample: {
+    scope: "space" | "personal"; queueMs: number; setupMs: number; modelMs: number; publishMs: number;
+  }) => void;
 }
 
 export const MODEL_ERROR_TYPE = "ModelError";
@@ -53,6 +57,8 @@ export function createModelActivities(deps: ModelActivityDeps) {
   return {
     async callModel(input: CallModelInput): Promise<ModelResponse & { engine?: HarnessEngine }> {
       const ctx = Context.current();
+      const entered = performance.now();
+      const queueMs = Math.max(0, Date.now() - ctx.info.currentAttemptScheduledTimestampMs);
       const { stream } = input;
       if (stream && deps.sink && ctx.info.attempt > 1) {
         if (stream.meta) await deps.sink.reset(stream.key, stream.responseId, stream.meta);
@@ -73,15 +79,29 @@ export function createModelActivities(deps: ModelActivityDeps) {
           const id = input.agentId;
           engine = (id === "harness" || id === "page-builder" ? config.overrides[id] : undefined) ?? config.defaultEngine;
         }
+        let first = true;
+        let modelStart = entered;
         const hooks = {
           signal: ctx.cancellationSignal,
           onProgress: beat,
           ...(stream && deps.sink
             ? {
-                onDelta: (text: string) =>
-                  stream.meta
-                    ? deps.sink?.delta(stream.key, stream.responseId, text, stream.meta)
-                    : deps.sink?.delta(stream.key, stream.responseId, text),
+                onDelta: async (text: string) => {
+                  const visible = first && !!text.trim();
+                  const arrived = visible ? performance.now() : 0;
+                  if (visible) first = false;
+                  if (stream.meta) await deps.sink!.delta(stream.key, stream.responseId, text, stream.meta);
+                  else await deps.sink!.delta(stream.key, stream.responseId, text);
+                  if (visible) {
+                    // Preserve leading whitespace and ordering. Later chunks still coalesce.
+                    await deps.sink!.flush?.(stream.key, stream.responseId);
+                    deps.onFirstText?.({
+                      scope: stream.meta?.spaceId ? "space" : "personal", queueMs,
+                      setupMs: Math.round(modelStart - entered), modelMs: Math.round(arrived - modelStart),
+                      publishMs: Math.round(performance.now() - arrived),
+                    });
+                  }
+                },
                 ...(deps.sink.flush
                   ? { onFlush: () => deps.sink?.flush?.(stream.key, stream.responseId) }
                   : {}),
@@ -106,6 +126,7 @@ export function createModelActivities(deps: ModelActivityDeps) {
           return { text: clarification, finishReason: "stop", toolCalls: [],
             usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 }, ...(engine ? {engine} : {}) };
         }
+        modelStart = performance.now();
         const output = engine === "deepseek"
           ? await (await import("./deepseek-harness.js")).deepseekStep(deps.port, request, hooks)
           : await deps.port.call(request, hooks);

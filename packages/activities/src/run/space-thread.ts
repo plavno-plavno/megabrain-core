@@ -6,6 +6,14 @@ import { QUOTA_EXCEEDED_ERROR_TYPE } from "../tools/execute.js";
 import { SA_AGENT, SA_KIND, SA_OWNER, SA_SPACE, SA_STATUS, SA_TENANT } from "../tools/system.js";
 import type { DistillThreadMessagesInput } from "../context/thread-summary.js";
 
+/** Stable across activity retries. Also used by the read-only latency report. */
+export function spaceAgentRunId(input: { tenant: string; threadWorkflowId: string; clientMessageId: string; agentId: string }) {
+  const suffix = createHash("sha256")
+    .update(`${input.threadWorkflowId}:${input.clientMessageId}:${input.agentId}`)
+    .digest("hex").slice(0, 16);
+  return `run/${input.tenant}/${suffix}`;
+}
+
 export interface SpaceThreadActivityDeps {
   readonly client: Client;
   readonly cortex: CortexClient;
@@ -60,11 +68,7 @@ export function createSpaceThreadActivities(deps: SpaceThreadActivityDeps) {
         throw ApplicationFailure.nonRetryable(`agent ${input.agentId} is not available`, "AgentUnavailable");
       }
 
-      const suffix = createHash("sha256")
-        .update(`${input.threadWorkflowId}:${input.clientMessageId}:${input.agentId}`)
-        .digest("hex")
-        .slice(0, 16);
-      const runId = `run/${input.tenant}/${suffix}`;
+      const runId = spaceAgentRunId(input);
 
       try {
         await deps.permissions.authorize({
@@ -121,14 +125,20 @@ export function createSpaceThreadActivities(deps: SpaceThreadActivityDeps) {
         }
       }
 
-      const available = await deps.cortex.listAvailableAgents(input.userId).catch(() => ({ agents: [] }));
-      const agentTitle = input.agentId === "harness" ? "Атлас" : (available.agents.find((a) => a.id === input.agentId)?.title ?? input.agentId);
+      // A direct Atlas run already has its display title. Only team selection
+      // needs the directory and the two independent, version-scoped lookups.
+      const [available, teamConfig] = await Promise.all([
+        input.autoTeam || input.agentId !== "harness"
+          ? deps.cortex.listAvailableAgents(input.userId).catch(() => ({ agents: [] }))
+          : undefined,
+        input.autoTeam
+          ? Promise.all([deps.cortex.getSpace(input.spaceId), deps.cortex.getAgentVersion("harness", agent.currentVersion)])
+          : undefined,
+      ]);
+      const agentTitle = input.agentId === "harness" ? "Атлас" : (available?.agents.find((a) => a.id === input.agentId)?.title ?? input.agentId);
       let spaceTeam;
-      if (input.autoTeam) {
-        const [space, { spec }] = await Promise.all([
-          deps.cortex.getSpace(input.spaceId),
-          deps.cortex.getAgentVersion("harness", agent.currentVersion),
-        ]);
+      if (teamConfig && available) {
+        const [space, { spec }] = teamConfig;
         const candidates = available.agents
           .filter((a) => a.id !== "harness" && a.kind !== "system" && space.agents.includes(a.id) && spec.capabilities.canRunAgents.includes(a.id))
           .map(({ id, title, description }) => ({ id, title, description: description.slice(0, 500) }));

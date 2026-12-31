@@ -768,7 +768,10 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     return [
       Worker.create({ connection: native, namespace: cfg.namespace, taskQueue: harnessTaskQueue + "-recurring", activities: recurringActivities(recurring) }),
       act("system", systemActivities),
-      act("llm", { ...createModelActivities({ port: modelPort, engines: (signal) => runtimeCaches.getHarnessEngines(signal), sink: streamDeltaSink(stream) }), ...tools, evaluateWatchCondition: watchActivities.evaluateWatchCondition, ...threadSummaryLlmActivities, ...participation }),
+      act("llm", { ...createModelActivities({
+        port: modelPort, engines: (signal) => runtimeCaches.getHarnessEngines(signal), sink: streamDeltaSink(stream),
+        onFirstText: (timing) => console.info("model.first_text", JSON.stringify(timing)),
+      }), ...tools, evaluateWatchCondition: watchActivities.evaluateWatchCondition, ...threadSummaryLlmActivities, ...participation }),
       act("mcp", tools),
       act("web-fetch", { ...tools, checkWatchTarget: watchActivities.checkWatchTarget }),
       act("notify", notifyActivities),

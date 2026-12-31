@@ -587,6 +587,18 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   if (!c) emit({ type: "run.started", ...(parentRunId ? { parentRunId } : {}), model: modelRef() });
 
   if (!isHarness && input.task && messages.length === 0 && !turn) queue.push({ clientMessageId: "task", text: input.task });
+  function retrieve(query: string, turnSeq: number, conversation?: string) {
+    return contextRetrieval.retrieveContext({
+      runId: input.runId, query: query.slice(0, 1000),
+      ...(input.threadId ? { threadId: input.threadId } : {}),
+      ...(conversation ? { conversationId: conversation } : {}),
+      turnSeq, limit: 6,
+    }).catch((e) => {
+      if (isCancellation(e)) throw e;
+      return null;
+    });
+  }
+  let initialContext: { query: string; result: Awaited<ReturnType<typeof retrieve>> } | undefined;
   const taskTitle = (input.taskTitle ?? input.task ?? "").slice(0, 120);
   if (!isHarness && !c && !isSilentDelegated) {
     if (input.teamParentRunId && input.parent) {
@@ -595,8 +607,19 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         userId: input.userId, taskTitle, othersJoinedTurn: false,
       }).catch(() => { cancelled = "thread closed"; });
     }
-    await publish([{ type: "task.update", taskId: workflowId, kind: "agent_run", title: taskTitle, status: "running",
+    const status = publish([{ type: "task.update", taskId: workflowId, kind: "agent_run", title: taskTitle, status: "running",
       ...(input.spaceId ? { initiatedBy: input.userId } : {}) }]);
+    // Both activities are independent after prepareRun. Keep old histories on their original schedule.
+    const first = queue[0];
+    if (input.spaceId && first && !messages.length && !turn && !cancelled && !permissionsDirty &&
+        (!team || team.candidates.length) && patched("space-start-context-v1")) {
+      const query = splitAttachments(withAttachments(first.text, first.attachments)).text.trim();
+      const [, result] = await Promise.all([status, query ? retrieve(query, 1) : null]);
+      // A revocation during the read requires a fresh grant and fresh retrieval.
+      if (!permissionsDirty && !cancelled) initialContext = { query, result };
+    } else {
+      await status;
+    }
   }
 
   // --- Main loop ---
@@ -1014,22 +1037,13 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
             })
           : Promise.resolve();
 
-        const retrievePromise =
-          shouldRetrieve && rawQuery
-            ? contextRetrieval
-                .retrieveContext({
-                  runId: input.runId,
-                  query: rawQuery.slice(0, 1000),
-                  ...(input.threadId ? { threadId: input.threadId } : {}),
-                  ...(input.kind === "harness" && !input.spaceId ? { conversationId } : {}),
-                  turnSeq: t.responseSeq,
-                  limit: 6,
-                })
-                .catch((e) => {
-                  if (isCancellation(e)) throw e;
-                  return null;
-                })
-            : Promise.resolve(null);
+        const prefetched = initialContext;
+        initialContext = undefined;
+        const retrievePromise = shouldRetrieve && rawQuery
+          ? prefetched && t.responseSeq === 1 && prefetched.query === rawQuery
+            ? Promise.resolve(prefetched.result)
+            : retrieve(rawQuery, t.responseSeq, input.kind === "harness" && !input.spaceId ? conversationId : undefined)
+          : Promise.resolve(null);
 
         const [resolvedTurnTools, , retrieved] = await Promise.all([turnToolsPromise, userIndexPromise, retrievePromise]);
         turnTools = resolvedTurnTools;
