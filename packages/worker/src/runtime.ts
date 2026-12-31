@@ -101,7 +101,8 @@ import {
   type ThreadStatePort,
   type WorkspaceSearchStore,
 } from "@megabrain/stream";
-import { toolTaskQueue, workflowsPath } from "@megabrain/workflows";
+import { createHistoryWriter } from "./thread-history.js";
+import { threadSnapshotQuery, toolTaskQueue, workflowsPath } from "@megabrain/workflows";
 import { chatIndexActivity } from "./chat-index.js";
 import { kafkaSender, startAgentEventsRelay } from "./agent-events-relay.js";
 import {
@@ -699,6 +700,12 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
   });
   const contextRetrievalActivity = createContextRetrievalActivity(space, permissions);
 
+  const history = createHistoryWriter(threadState, {
+    cursor: (key) => stream.lastCursor(key),
+    snapshot: (key) => client.connection.withDeadline(Date.now() + 10_000, () =>
+      client.workflow.getHandle(key).query(threadSnapshotQuery, { limit: 50 })),
+  });
+
   const systemActivities = {
     ...createRunActivities({
       permissions,
@@ -720,6 +727,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
         ...(cfg.spaceActivity ? { spaceActivity: cfg.spaceActivity } : {}),
         presence,
         notifyOwner: notifyActivities.notifyOwner,
+        historyChanged: history.changed,
       },
     ),
     ...createProvisioningActivities({ client, cortex, permissions, harnessTaskQueue, createSpace }),
@@ -845,6 +853,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
       return running.then(() => undefined);
     },
     async shutdown() {
+      history.stop();
       for (const w of workers) if (w.getState() === "RUNNING") w.shutdown();
       await running;
       await web.close();

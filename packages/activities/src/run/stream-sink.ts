@@ -164,6 +164,7 @@ export interface ThreadArchiveMeta {
 }
 
 export interface StreamThreadSync {
+  readonly historyChanged?: (streamKey: string) => void;
   readonly threadState?: ThreadStatePort;
   readonly spaceActivity?: SpaceActivityBus;
   readonly presence?: PresenceRegistry;
@@ -266,6 +267,10 @@ export function createStreamActivities(
 
       const tenant = parseThreadTenant(input.streamKey, input.threadMeta?.tenant);
       if (!tenant) return;
+      if (input.events.some((event) => event.type === "thread.message" ||
+          event.type === "assistant.message" || event.type === "message.reactions")) {
+        threadSync.historyChanged?.(input.streamKey);
+      }
 
       for (const e of input.events) {
         if ((e.type !== "thread.message" && e.type !== "assistant.message") || !e.spaceId || !e.threadId || !e.seq) {

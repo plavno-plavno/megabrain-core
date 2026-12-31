@@ -32,6 +32,8 @@ export {
   type MarkReadResult,
   type RecordThreadMessageInput,
   type ThreadReadMeta,
+  type HistoryKey,
+  type HistoryRows,
   type ThreadStatePort,
   type UpsertThreadInput,
 } from "./thread-state.js";

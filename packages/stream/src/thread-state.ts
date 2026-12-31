@@ -1,4 +1,4 @@
-import type { AuthorAttribution, SpaceUnreadSummary, ThreadNotifyMode, ThreadReader, ThreadSummary } from "@megabrain/contracts";
+import type { AuthorAttribution, ShownMessage, SpaceUnreadSummary, ThreadNotifyMode, ThreadReader, ThreadSummary } from "@megabrain/contracts";
 
 export interface UpsertThreadInput {
   readonly tenant: string;
@@ -45,7 +45,23 @@ export interface ThreadReadMeta {
   readonly otherReadWatermark: number;
 }
 
+export interface HistoryKey {
+  tenant: string;
+  spaceId: string;
+  threadId: string;
+  cursor: string;
+}
+
+export interface HistoryRows {
+  title: string;
+  updatedAt: string;
+  messageCount: number;
+  messages: ShownMessage[];
+}
+
 export interface ThreadStatePort {
+  readHistory?(key: HistoryKey, window: { limit: number; beforeSeq?: number }): Promise<HistoryRows | undefined>;
+  saveHistory?(key: HistoryKey, count: number, messages: readonly ShownMessage[]): Promise<void>;
   upsertThread(input: UpsertThreadInput): Promise<void>;
   recordMessage(input: RecordThreadMessageInput): Promise<MarkReadResult>;
   markRead(input: MarkReadInput): Promise<MarkReadResult>;

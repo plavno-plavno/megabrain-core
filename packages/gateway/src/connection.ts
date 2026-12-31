@@ -1,3 +1,4 @@
+import { readThreadPage } from "./thread-history.js";
 import { randomUUID } from "node:crypto";
 import { CortexRefusedError } from "@megabrain/auth";
 import {
@@ -368,7 +369,7 @@ export class ClientConnection {
   ): Promise<void> {
     const window = m.pageSize ? { limit: m.pageSize } : undefined;
     const [snap, meta] = await Promise.all([
-      this.spaceThreadSnapshotWhenReady(m.spaceId, m.threadId, window),
+      this.spaceThreadSnapshotWhenReady(m.spaceId, m.threadId, window, cursor),
       this.deps.threadState?.getThreadReadMeta({
         tenant: this.tenant, spaceId: m.spaceId, threadId: m.threadId, userId: this.userId,
       }).catch(() => undefined),
@@ -1416,7 +1417,15 @@ export class ClientConnection {
     return this.deps.runtime.snapshot(this.harnessId);
   }
 
-  private async spaceThreadSnapshotWhenReady(spaceId: string, threadId: string, window?: ThreadWindow) {
+  private spaceThreadSnapshotWhenReady(spaceId: string, threadId: string, window?: ThreadWindow, boundary?: string) {
+    return readThreadPage(
+      { tenant: this.tenant, spaceId, threadId }, window, this.deps.threadState,
+      () => this.deps.hub.lastCursor(spaceThreadWorkflowId(this.tenant, spaceId, threadId)),
+      () => this.loadThreadSnapshot(spaceId, threadId, window), boundary,
+    );
+  }
+
+  private async loadThreadSnapshot(spaceId: string, threadId: string, window?: ThreadWindow) {
     for (let i = 0; i < 20; i += 1) {
       const s = await this.deps.runtime.spaceThreadSnapshot(this.tenant, spaceId, threadId, window);
       if (!s || s.ready) return s;

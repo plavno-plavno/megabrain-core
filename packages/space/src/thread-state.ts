@@ -1,8 +1,11 @@
 import pg from "pg";
+import { ShownMessage } from "@megabrain/contracts";
 import type { SpaceUnreadSummary, ThreadNotifyMode, ThreadReader, ThreadSummary } from "@megabrain/contracts";
 import {
   compactThreadPreview,
   computeOtherReadWatermark,
+  type HistoryKey,
+  type HistoryRows,
   type MarkReadInput,
   type MarkReadResult,
   type RecordThreadMessageInput,
@@ -43,6 +46,60 @@ export class PostgresThreadStateStore implements ThreadStatePort {
     } finally {
       client.release();
     }
+  }
+
+  async readHistory(key: HistoryKey, window: { limit: number; beforeSeq?: number }): Promise<HistoryRows | undefined> {
+    if (!Number.isInteger(window.limit) || window.limit < 1 || window.limit > 50) return;
+    const before = Math.min(window.beforeSeq ?? Number.MAX_SAFE_INTEGER, 2147483648);
+    return this.asTenant(key.tenant, async (q) => {
+      await q.query("SELECT set_config('mb.space', $1, true), set_config('statement_timeout', '150ms', true)", [key.spaceId]);
+      const result = await q.query<{ body: unknown; title: string; latest_msg_at: Date; latest_seq: number }>(
+        `SELECT h.body, i.title, i.latest_msg_at, i.latest_seq
+         FROM thread_index i JOIN thread_history h USING (tenant, space_id, thread_id)
+         WHERE i.tenant=$1 AND i.space_id=$2 AND i.thread_id=$3 AND NOT i.archived
+           AND h.stream_cursor=$4 AND h.seq BETWEEN LEAST(i.latest_seq, $5::bigint-1) - $6::int + 1
+                                              AND LEAST(i.latest_seq, $5::bigint-1)
+         ORDER BY h.seq`,
+        [key.tenant, key.spaceId, key.threadId, key.cursor, before, window.limit],
+      );
+      const first = result.rows[0];
+      if (!first) return;
+      const end = Math.min(first.latest_seq, before - 1);
+      const expected = Math.min(window.limit, end);
+      // A gap, an old cursor, or a partial backfill must never be treated as the end of history.
+      if (result.rows.length !== expected) return;
+      const messages = result.rows.map(({ body }) => ShownMessage.parse(body));
+      if (messages.some((m, i) => m.seq !== end - expected + 1 + i ||
+          (m.spaceId && m.spaceId !== key.spaceId) || (m.threadId && m.threadId !== key.threadId))) return;
+      return { title: first.title, updatedAt: first.latest_msg_at.toISOString(), messageCount: first.latest_seq, messages };
+    });
+  }
+
+  async saveHistory(key: HistoryKey, count: number, messages: readonly ShownMessage[]): Promise<void> {
+    if (!messages.length || messages.length > 50 || !key.cursor || key.cursor === "0-0") return;
+    const rows = messages.map((m) => ShownMessage.parse(m));
+    if (rows.some((m) => !m.seq || m.seq > count || (m.spaceId && m.spaceId !== key.spaceId) ||
+        (m.threadId && m.threadId !== key.threadId))) return;
+    await this.asTenant(key.tenant, async (q) => {
+      const ids = [key.tenant, key.spaceId, key.threadId];
+      await q.query("SELECT set_config('mb.space', $1, true), set_config('statement_timeout', '250ms', true)", [key.spaceId]);
+      // Serialize against archive. Do not revive a deleted thread or repair a lagging index here.
+      const live = await q.query(
+        `SELECT 1 FROM thread_index WHERE tenant=$1 AND space_id=$2 AND thread_id=$3
+         AND NOT archived AND latest_seq=$4 FOR SHARE`, [...ids, count],
+      );
+      if (!live.rowCount) return;
+      await q.query(
+        `INSERT INTO thread_history (tenant, space_id, thread_id, seq, stream_cursor, body)
+         SELECT $1, $2, $3, (msg->>'seq')::int, $4, msg FROM jsonb_array_elements($5::jsonb) msg
+         ORDER BY (msg->>'seq')::int
+         ON CONFLICT (tenant,space_id,thread_id,seq) DO UPDATE SET
+           stream_cursor=EXCLUDED.stream_cursor, body=EXCLUDED.body
+         WHERE string_to_array(thread_history.stream_cursor,'-')::bigint[]
+             < string_to_array(EXCLUDED.stream_cursor,'-')::bigint[]`,
+        [...ids, key.cursor, JSON.stringify(rows)],
+      );
+    });
   }
 
   async upsertThread(input: UpsertThreadInput): Promise<void> {
@@ -234,6 +291,9 @@ export class PostgresThreadStateStore implements ThreadStatePort {
          WHERE tenant = $1 AND space_id = $2 AND thread_id = $3`,
         [input.tenant, input.spaceId, input.threadId],
       );
+      await q.query("SELECT set_config('mb.space', $1, true)", [input.spaceId]);
+      await q.query("DELETE FROM thread_history WHERE tenant=$1 AND space_id=$2 AND thread_id=$3",
+        [input.tenant, input.spaceId, input.threadId]);
       await q.query(
         `DELETE FROM thread_mentions WHERE tenant = $1 AND space_id = $2 AND thread_id = $3`,
         [input.tenant, input.spaceId, input.threadId],
