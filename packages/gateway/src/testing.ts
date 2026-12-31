@@ -1,3 +1,4 @@
+import { threadWindow, type ThreadWindow } from "@megabrain/workflows";
 import { randomUUID } from "node:crypto";
 import { Redis } from "ioredis";
 import WebSocket from "ws";
@@ -65,8 +66,9 @@ export class FakeRuntime implements RuntimePort {
   async snapshot() {
     return this.snapshotValue;
   }
-  async spaceThreadSnapshot(_tenant: string, spaceId: string, threadId: string) {
-    return this.spaceSnapshots.get(`${spaceId}/${threadId}`);
+  async spaceThreadSnapshot(_tenant: string, spaceId: string, threadId: string, window?: ThreadWindow) {
+    const snap = this.spaceSnapshots.get(`${spaceId}/${threadId}`);
+    return snap && window ? { ...snap, ...threadWindow(snap.messages, window) } : snap;
   }
   async listSpaceThreads(_tenant: string, spaceId: string) {
     return this.spaceThreads.get(spaceId) ?? [];

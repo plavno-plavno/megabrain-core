@@ -75,3 +75,5 @@ export {
   type ThreadSummaryMessagePayload,
   type ThreadSummarySpaceActivities,
 } from "./context/summarize-thread-workflow.js";
+
+export { threadWindow, type ThreadWindow } from "./space/thread-window.js";

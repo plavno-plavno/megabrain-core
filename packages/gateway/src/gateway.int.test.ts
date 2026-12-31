@@ -653,6 +653,106 @@ describe("collaborative-spaces: Мультиплексирование подп�
     expect(await t.spacePresence.list("acme", "spc_team")).toEqual([]);
   });
 
+  it("loads 50 rows at a time and lets a send pass a slow cold read without dropping the live echo", async () => {
+    const spaceId = "spc_team", threadId = "thr_paged";
+    const messages = Array.from({length:105}, (_,i) => ({id:"m"+i, role:"user" as const, text:"row "+i}));
+    t.runtime.spaceSnapshots.set(spaceId+"/"+threadId, {
+      ready:true,archived:false,spaceId,threadId,title:"Test",updatedAt:new Date().toISOString(),messageCount:105,messages,activeRuns:[],
+    });
+    const c = await t.connect(await t.sessionToken("user:42"));
+    const saved = t.runtime.spaceThreadSnapshot.bind(t.runtime);
+    const gate = Promise.withResolvers<void>();
+    t.runtime.spaceThreadSnapshot = async (...args) => { await gate.promise; return saved(...args); };
+    try {
+      c.send({type:"space.subscribe",spaceId,threadId,pageSize:50});
+      c.send({type:"user.message",spaceId,threadId,clientMessageId:"m-live",text:"live"});
+      await expect.poll(()=>t.runtime.spaceMessages.some(m=>m.threadId===threadId)).toBe(true);
+      await t.stream.publish("thread/acme/"+spaceId+"/"+threadId,{
+        type:"thread.message",messageId:"m-live",spaceId,threadId,seq:106,text:"live",author:{kind:"user",id:"user:42",name:"Owner"}
+      });
+      gate.resolve();
+      const snap = await c.waitFor(m=>m.type==="stream.snapshot" && m.threadId===threadId);
+      expect(snap).toMatchObject({hasOlder:true,messages:expect.any(Array)});
+      if (snap.type!=="stream.snapshot") throw Error();
+      expect(snap.messages).toHaveLength(50);
+      expect(snap.messages[0]?.seq).toBe(56);
+      const echo = await c.waitFor(m=>m.type==="thread.message" && m.messageId==="m-live");
+      expect(c.received.indexOf(echo)).toBeGreaterThan(c.received.indexOf(snap));
+      for (const beforeSeq of [56,6]) {
+        c.send({type:"threads.read",spaceId,threadId,requestId:"r"+beforeSeq,beforeSeq});
+        const page = await c.waitFor(m=>m.type==="thread.transcript" && m.requestId==="r"+beforeSeq);
+        if (page.type!=="thread.transcript") throw Error();
+        expect(page.hasOlder).toBe(beforeSeq===56);
+        expect(page.messages.at(-1)?.seq).toBe(beforeSeq-1);
+        expect(page.messages.length).toBe(beforeSeq===56?50:5);
+      }
+    } finally {
+      gate.resolve();
+      t.runtime.spaceThreadSnapshot = saved;
+      await c.close();
+    }
+  });
+
+  it("drops an in-flight page and its buffered events on revocation", async () => {
+    const spaceId = "spc_team", threadId = "thr_revoked";
+    const c = await t.connect(await t.sessionToken("user:42"));
+    const saved = t.runtime.spaceThreadSnapshot.bind(t.runtime);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    t.runtime.spaceThreadSnapshot = async () => {
+      entered.resolve();
+      await release.promise;
+      return {
+        ready: true, archived: false, spaceId, threadId, title: "Revoked", updatedAt: new Date().toISOString(),
+        messageCount: 1, messages: [{ id: "m1", role: "user", text: "private" }], activeRuns: [],
+      };
+    };
+    try {
+      c.send({ type: "space.subscribe", spaceId, threadId, pageSize: 50 });
+      await entered.promise;
+      await t.stream.publish("thread/acme/spc_team/thr_revoked", {
+        type: "thread.message", spaceId, threadId, messageId: "m2", text: "live",
+        author: { kind: "user", id: "user:7", name: "Other" },
+      });
+      await t.gateway.revokeSpace({ tenant: "acme", userId: "user:42", kind: "member_removed", spaceId });
+      release.resolve();
+      await c.waitFor((m) => m.type === "space.member_removed");
+      c.send({ type: "threads.list", spaceId, requestId: "barrier" });
+      await c.waitFor((m) => m.type === "threads.listing" && m.requestId === "barrier");
+      expect(c.received.some((m) => (m.type === "stream.snapshot" || m.type === "thread.message") && m.threadId === threadId)).toBe(false);
+    } finally {
+      release.resolve();
+      t.runtime.spaceThreadSnapshot = saved;
+      await c.close();
+    }
+  });
+
+  it("restores only file cards from runs on the requested page", async () => {
+    const spaceId = "spc_team", threadId = "thr_cards";
+    const messages = ["old", "new"].map((runId) => ({ id: runId, runId, role: "assistant" as const, text: "Done" }));
+    t.runtime.spaceSnapshots.set(spaceId + "/" + threadId, {
+      ready: true, archived: false, spaceId, threadId, title: "Cards", updatedAt: new Date().toISOString(),
+      messageCount: messages.length, messages, activeRuns: [],
+    });
+    for (const { runId } of messages) {
+      await t.stream.publish("thread/acme/spc_team/thr_cards", {
+        type: "tool.finished", runId, toolCallId: "save", tool: "doc.create", outcome: "ok", spaceId, threadId,
+        artifact: { path: "artifacts/" + runId + "/result.txt", title: "Result", mediaType: "text/plain" },
+      });
+    }
+    const c = await t.connect(await t.sessionToken("user:42"));
+    try {
+      c.send({ type: "space.subscribe", spaceId, threadId, pageSize: 1 });
+      expect(await c.waitFor((m) => m.type === "stream.snapshot" && m.threadId === threadId))
+        .toMatchObject({ hasOlder: true, artifacts: [{ runId: "new" }] });
+      c.send({ type: "threads.read", spaceId, threadId, requestId: "old-card", beforeSeq: 2 });
+      expect(await c.waitFor((m) => m.type === "thread.transcript" && m.requestId === "old-card"))
+        .toMatchObject({ hasOlder: false, artifacts: [{ runId: "old" }] });
+    } finally {
+      await c.close();
+    }
+  });
+
   it("restores an explicit recipient for an older cached message when a viewer opens the thread", async () => {
     const spaceId = "spc_team", threadId = "thr_legacy";
     const row = { spaceId, threadId, author: { kind: "user" as const, id: "user:42", name: "Owner" }, text: "Thanks" };

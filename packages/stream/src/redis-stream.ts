@@ -113,15 +113,21 @@ export class RedisStreamPort {
     return `${this.prefix}${streamKey}`;
   }
 
+  cardKey(streamKey: string, runId: string): string {
+    return this.key("cards:" + JSON.stringify([streamKey, runId]));
+  }
+
   /** Publishes an event; the stream assigns the cursor. Returns the event with its cursor. */
   async publish(streamKey: string, draft: StreamEventDraft): Promise<StreamEvent> {
     const key = this.key(streamKey);
     const body = JSON.stringify(draft);
-    const [[addErr, id]] = (await this.redis
-      .multi()
-      .xadd(key, "MAXLEN", "~", String(this.maxLength), "*", FIELD, body)
-      .expire(key, this.retentionSec)
-      .exec()) as [[Error | null, string]];
+    const tx = this.redis.multi().xadd(key, "MAXLEN", "~", String(this.maxLength), "*", FIELD, body).expire(key, this.retentionSec);
+    // File cards are not part of the workflow transcript. Keep them by run for bounded page reads.
+    if (streamKey.startsWith("thread/") && draft.type === "tool.finished" && draft.artifact && draft.runId) {
+      const cards = this.cardKey(streamKey, draft.runId);
+      tx.hset(cards, draft.toolCallId, body).expire(cards, this.retentionSec);
+    }
+    const [[addErr, id]] = (await tx.exec()) as [[Error | null, string]];
     if (addErr) throw addErr;
     this.recordTtlRefresh(key);
     return StreamEvent.parse({ ...draft, cursor: id });

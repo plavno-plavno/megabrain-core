@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { readInbox } from "./approval-inbox.js";
 import type { Redis } from "ioredis";
 import type { StreamEvent } from "@megabrain/contracts";
@@ -28,11 +29,17 @@ export class StreamHub {
   private readonly reader: Redis;
   private running = true;
   private loop: Promise<void>;
+  private readonly wakeKey: string;
+  private wakeCursor = "0-0";
+  private idle?: () => void;
+  private waiting = false;
+  private signalled = false;
 
   constructor(
     private readonly port: RedisStreamPort,
     private readonly blockMs = 1_000,
   ) {
+    this.wakeKey = port.key("hub-wake:" + randomUUID());
     this.reader = port.redis.duplicate();
     this.loop = this.run();
   }
@@ -49,13 +56,19 @@ export class StreamHub {
       listener(r.event);
       position = r.cursor;
     }
-    if (position === "0-0") position = (await this.port.lastCursor(streamKey)) ?? "0-0";
+    // If XRANGE was empty, keep 0-0. A later lastCursor could skip a concurrent publish.
+    return this.attach(streamKey, position, listener);
+  }
+
+  /** Register immediately after the supplied snapshot boundary. Redis retains intervening events. */
+  attach(streamKey: string, position: string, listener: StreamListener): Extract<SubscribeResult, { stale: false }> {
     const [ms, seq] = parseCursor(position);
     const sub: Subscription = { key: streamKey, cursor: position, ms, seq, listener };
     let bucket = this.byKey.get(streamKey);
     if (!bucket) {
       bucket = new Set<Subscription>();
       this.byKey.set(streamKey, bucket);
+      this.wake();
     }
     bucket.add(sub);
     this.totalSubs += 1;
@@ -77,6 +90,24 @@ export class StreamHub {
     };
   }
 
+  async artifacts(streamKey: string, runIds: string[]) {
+    const cards: Extract<StreamEvent, { type: "tool.finished" }>[] = [];
+    if (!runIds.length) return cards;
+    const tx = this.storage.pipeline();
+    for (const id of new Set(runIds)) tx.hvals(this.port.cardKey(streamKey, id));
+    let bytes = 0;
+    for (const [err, values] of (await tx.exec()) ?? []) {
+      if (err || !Array.isArray(values)) continue;
+      for (const raw of values as string[]) {
+        bytes += Buffer.byteLength(raw);
+        if (cards.length >= 100 || bytes > 256 * 1024) return cards;
+        const event = JSON.parse(raw) as StreamEvent;
+        if (event.type === "tool.finished" && event.artifact) cards.push({ ...event, cursor: "0-0" });
+      }
+    }
+    return cards;
+  }
+
   /** Cursor of the latest stream event. */
   lastCursor(streamKey: string): Promise<string | undefined> {
     return this.port.lastCursor(streamKey);
@@ -93,11 +124,25 @@ export class StreamHub {
     return this.byKey.size;
   }
 
+  // A blocked XREAD cannot see a new key until it returns. Coalesce subscription bursts
+  // into one signal per read, with the normal timeout as a fallback on Redis errors.
+  private wake(): void {
+    if (this.idle) {
+      this.idle();
+      return;
+    }
+    if (!this.waiting || this.signalled) return;
+    this.signalled = true;
+    void this.port.redis.multi().xadd(this.wakeKey, "MAXLEN", 1, "*", "wake", "1")
+      .expire(this.wakeKey, 60).exec().catch(() => undefined);
+  }
+
   private async run(): Promise<void> {
     const prefixLen = this.port.key("").length;
     while (this.running) {
       if (this.byKey.size === 0) {
-        await new Promise((r) => setTimeout(r, 50));
+        await new Promise<void>((resolve) => { this.idle = resolve; });
+        this.idle = undefined;
         continue;
       }
       // For each stream bucket, pick the lowest `[ms, seq]` cursor among its subscribers.
@@ -122,6 +167,10 @@ export class StreamHub {
         await new Promise((r) => setTimeout(r, 50));
         continue;
       }
+      redisKeys.push(this.wakeKey);
+      cursors.push(this.wakeCursor);
+      this.waiting = true;
+      this.signalled = false;
       let res: [string, [string, string[]][]][] | null;
       try {
         res = (await this.reader.xread(
@@ -141,6 +190,10 @@ export class StreamHub {
       }
       if (!res) continue;
       for (const [redisKey, items] of res) {
+        if (redisKey === this.wakeKey) {
+          this.wakeCursor = items.at(-1)?.[0] ?? this.wakeCursor;
+          continue;
+        }
         const streamKey = redisKey.slice(prefixLen);
         const bucket = this.byKey.get(streamKey);
         if (!bucket || bucket.size === 0) continue;
@@ -164,6 +217,7 @@ export class StreamHub {
 
   async close(): Promise<void> {
     this.running = false;
+    this.idle?.();
     this.reader.disconnect();
     await this.loop.catch(() => undefined);
   }

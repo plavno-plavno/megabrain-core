@@ -1,3 +1,4 @@
+import { type ThreadWindow } from "@megabrain/workflows";
 import type { ActionResult, Interaction, ThreadSummary } from "@megabrain/contracts";
 import type { CortexSpaceRole } from "@megabrain/contracts/cortex";
 import type {
@@ -33,7 +34,7 @@ export interface RuntimePort {
   /** Snapshot of the harness conversation (for `stream.snapshot`). */
   snapshot(workflowId: string): Promise<RunSnapshot | undefined>;
   /** Snapshot of a shared space thread (for `stream.snapshot` and `threads.read`). */
-  spaceThreadSnapshot(tenant: string, spaceId: string, threadId: string): Promise<SpaceThreadSnapshot | undefined>;
+  spaceThreadSnapshot(tenant: string, spaceId: string, threadId: string, window?: ThreadWindow): Promise<SpaceThreadSnapshot | undefined>;
   /** List of active threads in a shared space. */
   listSpaceThreads(tenant: string, spaceId: string): Promise<ThreadSummary[]>;
   /** Create and start the workflow for a new shared space thread. */

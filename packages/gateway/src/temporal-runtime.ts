@@ -1,3 +1,4 @@
+import { type ThreadWindow } from "@megabrain/workflows";
 import { randomUUID } from "node:crypto";
 import { ActivityNotFoundError, type Client, WorkflowNotFoundError, WorkflowUpdateFailedError } from "@temporalio/client";
 import type { ActionResult, Interaction, ThreadSummary } from "@megabrain/contracts";
@@ -157,9 +158,9 @@ export class TemporalRuntime implements RuntimePort {
     }
   }
 
-  async spaceThreadSnapshot(tenant: string, spaceId: string, threadId: string): Promise<SpaceThreadSnapshot | undefined> {
+  async spaceThreadSnapshot(tenant: string, spaceId: string, threadId: string, window?: ThreadWindow): Promise<SpaceThreadSnapshot | undefined> {
     try {
-      return await this.client.workflow.getHandle(spaceThreadWorkflowId(tenant, spaceId, threadId)).query(threadSnapshotQuery);
+      return await this.client.workflow.getHandle(spaceThreadWorkflowId(tenant, spaceId, threadId)).query(threadSnapshotQuery, window);
     } catch (e) {
       if (e instanceof WorkflowNotFoundError) return undefined;
       throw e;
@@ -171,7 +172,7 @@ export class TemporalRuntime implements RuntimePort {
     const query = `tenant = ${quote(tenant)} AND space = ${quote(spaceId)} AND kind = 'space_thread' AND ExecutionStatus = 'Running'`;
     for await (const wf of this.client.workflow.list({ query })) {
       try {
-        const snap = await this.client.workflow.getHandle(wf.workflowId).query(threadSnapshotQuery);
+        const snap = await this.client.workflow.getHandle(wf.workflowId).query(threadSnapshotQuery, { limit: 0 });
         if (!snap.archived) {
           items.push({
             id: snap.threadId,

@@ -206,6 +206,7 @@ export const FilesDelete = z.object({
 
 // Shared space subscriptions and threads (`collaborative-spaces` spec).
 export const SpaceSubscribe = z.object({
+  pageSize: z.number().int().min(1).max(50).optional(),
   type: z.literal("space.subscribe"),
   spaceId: id,
   threadId: id,
@@ -224,6 +225,7 @@ export const ThreadsCreate = z.object({
   title: z.string().trim().min(1).max(200),
 });
 export const ThreadsRead = z.object({
+  beforeSeq: z.number().int().positive().safe().optional(),
   type: z.literal("threads.read"),
   requestId,
   spaceId: id,
@@ -817,6 +819,8 @@ export const ShownMessage = z.object({
 
 /** Dialog or thread snapshot: returned instead of a gap when the client cursor is older than the stored stream. */
 export const StreamSnapshot = z.object({
+  hasOlder: z.boolean().optional(),
+  artifacts: z.array(ToolFinished).max(100).optional(),
   type: z.literal("stream.snapshot"),
   /** Cursor from which the stream resumes after the snapshot. */
   cursor: Cursor,
@@ -910,6 +914,8 @@ export const ThreadCreated = z.object({
   thread: ThreadSummary,
 });
 export const ThreadTranscript = z.object({
+  hasOlder: z.boolean().optional(),
+  artifacts: z.array(ToolFinished).max(100).optional(),
   type: z.literal("thread.transcript"),
   requestId,
   spaceId: id,

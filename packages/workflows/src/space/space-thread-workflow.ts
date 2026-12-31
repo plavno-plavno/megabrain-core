@@ -1,3 +1,4 @@
+import { threadWindow, type ThreadWindow } from "./thread-window.js";
 /**
  * Long-lived shared space thread workflow (collaborative-spaces).
  *
@@ -79,6 +80,8 @@ export interface SpaceThreadInput {
 }
 
 export interface SpaceThreadSnapshot {
+  readonly hasOlder?: boolean;
+  readonly hasNewer?: boolean;
   readonly ready: boolean;
   readonly archived: boolean;
   readonly spaceId: string;
@@ -120,7 +123,7 @@ export interface SpaceThreadActivities {
 
 export const teamMemberSignal = defineSignal<[ActiveSpaceRun]>("spaceTeamMember");
 export const threadMessageSignal = defineSignal<[ThreadMessageInput]>("threadMessage");
-export const threadSnapshotQuery = defineQuery<SpaceThreadSnapshot>("threadSnapshot");
+export const threadSnapshotQuery = defineQuery<SpaceThreadSnapshot, [window?: ThreadWindow]>("threadSnapshot");
 
 const SA_TENANT_KEY = defineSearchAttributeKey("tenant", SearchAttributeType.KEYWORD);
 const SA_OWNER_KEY = defineSearchAttributeKey("owner", SearchAttributeType.KEYWORD);
@@ -415,7 +418,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
     return {};
   });
 
-  setHandler(threadSnapshotQuery, (): SpaceThreadSnapshot => ({
+  setHandler(threadSnapshotQuery, (window): SpaceThreadSnapshot => ({
     ready,
     archived,
     spaceId: input.spaceId,
@@ -423,7 +426,7 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
     title: currentTitle,
     updatedAt,
     messageCount: messages.length,
-    messages: messages.map(({ versions, ...m }) => m),
+    ...threadWindow(messages, window),
     activeRuns: [...activeRuns.values()],
   }));
 

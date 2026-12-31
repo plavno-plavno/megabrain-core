@@ -33,7 +33,9 @@ function createFakePort() {
   };
 
   const port = {
-    redis: { duplicate: () => reader },
+    redis: { duplicate: () => reader, multi: () => ({
+      xadd() { return this; }, expire() { return this; }, exec: async () => []
+    }) },
     key: (streamKey: string) => `mb:stream:${streamKey}`,
     readAfter: vi.fn(async () => ({ stale: false as const, records: [] as const })),
     lastCursor: vi.fn(async () => undefined),
@@ -51,6 +53,22 @@ function createFakePort() {
 
   return { port, reader, xreadCalls, emitXread };
 }
+
+it("keeps the empty read boundary when a publish races the first subscription", async () => {
+  const { port, xreadCalls, emitXread } = createFakePort();
+  vi.mocked(port.lastCursor).mockResolvedValue("100-1");
+  const hub = new StreamHub(port);
+  const seen: string[] = [];
+  try {
+    await hub.subscribe("empty", undefined, (e) => seen.push(e.cursor));
+    await expect.poll(() => xreadCalls.length).toBe(1);
+    expect(port.lastCursor).not.toHaveBeenCalled();
+    emitXread([["mb:stream:empty", [["100-1", ["e", JSON.stringify({ type: "assistant.delta", responseId: "r", text: "hi" })]]]]]);
+    await expect.poll(() => seen).toEqual(["100-1"]);
+  } finally {
+    await hub.close();
+  }
+});
 
 describe("parseCursor / compareCursor", () => {
   it("сравнивает стандартные курсоры [ms, seq] без аллокации BigInt и корректно обрабатывает длинные ID", () => {

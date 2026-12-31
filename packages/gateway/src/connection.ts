@@ -26,7 +26,7 @@ import {
   type ThreadStatePort,
   type WorkspaceSearchStore,
 } from "@megabrain/stream";
-import { harnessWorkflowId, spaceThreadWorkflowId } from "@megabrain/workflows";
+import { harnessWorkflowId, spaceThreadWorkflowId, type ThreadWindow } from "@megabrain/workflows";
 import { ApprovalRejectedError, ConversationError, type RuntimePort } from "./runtime-port.js";
 import type { SpaceAccessPort } from "./space-access.js";
 import { FilesError, type FilesPort } from "./space-files.js";
@@ -279,7 +279,7 @@ export class ClientConnection {
     // recovers explicit recipients from the original signals. Leave live traffic
     // and reconnects alone, and keep serving Redis if the workflow is unavailable.
     const recipients = new Map<string, string[]>();
-    if (!m.cursor) {
+    if (!m.cursor && !m.pageSize) {
       const snapshot = await this.deps.runtime.spaceThreadSnapshot(this.tenant, m.spaceId, m.threadId).catch(() => undefined);
       for (const row of snapshot?.messages.slice(-1000) ?? []) {
         if (row.role === "user" && row.addressedAgentIds?.length) recipients.set(row.id, row.addressedAgentIds);
@@ -296,51 +296,42 @@ export class ClientConnection {
       const ids = e.type === "thread.message" && !e.addressedAgentIds ? recipients.get(e.messageId) : undefined;
       this.socket.send(ids && e.type === "thread.message" ? { ...e, addressedAgentIds: ids } : e);
     };
-    let sub = await this.deps.hub.subscribe(streamKey, m.cursor, send);
+    let sub = m.pageSize && !m.cursor ? { stale: true as const } : await this.deps.hub.subscribe(streamKey, m.cursor, send);
     recipients.clear();
-    if (sub.stale) {
-      const last = await this.deps.hub.lastCursor(streamKey);
-      const snap = await this.spaceThreadSnapshotWhenReady(m.spaceId, m.threadId);
-      const all = snap ? snap.messages : [];
-      const messages = normalizeThreadMessages(all);
-      if (snap && this.deps.threadState && all.length > 0) {
-        const lastSeq = messages[messages.length - 1]?.seq ?? all.length;
-        await this.deps.threadState
-          .upsertThread({
-            tenant: this.tenant,
-            spaceId: m.spaceId,
-            threadId: m.threadId,
-            title: snap.title,
-            updatedAt: snap.updatedAt,
-            latestSeq: lastSeq,
-          })
-          .catch(() => undefined);
-      }
-      const meta = await this.deps.threadState
-        ?.getThreadReadMeta({
-          tenant: this.tenant,
-          spaceId: m.spaceId,
-          threadId: m.threadId,
-          userId: this.userId,
-        })
-        .catch(() => undefined);
-      this.socket.send({
-        type: "stream.snapshot",
-        cursor: last ?? "0-0",
-        spaceId: m.spaceId,
-        threadId: m.threadId,
-        messages,
-        pendingApprovals: [],
-        tasks: (snap?.activeRuns ?? []).slice(-500).map((run) => ({
-          taskId: run.runId, kind: "agent_run", status: "running", initiatedBy: run.userId,
-          title: run.taskTitle ?? run.agentTitle,
-          author: { kind: "agent", id: run.agentId, name: run.agentTitle, agentVersion: run.agentVersion },
-        })),
-        ...(meta ? { lastReadSeq: meta.lastReadSeq, otherReadWatermark: meta.otherReadWatermark } : {}),
+    if (sub.stale && m.pageSize) {
+      const cursor = (await this.deps.hub.lastCursor(streamKey)) ?? "0-0";
+      // Subscribe before querying the workflow. Recording this boundary is the last
+      // ordered operation. A message can now be sent while the page is being read.
+      let pending: StreamEvent[] | undefined = [];
+      let bufferedBytes = 0;
+      const live = this.deps.hub.attach(streamKey, cursor, (event) => {
+        if (!pending) return send(event);
+        bufferedBytes += Buffer.byteLength(JSON.stringify(event));
+        if (pending.length >= 2000 || bufferedBytes > 4 * 1024 * 1024) {
+          this.terminate(1013, "unavailable", "history catch-up overflow");
+          return;
+        }
+        pending.push(event);
       });
+      sub = live;
+      const current = () => !this.closed && this.subscriptions.get(streamKey) === live.unsubscribe;
+      void this.sendThreadSnapshot(m, streamKey, cursor, current).then(() => {
+        if (!current()) return;
+        const queue = pending;
+        pending = undefined;
+        for (const event of queue ?? []) send(event);
+      }).catch(() => {
+        if (!current()) return;
+        // A failed cold read must never advance a client's cursor past missing data.
+        this.terminate(1013, "unavailable", "history unavailable");
+      });
+    } else if (sub.stale) {
+      const last = await this.deps.hub.lastCursor(streamKey);
+      await this.sendThreadSnapshot(m, streamKey, last ?? "0-0", () => !this.closed);
       sub = await this.deps.hub.subscribe(streamKey, last, send);
       if (sub.stale) return;
     }
+    if (this.closed) { sub.unsubscribe(); return; }
     this.subscriptions.set(streamKey, sub.unsubscribe);
     this.ensureSpaceActivity(m.spaceId);
 
@@ -370,6 +361,56 @@ export class ClientConnection {
         this.spacePresenceTimer.unref?.();
       }
     }
+  }
+
+  private async sendThreadSnapshot(
+    m: Extract<ClientMessage, { type: "space.subscribe" }>, streamKey: string, cursor: string, current: () => boolean,
+  ): Promise<void> {
+    const window = m.pageSize ? { limit: m.pageSize } : undefined;
+    const [snap, meta] = await Promise.all([
+      this.spaceThreadSnapshotWhenReady(m.spaceId, m.threadId, window),
+      this.deps.threadState?.getThreadReadMeta({
+        tenant: this.tenant, spaceId: m.spaceId, threadId: m.threadId, userId: this.userId,
+      }).catch(() => undefined),
+    ]);
+    if (!current()) return;
+    if (snap && !snap.ready && m.pageSize) throw new Error("thread not ready");
+    if (m.pageSize && (!snap || snap.archived)) {
+      await this.onSpaceUnsubscribe({ type: "space.unsubscribe", spaceId: m.spaceId, threadId: m.threadId });
+      this.error("not_found", "thread not found", m.type);
+      return;
+    }
+    const messages = normalizeThreadMessages(snap?.messages ?? []);
+    if (!m.pageSize && snap && messages.length) {
+      await this.deps.threadState?.upsertThread({
+        tenant: this.tenant, spaceId: m.spaceId, threadId: m.threadId, title: snap.title,
+        updatedAt: snap.updatedAt, latestSeq: messages.at(-1)?.seq ?? snap.messageCount,
+      }).catch(() => undefined);
+    }
+    const runs = (snap?.activeRuns ?? []).slice(-500);
+    const artifacts = m.pageSize ? await this.threadArtifacts(streamKey, messages, runs.map((r) => r.runId)) : [];
+    // Access may have changed while the cursor was being captured, before
+    // revokeSpace could see the subscription in spaceRefs.
+    if (m.pageSize && current() && !(await this.requireSpaceMember(m.spaceId, m.type))) {
+      if (current()) await this.onSpaceUnsubscribe({ type: "space.unsubscribe", spaceId: m.spaceId, threadId: m.threadId });
+      return;
+    }
+    if (!current()) return;
+    this.socket.send({
+      type: "stream.snapshot", cursor, spaceId: m.spaceId, threadId: m.threadId, messages,
+      ...(m.pageSize ? { hasOlder: !!snap?.hasOlder, artifacts } : {}),
+      pendingApprovals: [],
+      tasks: runs.map((run) => ({
+        taskId: run.runId, kind: "agent_run", status: "running", initiatedBy: run.userId,
+        title: run.taskTitle ?? run.agentTitle,
+        author: { kind: "agent", id: run.agentId, name: run.agentTitle, agentVersion: run.agentVersion },
+      })),
+      ...(meta ? { lastReadSeq: meta.lastReadSeq, otherReadWatermark: meta.otherReadWatermark } : {}),
+    });
+  }
+
+  private threadArtifacts(streamKey: string, messages: ShownMessage[], active: string[] = []) {
+    return this.deps.hub.artifacts(streamKey, [...active, ...messages.flatMap((m) => m.runId ? [m.runId] : [])]).catch(() => []);
   }
 
   private async onSpaceUnsubscribe(m: Extract<ClientMessage, { type: "space.unsubscribe" }>): Promise<void> {
@@ -483,17 +524,22 @@ export class ClientConnection {
       this.socket.send({ type: "thread.deleted", requestId: m.requestId, spaceId: m.spaceId, threadId: m.threadId });
       return;
     }
-    const snap = await this.spaceThreadSnapshotWhenReady(m.spaceId, m.threadId);
-    if (!snap) {
+    const window = m.beforeSeq ? { limit: 50, beforeSeq: m.beforeSeq } : undefined;
+    const snap = await this.spaceThreadSnapshotWhenReady(m.spaceId, m.threadId, window);
+    if (!snap || snap.archived || !snap.ready) {
       this.error("not_found", "thread not found", m.requestId);
       return;
     }
+    const messages = normalizeThreadMessages(snap.messages);
+    const artifacts = window ? await this.threadArtifacts(spaceThreadWorkflowId(this.tenant, m.spaceId, m.threadId), messages) : [];
+    if (window && !(await this.requireSpaceMember(m.spaceId, m.requestId))) return;
     this.socket.send({
       type: "thread.transcript",
       requestId: m.requestId,
       spaceId: m.spaceId,
       threadId: m.threadId,
-      messages: normalizeThreadMessages(snap.messages),
+      messages,
+      ...(window ? { hasOlder: !!snap.hasOlder, artifacts } : {}),
     });
   }
 
@@ -853,33 +899,19 @@ export class ClientConnection {
     const threadId = m.threadId as string;
     const member = await this.requireSpaceMember(spaceId, m.requestId);
     if (!member) return;
-    const snap = await this.spaceThreadSnapshotWhenReady(spaceId, threadId);
+    const snap = await this.spaceThreadSnapshotWhenReady(spaceId, threadId, { focus: m.messageId, seq: m.seq, radius });
     if (!snap || snap.archived) {
       this.error("not_found", "thread not found", m.requestId);
       return;
     }
-    // Use the full thread message array (normalized with 1-based seq) so messages beyond the last 1000 remain reachable.
-    const all: ShownMessage[] = snap.messages.map((msg, idx) => (msg.seq !== undefined ? msg : { ...msg, seq: idx + 1 }));
-    let focusIdx = all.findIndex((msg) => msg.id === m.messageId);
-    if (focusIdx < 0 && m.seq !== undefined) {
-      focusIdx = all.findIndex((msg) => msg.seq === m.seq);
-    }
-    if (focusIdx < 0) {
+    const focus = snap.messages.find((row) => row.id === m.messageId) ?? snap.messages.find((row) => row.seq === m.seq);
+    if (!focus) {
       this.error("not_found", "message not found in thread", m.requestId);
       return;
     }
-    const start = Math.max(0, focusIdx - radius);
-    const end = Math.min(all.length, focusIdx + radius + 1);
     this.socket.send({
-      type: "search.context.result",
-      requestId: m.requestId,
-      scope: "space",
-      spaceId,
-      threadId,
-      focusMessageId: all[focusIdx]!.id,
-      messages: all.slice(start, end),
-      hasOlder: start > 0,
-      hasNewer: end < all.length,
+      type: "search.context.result", requestId: m.requestId, scope: "space", spaceId, threadId,
+      focusMessageId: focus.id, messages: [...snap.messages], hasOlder: !!snap.hasOlder, hasNewer: !!snap.hasNewer,
     });
   }
 
@@ -1384,13 +1416,13 @@ export class ClientConnection {
     return this.deps.runtime.snapshot(this.harnessId);
   }
 
-  private async spaceThreadSnapshotWhenReady(spaceId: string, threadId: string) {
+  private async spaceThreadSnapshotWhenReady(spaceId: string, threadId: string, window?: ThreadWindow) {
     for (let i = 0; i < 20; i += 1) {
-      const s = await this.deps.runtime.spaceThreadSnapshot(this.tenant, spaceId, threadId);
+      const s = await this.deps.runtime.spaceThreadSnapshot(this.tenant, spaceId, threadId, window);
       if (!s || s.ready) return s;
       await new Promise((r) => setTimeout(r, 250));
     }
-    return this.deps.runtime.spaceThreadSnapshot(this.tenant, spaceId, threadId);
+    return this.deps.runtime.spaceThreadSnapshot(this.tenant, spaceId, threadId, window);
   }
 
   private async onDeviceResult(m: Extract<ClientMessage, { type: "device.result" }>): Promise<void> {
