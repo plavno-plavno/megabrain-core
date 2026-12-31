@@ -17,6 +17,16 @@ export class SpaceClient {
 
   async call<T>(runId: string, method: string, path: string, body?: unknown): Promise<T> {
     const { token } = await this.permissions.get(runId);
+    return this.request<T>(token, method, path, body);
+  }
+
+  /** Derive request filters from exactly the same verified grant used for transport. */
+  async callWithTools<T>(runId: string, path: string, body: (keys: string[]) => unknown): Promise<T> {
+    const grant = await this.permissions.get(runId);
+    return this.request<T>(grant.token, "POST", path, body(Array.from(grant.tools?.keys() ?? [])));
+  }
+
+  private async request<T>(token: string, method: string, path: string, body?: unknown): Promise<T> {
     const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
       method,
       headers: { authorization: `Bearer ${token}`, ...(body !== undefined ? { "content-type": "application/json" } : {}) },

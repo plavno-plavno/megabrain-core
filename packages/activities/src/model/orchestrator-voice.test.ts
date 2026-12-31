@@ -99,3 +99,16 @@ it("handles settings locally and confines model guidance to interactive Atlas tu
   expect(fake.calls.map(c => JSON.stringify(c.prompt).includes("private-style"))).toEqual([true,false,false]);
   expect(request.system).not.toContain("private-style");
 });
+
+it("overlaps independent engine and preference reads without waiting for engine discovery on a local response",async()=>{
+  const env = new MockActivityEnvironment({workflowExecution:{workflowId:stream.key,runId:"run"}});
+  const gate = Promise.withResolvers<{reply:string}>();
+  const engines = vi.fn(async()=> {throw new Error("unavailable");});
+  const preferences = vi.fn(()=>gate.promise);
+  const {callModel} = createModelActivities({engines,preferences,port:{call:vi.fn()}});
+  const work = env.run(callModel,{request,stream,agentId:"harness",preferenceTurn:{at:1,text:"моя память",first:true,id:"m"}});
+  await vi.waitFor(()=>expect(engines).toHaveBeenCalledOnce());
+  expect(preferences).toHaveBeenCalledOnce();
+  gate.resolve({reply:"локальный ответ"});
+  expect((await work).text).toBe("локальный ответ");
+});

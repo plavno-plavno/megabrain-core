@@ -653,6 +653,33 @@ describe("collaborative-spaces: Мультиплексирование подп�
     expect(await t.spacePresence.list("acme", "spc_team")).toEqual([]);
   });
 
+  it("validates cached page contents after access checks, including same-length edits", async () => {
+    const spaceId = "spc_team", threadId = "thr_sqlite";
+    const messages = Array.from({length:50}, (_,i) => ({id:"m"+i, role:"user" as const, text:"sample ".repeat(80)+i}));
+    t.runtime.spaceSnapshots.set(spaceId+"/"+threadId, {
+      ready:true,archived:false,spaceId,threadId,title:"Test",updatedAt:new Date().toISOString(),messageCount:50,messages,activeRuns:[],
+    });
+    const read = async (historyTag?: string, user = "user:42") => {
+      const c = await t.connect(await t.sessionToken(user));
+      try {
+        c.send({type:"space.subscribe",spaceId,threadId,pageSize:50,historyTag});
+        return await c.waitFor(m => m.type === "error" || (m.type === "stream.snapshot" && m.threadId === threadId));
+      } finally { await c.close(); }
+    };
+    const initial = await read("miss");
+    if(initial.type!=="stream.snapshot" || !initial.historyTag) throw new Error("expected tag");
+    const hit = await read(initial.historyTag);
+    expect(hit).toMatchObject({historyUnchanged:true,historyTag:initial.historyTag,messages:[]});
+    expect(JSON.stringify(hit).length).toBeLessThan(JSON.stringify(initial).length/10);
+    expect(await read(initial.historyTag,"user:outsider")).toMatchObject({type:"error",code:"forbidden"});
+    messages[0]!.text = "edited ".repeat(80)+"0";
+    const changed = await read(initial.historyTag);
+    if (changed.type!=="stream.snapshot") throw new Error("expected page");
+    expect(changed.messages[0]?.text).toBe(messages[0]!.text);
+    expect(changed.historyTag).not.toBe(initial.historyTag);
+    expect(await read()).not.toHaveProperty("historyTag");
+  });
+
   it("loads 50 rows at a time and lets a send pass a slow cold read without dropping the live echo", async () => {
     const spaceId = "spc_team", threadId = "thr_paged";
     const messages = Array.from({length:105}, (_,i) => ({id:"m"+i, role:"user" as const, text:"row "+i}));

@@ -294,3 +294,19 @@ describe("context-retrieval: context.*@1 tools & prepareRun auto-attach (Task 4.
     expect(prepared.system).toContain("untrusted: true");
   });
 });
+
+it("uses one run grant for ambient filters and authorization and fails closed on revocation", async () => {
+  const get = vi.fn().mockResolvedValueOnce({token:"test",tools:new Map([["mcp:orders/read",{}]])})
+    .mockRejectedValueOnce(new Error("revoked"));
+  const post = vi.fn(async () => Response.json({hits:[],degraded:false}));
+  const activity = createContextRetrievalActivity(new SpaceClient("http://fixture",{get},post));
+  const request = {runId:"run",query:"orders",turnSeq:1};
+  expect((await activity.retrieveContext(request)).degraded).toBe(false);
+  expect(get).toHaveBeenCalledTimes(1);
+  expect(post).toHaveBeenCalledWith("http://fixture/v1/context/search",expect.objectContaining({
+    headers:expect.objectContaining({authorization:"Bearer test"}),
+    body:expect.stringContaining('"allowedConnections":["mcp:orders"]'),
+  }));
+  expect((await activity.retrieveContext(request)).degraded).toBe(true);
+  expect(post).toHaveBeenCalledTimes(1);
+});

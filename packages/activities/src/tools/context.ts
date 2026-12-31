@@ -17,7 +17,6 @@ import {
   type ContextShareRecord,
   type NamedContextDetail,
 } from "@megabrain/contracts";
-import type { PermissionCache } from "@megabrain/auth";
 import { extractAllowedConnectionsFromTools } from "@megabrain/space";
 import { z } from "zod";
 import type { SpaceClient } from "./space.js";
@@ -210,7 +209,7 @@ const DEFAULT_AMBIENT_MAX_CHARS = 10_000;
  * Temporal activity for cache-safe ambient retrieval (`space-context-stage-1`, Task 4.3).
  * Never throws on transient Context DB/Space errors — degrades cleanly to empty snippets so chat never fails.
  */
-export function createContextRetrievalActivity(space?: SpaceClient, permissions?: Pick<PermissionCache, "get">) {
+export function createContextRetrievalActivity(space?: SpaceClient) {
   return {
     async retrieveContext(input: RetrieveContextInput): Promise<RetrieveContextOutput> {
       const q = input.query.trim();
@@ -218,22 +217,15 @@ export function createContextRetrievalActivity(space?: SpaceClient, permissions?
         return { hits: [], degraded: !space, containsSharedContext: false };
       }
       try {
-        let allowedConnections: string[] | undefined;
-        if (permissions) {
-          const grant = await permissions.get(input.runId).catch(() => undefined);
-          if (grant?.tools) {
-            allowedConnections = extractAllowedConnectionsFromTools(Array.from(grant.tools.keys()));
-          }
-        }
-        const res = await space.call<ContextSearchResponse>(input.runId, "POST", "/v1/context/search", {
+        const res = await space.callWithTools<ContextSearchResponse>(input.runId, "/v1/context/search", keys => ({
+          allowedConnections: extractAllowedConnectionsFromTools(keys),
           query: q.slice(0, 1000),
           ...(input.threadId ? { threadId: input.threadId } : {}),
           ...(input.conversationId ? { conversationId: input.conversationId } : {}),
           ...(input.turnSeq !== undefined ? { turnSeq: input.turnSeq } : {}),
-          ...(allowedConnections ? { allowedConnections } : {}),
           limit: Math.min(6, Math.max(1, input.limit ?? 6)),
           mode: "ambient",
-        });
+        }));
         const maxChars = Math.max(500, input.maxChars ?? DEFAULT_AMBIENT_MAX_CHARS);
         let used = 0;
         const budgeted: ContextSearchHit[] = [];

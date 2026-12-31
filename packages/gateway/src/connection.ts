@@ -1,6 +1,6 @@
 import { latency } from "./space-latency.js";
 import { readThreadPage } from "./thread-history.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { CortexRefusedError } from "@megabrain/auth";
 import {
   parseClientMessage,
@@ -425,9 +425,17 @@ export class ClientConnection {
       return;
     }
     if (!current()) return;
+    // Compare the authorized materialized page, including edits, reactions and citations.
+    // Counts and stream cursors alone are insufficient validators. Always refresh live metadata.
+    const historyTag = m.pageSize && m.historyTag && messages.length
+      ? createHash("sha256").update(JSON.stringify(messages)).digest("hex") : undefined;
+    const reuse = !!historyTag && historyTag === m.historyTag;
     latency.record("space.history", received);
     this.socket.send({
-      type: "stream.snapshot", cursor, spaceId: m.spaceId, threadId: m.threadId, messages,
+      type: "stream.snapshot", cursor, spaceId: m.spaceId, threadId: m.threadId,
+      messages: reuse ? [] : messages,
+      ...(historyTag ? { historyTag } : {}),
+      ...(reuse ? { historyUnchanged: true as const } : {}),
       ...(m.pageSize ? { hasOlder: !!snap?.hasOlder, artifacts } : {}),
       pendingApprovals: [],
       tasks: runs.map((run) => ({

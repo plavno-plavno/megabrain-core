@@ -205,7 +205,10 @@ export const FilesDelete = z.object({
 });
 
 // Shared space subscriptions and threads (`collaborative-spaces` spec).
+const HistoryTag = z.string().regex(/^[a-f0-9]{64}$/);
 export const SpaceSubscribe = z.object({
+  /** Opt-in conditional history. "miss" requests the first tagged page. */
+  historyTag: z.union([HistoryTag, z.literal("miss")]).optional(),
   pageSize: z.number().int().min(1).max(50).optional(),
   type: z.literal("space.subscribe"),
   spaceId: id,
@@ -819,6 +822,8 @@ export const ShownMessage = z.object({
 
 /** Dialog or thread snapshot: returned instead of a gap when the client cursor is older than the stored stream. */
 export const StreamSnapshot = z.object({
+  historyTag: HistoryTag.optional(),
+  historyUnchanged: z.literal(true).optional(),
   hasOlder: z.boolean().optional(),
   artifacts: z.array(ToolFinished).max(100).optional(),
   type: z.literal("stream.snapshot"),

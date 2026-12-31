@@ -44,7 +44,7 @@ export interface ModelActivityDeps {
   readonly heartbeatEveryMs?: number;
   /** Per streamed model step, without user, model, thread or message identifiers. */
   readonly onFirstText?: (sample: {
-    scope: "space" | "personal"; queueMs: number; setupMs: number; modelMs: number; publishMs: number;
+    scope: "space" | "personal"; gatewayToModelMs?: number; queueMs: number; setupMs: number; modelMs: number; publishMs: number;
   }) => void;
 }
 
@@ -75,6 +75,11 @@ export function createModelActivities(deps: ModelActivityDeps) {
         }
       };
       try {
+        // Start both independent reads now. Local commands must work even if engine discovery fails.
+        const config = !input.engine && input.agentId && deps.engines
+          ? Promise.resolve().then(() => deps.engines!(ctx.cancellationSignal))
+              .then(value => ({ value }), (error: unknown) => ({ error }))
+          : undefined;
         const prefs = ctx.info.workflowExecution && stream && input.agentId === "harness" && input.preferenceTurn && !input.request.responseSchema
           ? await deps.preferences?.(ctx.info.workflowExecution.workflowId, input)
           : undefined;
@@ -83,13 +88,15 @@ export function createModelActivities(deps: ModelActivityDeps) {
           return { text: prefs.reply, finishReason: "stop", toolCalls: [], usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 } };
         }
         let engine = input.engine;
-        if (!engine && input.agentId && deps.engines) {
-          const config = await deps.engines(ctx.cancellationSignal);
+        if (config && input.agentId) {
+          const resolved = await config;
+          if ("error" in resolved) throw resolved.error;
           const id = input.agentId;
-          engine = (id === "harness" || id === "page-builder" ? config.overrides[id] : undefined) ?? config.defaultEngine;
+          engine = (id === "harness" || id === "page-builder" ? resolved.value.overrides[id] : undefined) ?? resolved.value.defaultEngine;
         }
         let first = true;
         let modelStart = entered;
+        let gatewayToModelMs: number | undefined;
         const hooks = {
           signal: ctx.cancellationSignal,
           onProgress: beat,
@@ -106,6 +113,7 @@ export function createModelActivities(deps: ModelActivityDeps) {
                     await deps.sink!.flush?.(stream.key, stream.responseId);
                     deps.onFirstText?.({
                       scope: stream.meta?.spaceId ? "space" : "personal", queueMs,
+                      ...(gatewayToModelMs !== undefined ? { gatewayToModelMs } : {}),
                       setupMs: Math.round(modelStart - entered), modelMs: Math.round(arrived - modelStart),
                       publishMs: Math.round(performance.now() - arrived),
                     });
@@ -137,6 +145,8 @@ export function createModelActivities(deps: ModelActivityDeps) {
             usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 }, ...(engine ? {engine} : {}) };
         }
         modelStart = performance.now();
+        if (input.preferenceTurn?.first && ctx.info.attempt === 1)
+          gatewayToModelMs = Math.max(0, Date.now() - input.preferenceTurn.at);
         const output = engine === "deepseek"
           ? await (await import("./deepseek-harness.js")).deepseekStep(deps.port, request, hooks)
           : await deps.port.call(request, hooks);

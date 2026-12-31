@@ -699,7 +699,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
     objects: spaceObjects,
     ...(contextStore ? { contextStore } : {}),
   });
-  const contextRetrievalActivity = createContextRetrievalActivity(space, permissions);
+  const contextRetrievalActivity = createContextRetrievalActivity(space);
 
   const history = createHistoryWriter(threadState, {
     cursor: (key) => stream.lastCursor(key),
