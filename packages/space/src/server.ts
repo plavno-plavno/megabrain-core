@@ -1,3 +1,4 @@
+import { registerFileSharing } from "./file-sharing.js";
 import { externalChatCall, externalChatEnabled, mergeExternalChat } from "./external-chat.js";
 import { FILE_NAV_BYTES, navigateFile } from "./file-navigation.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -413,6 +414,7 @@ export function buildSpaceServer(opts: SpaceServerOptions): SpaceServerInstance 
   const technical = (req: FastifyRequest): void => {
     if (!opts.technicalTokens.includes(bearer(req))) throw new HttpError(401, "unauthorized", "technical account token required");
   };
+  registerFileSharing(app, opts, technical);
   const caller = async (req: FastifyRequest): Promise<Caller> => {
     let claims;
     try {
