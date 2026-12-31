@@ -1,42 +1,11 @@
 /** Agent loop types (spec `agent-workflow`; design, decisions 2, 4, 7, 8). Data only: workflow code is deterministic. */
 import type { HarnessEngine } from "@megabrain/contracts/cortex";
-import type { AgentEvent, MessageMeta, Revision, ApprovalPolicy, CitationRef, ContextSearchHit, QuotaExceededDetail, QuotaTokenBudget, StreamEventDraft } from "@megabrain/contracts";
+import type { AgentEvent, MessageMeta, Revision, ApprovalPolicy, CitationRef, ContextSearchHit, QuotaExceededDetail, RunKind, RunSetup, RunTool, StreamEventDraft } from "@megabrain/contracts";
 
-export type RunKind = "harness" | "farm";
-export type RiskClassName = "read" | "write" | "external" | "irreversible";
-
-export interface ModelRefData {
-  readonly provider: string;
-  readonly id: string;
-  readonly reasoning?: "none" | "low" | "medium" | "high";
-}
-
-/** Tool available to the run: intersection of spec and token, with effective approval policy. */
-export interface RunTool {
-  readonly key: string;
-  readonly description: string;
-  readonly inputSchema: Record<string, unknown>;
-  /** Combined policy from spec and token (`combineApproval`). */
-  readonly approval: ApprovalPolicy;
-  readonly risk: RiskClassName;
-  readonly source: "registry" | "mcp" | "system" | "local";
-}
-
-export interface RunLimitsData {
-  readonly maxSteps: number;
-  readonly maxTokens: number;
-  readonly timeoutMs: number;
-}
-
-/** Everything the loop needs to run: output of `prepareRun`. Capability token is excluded (design, decision 8). */
-export interface RunSetup {
-  readonly agent: { readonly id: string; readonly version: number };
-  readonly model: ModelRefData;
-  readonly system: string;
-  readonly tools: readonly RunTool[];
-  readonly limits: RunLimitsData;
-  readonly quota?: QuotaTokenBudget;
-}
+export type { RunKind, RunSetup, RunTool };
+export type RiskClassName = RunTool["risk"];
+export type ModelRefData = RunSetup["model"];
+export type RunLimitsData = RunSetup["limits"];
 
 export interface ToolCallData {
   readonly id: string;

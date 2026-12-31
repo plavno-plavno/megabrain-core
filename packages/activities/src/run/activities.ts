@@ -1,5 +1,7 @@
 import { taskGuidance } from "../model/task-planning.js";
-import type { SYSTEM_TOOLS, QuotaTokenBudget } from "@megabrain/contracts";
+import type {
+  SYSTEM_TOOLS, QuotaTokenBudget, PrepareRunInput, TurnToolsInput, RunKind, RunTool as RunToolData, RunSetup as RunSetupData,
+} from "@megabrain/contracts";
 import type { ReportUsageRequest, ReportUsageResponse } from "@megabrain/contracts/cortex";
 import { combineApproval, DOC_TOOL_KEYS, PAGE_CREATE_TOOL_KEY, PLATFORM_CONTEXT_TOOL_KEYS, specTools, type AgentSpec, type LocalToolName } from "@megabrain/contracts";
 import { durationToMs } from "@megabrain/contracts";
@@ -90,28 +92,8 @@ export interface CheckQuotaResult {
   readonly quota?: QuotaTokenBudget;
 }
 
-type RunKind = "harness" | "farm";
-
-/** Run tool — same shape as `RunTool` in the workflow. */
-export interface RunToolData {
-  readonly key: string;
-  readonly description: string;
-  readonly inputSchema: Record<string, unknown>;
-  readonly approval: "never" | "once" | "always" | "auto" | "steered";
-  readonly risk: "read" | "write" | "external" | "irreversible";
-  readonly source: "registry" | "mcp" | "system" | "local";
-}
-
+export type { RunToolData, RunSetupData };
 export { QUOTA_EXCEEDED_ERROR_TYPE } from "../tools/execute.js";
-
-export interface RunSetupData {
-  readonly agent: { readonly id: string; readonly version: number };
-  readonly model: AgentSpec["model"];
-  readonly system: string;
-  readonly tools: readonly RunToolData[];
-  readonly limits: { readonly maxSteps: number; readonly maxTokens: number; readonly timeoutMs: number };
-  readonly quota?: QuotaTokenBudget;
-}
 
 /** Tool definitions for MCP connections (from the server's `listTools`, cached). */
 export type McpCatalog = (connectionId: string) => Promise<Record<string, ToolDescriptor>>;
@@ -190,7 +172,7 @@ export function createRunActivities(deps: RunActivityDeps) {
   }
 
   return {
-    async prepareRun(input: { runId: string; kind: RunKind; tenant: string; userId: string; agentId: string; version: number; spaceId?: string; upgrade?: boolean; refresh?: boolean }): Promise<RunSetupData> {
+    async prepareRun(input: PrepareRunInput): Promise<RunSetupData> {
       let grant;
       try {
         grant = input.upgrade
@@ -247,56 +229,25 @@ export function createRunActivities(deps: RunActivityDeps) {
         if (!descriptor) continue;
         tools.push({ key: t.key, ...descriptor, approval: combineApproval(t.approval, granted.approval), risk: granted.risk, source: t.source });
       }
-      // Platform auto-attached `page.create@1` (from capability token on client-facing runs) is exposed even if omitted from AgentSpec.tools.
-      const autoPageCreate = grant.tool(PAGE_CREATE_TOOL_KEY);
-      if (autoPageCreate && !tools.some((t) => t.key === PAGE_CREATE_TOOL_KEY)) {
-        const desc = BUILTIN_DESCRIPTORS["page.create"];
-        if (desc) {
-          tools.push({
-            key: PAGE_CREATE_TOOL_KEY,
-            ...desc,
-            approval: autoPageCreate.approval,
-            risk: autoPageCreate.risk,
-            source: "registry",
-          });
+      // Keep spec order and its combined approval policy when a platform grant overlaps.
+      const attached = new Set(tools.map((t) => t.key));
+      const attachGranted = (keys: readonly string[]): boolean => {
+        let available = false;
+        for (const key of keys) {
+          const granted = grant.tool(key);
+          if (!granted) continue;
+          available = true;
+          if (attached.has(key)) continue;
+          const descriptor = BUILTIN_DESCRIPTORS[key.split("@")[0]!];
+          if (!descriptor) continue;
+          tools.push({ key, ...descriptor, approval: granted.approval, risk: granted.risk, source: "registry" });
+          attached.add(key);
         }
-      }
-      // Platform auto-attached Word (.docx) tools (`doc.create@1`, `doc.read@1`, `doc.edit@1`) from capability token.
-      let hasDocTools = false;
-      for (const docKey of DOC_TOOL_KEYS) {
-        const granted = grant.tool(docKey);
-        if (!granted) continue;
-        hasDocTools = true;
-        if (tools.some((t) => t.key === docKey)) continue;
-        const desc = BUILTIN_DESCRIPTORS[docKey.split("@")[0] as string];
-        if (desc) {
-          tools.push({
-            key: docKey,
-            ...desc,
-            approval: granted.approval,
-            risk: granted.risk,
-            source: "registry",
-          });
-        }
-      }
-      // Platform auto-attached Space context tools (`context.search@1`, `context.read@1`, `context.list@1`) from capability token.
-      let hasContextTools = false;
-      for (const ctxKey of PLATFORM_CONTEXT_TOOL_KEYS) {
-        const granted = grant.tool(ctxKey);
-        if (!granted) continue;
-        hasContextTools = true;
-        if (tools.some((t) => t.key === ctxKey)) continue;
-        const desc = BUILTIN_DESCRIPTORS[ctxKey.split("@")[0] as string];
-        if (desc) {
-          tools.push({
-            key: ctxKey,
-            ...desc,
-            approval: granted.approval,
-            risk: granted.risk,
-            source: "registry",
-          });
-        }
-      }
+        return available;
+      };
+      const autoPageCreate = attachGranted([PAGE_CREATE_TOOL_KEY]);
+      const hasDocTools = attachGranted(DOC_TOOL_KEYS);
+      const hasContextTools = attachGranted(PLATFORM_CONTEXT_TOOL_KEYS);
       tools.push(...(await systemTools(input.kind, spec, inSpace)));
       let system = ctx.system;
       if (tools.some((t) => t.key === "create_task")) {
@@ -377,7 +328,7 @@ export function createRunActivities(deps: RunActivityDeps) {
     },
 
     /** Local device tools of the current replica and current system tools (strictly no fs.* in Space). */
-    async turnTools(input: { runId: string; kind: RunKind; tenant: string; userId: string; deviceId?: string; spaceId?: string }): Promise<RunToolData[]> {
+    async turnTools(input: TurnToolsInput): Promise<RunToolData[]> {
       if (input.kind !== "harness" || input.spaceId) return [];
       const out: RunToolData[] = [];
       if (deps.imageAnalyze) {

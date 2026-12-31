@@ -10,7 +10,32 @@ const outDir = fileURLToPath(new URL("../test-histories/agentWorkflow/", import.
 await mkdir(outDir, { recursive: true });
 
 // Record a new branch independently so the pre-change histories remain regression fixtures.
-if (process.argv.includes("--turn-control")) {
+if (process.argv.includes("--space-turn")) {
+  const workflowId = "record-space-turn-v1";
+  const env = await createAgentTestEnv({
+    tools: [tool("context.search@1")],
+    onRetrieveContext: async () => ({ hits: [], degraded: false, containsSharedContext: false }),
+    model: (_, n) => n === 0
+      ? callTools([{ id: "lookup", tool: "context.search@1", input: { query: "stock" } }])
+      : reply("Done"),
+    executeTool: () => ({ ok: true, output: { hits: [] } }),
+  });
+  try {
+    const handle = await env.env.client.workflow.start("agentWorkflow", {
+      taskQueue: env.taskQueue, workflowId, args: [runInput({
+        runId: workflowId, agentId: "harness", kind: "farm", task: "Check stock",
+        spaceId: "spc_demo", threadId: "demo", streamKey: "thread/acme/spc_demo/demo",
+      })],
+    });
+    const result = await handle.result();
+    if (result.status !== "completed" || result.text !== "Done" || env.toolCalls.length !== 1) {
+      throw new Error("Unexpected space turn result");
+    }
+    await writeFile(`${outDir}${workflowId}.json`, historyToJSON(await handle.fetchHistory()) + "\n");
+  } finally {
+    await env.teardown();
+  }
+} else if (process.argv.includes("--turn-control")) {
   const workflowId = "record-turn-control-v1";
   const env = await createAgentTestEnv({
     tools: [tool("mcp:erp/create_order", { risk: "irreversible" })],

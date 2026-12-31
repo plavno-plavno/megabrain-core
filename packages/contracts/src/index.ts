@@ -5,6 +5,7 @@ export * from "./protocol.js";
 export * from "./device-tools.js";
 export * from "./approval.js";
 export * from "./agent-spec.js";
+export type { PrepareRunInput, RunKind, RunSetup, RunTool, TurnToolsInput } from "./agent-run.js";
 export * from "./agent-events.js";
 export * from "./space.js";
 export * from "./tool-classes.js";

@@ -200,3 +200,22 @@ describe("run activities: checkQuota, 30s singleflight caches, and parallel MCP 
     expect(second.tools.find((t) => t.key === "mcp:crm/deals")?.description).toBe("Recovered mcp:crm");
   });
 });
+
+it.each(["harness", "farm"] as const)("platform grants preserve stricter spec approval and order in %s", async (kind) => {
+  const grant = makeGrant();
+  const keys = ["doc.edit@1", "context.search@1", "page.create@1"];
+  const spec = { ...MULTI_MCP_SPEC, tools: keys.map(key => ({ ref: "registry:" + key, approval: "always" as const })) };
+  const acts = createRunActivities({
+    permissions: { get: async () => grant } as never,
+    specs: { get: async () => spec } as never,
+    blobs: { getText: async () => "Instructions" } as never,
+    presence: { get: async () => undefined } as never,
+    cortex: {} as never,
+  });
+  const setup = await acts.prepareRun({
+    kind, tenant: "acme", userId: "user:42", runId: "r", agentId: spec.id, version: spec.version,
+    ...(kind === "farm" ? { spaceId: "s" } : {}),
+  });
+  expect(setup.tools.slice(0, keys.length).map(t => t.key)).toEqual(keys);
+  expect(setup.tools.filter(t => keys.includes(t.key)).map(t => t.approval)).toEqual(["always", "always", "always"]);
+});

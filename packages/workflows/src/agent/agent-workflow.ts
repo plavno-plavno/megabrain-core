@@ -22,12 +22,12 @@ import {
   workflowInfo,
   type ActivityOptions,
 } from "@temporalio/workflow";
-import {atlas,atlasEmoji,atlasPrompt,changeReaction, messageAction, quote, modelHistory, version, branch } from "../interactions.js";
+import {atlas,atlasEmoji,atlasPrompt,changeReaction, messageAction, quote, version, branch } from "../interactions.js";
 import { defineSearchAttributeKey, SearchAttributeType } from "@temporalio/common";
-import type { AgentEvent, ContextSearchHit, QuotaExceededDetail, QuotaTokenBudget, StreamEventDraft } from "@megabrain/contracts";
+import type { AgentEvent, PrepareRunInput, TurnToolsInput, ContextSearchHit, QuotaExceededDetail, QuotaTokenBudget, StreamEventDraft } from "@megabrain/contracts";
 import type { ReportUsageRequest, ReportUsageResponse } from "@megabrain/contracts/cortex";
-import { agentEventId, computeWeightedTokenUnits, conversationTitle, routeTool, splitAttachments, toShownMessages, withAttachments } from "@megabrain/contracts";
-import { buildCitationsFromAnswer, formatAmbientSnippetsBlock, mergeContextHits, withTransientContext } from "./context-citations.js";
+import { agentEventId, computeWeightedTokenUnits, conversationTitle, routeTool, toShownMessages, withAttachments } from "@megabrain/contracts";
+import { buildCitationsFromAnswer, mergeContextHits } from "./context-citations.js";
 import { teamMemberSignal } from "../space/space-thread-workflow.js";
 import { assignmentsFor, collectTeam, planSchema, teamInstructions } from "../space/team.js";
 import { QUEUE_ACTIVITY_OPTIONS, toolActivity, toolTaskQueue } from "./dispatch.js";
@@ -48,7 +48,8 @@ import {
 import { onceSessionExpired, planApproval } from "./policy.js";
 import { artifactTool, callKey, decideStep, deliveryFailure, missingReceipt, priorCalls, singleAttempt, stalled } from "./turn-control.js";
 import { confirmWebCall } from "./web-policy.js";
-import { WINDOW_CHARS, workingContext } from "./working-context.js";
+import { conversationEvents, runScope } from "./run-scope.js";
+import { applyAmbientContext, contextQuery, latestQuery, projectMessages, turnCatalogue } from "./turn-preparation.js";
 import type {
   AgentRunInput,
   ArchivedConversation,
@@ -72,11 +73,11 @@ import type {
 
 /** Activities on the `system` service queue required by the loop. */
 export interface RunActivities {
-  prepareRun(input: { runId: string; kind: "harness" | "farm"; tenant: string; userId: string; agentId: string; version: number; spaceId?: string; upgrade?: boolean; refresh?: boolean }): Promise<RunSetup>;
+  prepareRun(input: PrepareRunInput): Promise<RunSetup>;
   /** Lightweight pre-turn quota refresh without S3 instructions / `mcp.listTools` (`preturn-lightweight-quota-v1`). */
   checkQuota(input: { runId: string }): Promise<{ quota?: QuotaTokenBudget }>;
   reportRunUsage(input: { runId: string } & ReportUsageRequest): Promise<ReportUsageResponse | null>;
-  turnTools(input: { runId: string; kind: "harness" | "farm"; tenant: string; userId: string; deviceId?: string; spaceId?: string }): Promise<RunTool[]>;
+  turnTools(input: TurnToolsInput): Promise<RunTool[]>;
   publishStream(input: StreamPublish): Promise<void>;
   storeTranscript(input: { runId: string; messages: readonly ChatMessageData[] }): Promise<string>;
   loadTranscript(input: { ref: string }): Promise<ChatMessageData[]>;
@@ -205,6 +206,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   const decisions = new Map<string, "approved" | "rejected">();
   const decisionUsers = new Map<string, string>();
   const agentVersion = c?.agentVersion ?? input.agentVersion;
+  const scope = runScope(input, agentVersion);
   /** Version to which cortex denied an upgrade: do not retry until a new publish (otherwise Continue-As-New runs on every turn). */
   const versionRefused = c?.versionRefused;
   // Current conversation and archive of previous ones (spec `harness`, "Multiple user conversations").
@@ -377,15 +379,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   // --- Setup: spec, context, permissions (token already acquired before workflow start) ---
   let setup: RunSetup;
   try {
-    setup = await run.prepareRun({
-      runId: input.runId,
-      kind: input.kind,
-      tenant: input.tenant,
-      userId: input.userId,
-      agentId: input.agentId,
-      version: agentVersion,
-      ...(input.spaceId ? { spaceId: input.spaceId } : {}),
-    });
+    setup = await run.prepareRun(scope.setup);
   } catch (e) {
     const qe = extractQuotaExceeded(e);
     if (qe && !isHarness && patched(TOKEN_QUOTAS_PATCH)) {
@@ -422,9 +416,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   let eventSeq = 0;
   let agentEvents: AgentEvent[] = [];
   const modelRef = () => ({ provider: setup.model.provider, id: setup.model.id });
-  const spaceAuthor = input.spaceId
-    ? { kind: "agent" as const, id: input.agentId, name: input.agentTitle ?? input.agentId, agentVersion }
-    : undefined;
+  const spaceAuthor = scope.streamMeta?.author;
   type EventBody<T> = T extends unknown ? Omit<T, "schema" | "id" | "time" | "tenant" | "user" | "agent" | "runId"> : never;
   type Body = EventBody<Exclude<AgentEvent, { watchId: string }>>;
   const emitFor = (e: Body, conversationId: string): void => {
@@ -447,19 +439,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
   const emit = (event: Body) => emitFor(event, conversationId);
   const sendEvents = async (events: StreamEventDraft[], personalMeta?: PersonalPublishMeta): Promise<void> => {
     if (!streamKey || (events.length === 0 && agentEvents.length === 0 && !personalMeta)) return;
-    const decorated: StreamEventDraft[] = input.spaceId
-      ? events.map((ev) =>
-          ev.type === "notification" || ev.type === "conversation.switched" || ev.type === "thread.message"
-            ? ev
-            : ({
-                spaceId: input.spaceId,
-                ...(input.threadId ? { threadId: input.threadId } : {}),
-                runId: input.runId,
-                ...(spaceAuthor ? { author: spaceAuthor } : {}),
-                ...ev,
-              } as StreamEventDraft),
-        )
-      : events;
+    const decorated = scope.events(events);
     // A thread only needs progress. The activity routes the private approval separately.
     if (input.spaceId && !isSilentDelegated && events.some(e=>e.type==="approval.request" || e.type==="approval.resolved")
       && patched("private-approval-progress-v1")) {
@@ -614,7 +594,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     const first = queue[0];
     if (input.spaceId && first && !messages.length && !turn && !cancelled && !permissionsDirty &&
         (!team || team.candidates.length) && patched("space-start-context-v1")) {
-      const query = splitAttachments(withAttachments(first.text, first.attachments)).text.trim();
+      const query = contextQuery(withAttachments(first.text, first.attachments));
       const [, result] = await Promise.all([status, query ? retrieve(query, 1) : null]);
       // A revocation during the read requires a fresh grant and fresh retrieval.
       if (!permissionsDirty && !cancelled) initialContext = { query, result };
@@ -810,9 +790,9 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
     const ownedApprovals = new Set(turn.calls.flatMap(c => c.approvalRequestId ? [c.approvalRequestId] : []));
     const emit = (event: Body) => emitFor(event, conversationId);
     const personalMetaFor = (items?: readonly PersonalSearchMessageMeta[]) => metadata(conversationId,messages,conversationUpdatedMs,items);
-    const publish = (events: StreamEventDraft[], meta?: PersonalPublishMeta) => sendEvents(
-      independent ? events.map(e => e.type === "approval.request" || e.type === "approval.resolved" ? e :
-        {...e, originConversationId:conversationId}) : events, meta);
+    const streamMeta = scope.streamMeta ?? (independent ? { originConversationId: conversationId } : undefined);
+    const publish = (events: StreamEventDraft[], meta?: PersonalPublishMeta) =>
+      sendEvents(independent ? conversationEvents(events, conversationId) : events, meta);
     const emitTurnCompleted = (t: TurnState): void => {
       const usage = ownUsage;
       const start = t.usageStart ?? ZERO;
@@ -838,16 +818,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
           quotaState = checked.quota;
           quotaBlocked = false;
         } else {
-          setup = await run.prepareRun({
-            runId: input.runId,
-            kind: input.kind,
-            tenant: input.tenant,
-            userId: input.userId,
-            agentId: input.agentId,
-            version: agentVersion,
-            ...(input.spaceId ? { spaceId: input.spaceId } : {}),
-            refresh: true,
-          });
+          setup = await run.prepareRun({ ...scope.setup, refresh: true });
           quotaState = setup.quota;
           quotaBlocked = false;
         }
@@ -1015,116 +986,36 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       const guarded = patched("agent-turn-control-v1");
       let reviewed = false;
       let teamReport: Awaited<ReturnType<typeof collectTeam>> | undefined;
-      let turnTools: RunTool[];
-      let tools: Map<string, RunTool>;
-
-      if (patched(PRETURN_PARALLEL_PATCH)) {
-        const shouldRetrieve =
-          t.steps === 0 &&
-          t.ambientSnippets === undefined &&
-          !isSilentDelegated &&
-          patched(CONTEXT_AMBIENT_PATCH) &&
-          (setup.tools.some((x) => x.key === "context.search@1") || Boolean(input.spaceId));
-        const lastUser = shouldRetrieve ? [...messages].reverse().find((m) => m.role === "user") : undefined;
-        const rawQuery = lastUser && lastUser.role === "user" ? splitAttachments(lastUser.content).text.trim() : "";
-
-        const turnToolsPromise: Promise<RunTool[]> = isHarness
-          ? run.turnTools({
-              runId: input.runId,
-              kind: input.kind,
-              tenant: input.tenant,
-              userId: input.userId,
-              ...(currentDevice ? { deviceId: currentDevice } : {}),
-              ...(input.spaceId ? { spaceId: input.spaceId } : {}),
-            })
-          : Promise.resolve([]);
-
-        const userIndexPromise: Promise<void> = pendingUserIndexMeta
+      // The original schedule resolved device tools before checking the ambient-context patch.
+      // Preserve that order for replay. New histories overlap all independent activities.
+      const parallel = patched(PRETURN_PARALLEL_PATCH);
+      const loadTools = () => run.turnTools(scope.turnTools(currentDevice));
+      let extra = !parallel && isHarness ? await loadTools() : [];
+      const canSearch = (tool: RunTool) => tool.key === "context.search@1";
+      const shouldRetrieve = t.steps === 0 && t.ambientSnippets === undefined && !isSilentDelegated &&
+        patched(CONTEXT_AMBIENT_PATCH) && (setup.tools.some(canSearch) || extra.some(canSearch) || Boolean(input.spaceId));
+      const query = shouldRetrieve ? latestQuery(messages) : "";
+      const fetchContext = () => retrieve(query, t.responseSeq, isHarness && !input.spaceId ? conversationId : undefined);
+      let retrieved: Awaited<ReturnType<typeof retrieve>> = null;
+      if (parallel) {
+        const deviceTools = isHarness ? loadTools() : Promise.resolve([]);
+        const userIndex = pendingUserIndexMeta
           ? publish([], pendingUserIndexMeta).catch((e) => {
               if (isCancellation(e)) throw e;
             })
           : Promise.resolve();
-
         const prefetched = initialContext;
         initialContext = undefined;
-        const retrievePromise = shouldRetrieve && rawQuery
-          ? prefetched && t.responseSeq === 1 && prefetched.query === rawQuery
-            ? Promise.resolve(prefetched.result)
-            : retrieve(rawQuery, t.responseSeq, input.kind === "harness" && !input.spaceId ? conversationId : undefined)
-          : Promise.resolve(null);
-
-        const [resolvedTurnTools, , retrieved] = await Promise.all([turnToolsPromise, userIndexPromise, retrievePromise]);
-        turnTools = resolvedTurnTools;
-        tools = new Map<string, RunTool>([...setup.tools, ...turnTools].map((x) => [x.key, x]));
-
-        if (shouldRetrieve) {
-          if (retrieved && retrieved.hits.length > 0) {
-            t.contextHits = retrieved.hits;
-            t.ambientSnippets = formatAmbientSnippetsBlock(retrieved.hits);
-            if (retrieved.containsSharedContext || retrieved.hits.some((h) => h.sensitivity === "confidential")) {
-              t.untrustedContextRead = true;
-            }
-          } else {
-            t.ambientSnippets = "";
-          }
-        }
-      } else {
-        turnTools = isHarness
-          ? await run.turnTools({
-              runId: input.runId,
-              kind: input.kind,
-              tenant: input.tenant,
-              userId: input.userId,
-              ...(currentDevice ? { deviceId: currentDevice } : {}),
-              ...(input.spaceId ? { spaceId: input.spaceId } : {}),
-            })
-          : [];
-        tools = new Map<string, RunTool>([...setup.tools, ...turnTools].map((x) => [x.key, x]));
-
-        // Cache-safe ambient retrieval (`space-context-stage-1`): runs once per turn under `context-ambient-v1`,
-        // injects transient `<context_snippets untrusted="true">` into current user-turn WITHOUT mutating `systemPrompt` or persisted `messages`.
-        if (
-          t.steps === 0 &&
-          t.ambientSnippets === undefined &&
-          !isSilentDelegated &&
-          patched(CONTEXT_AMBIENT_PATCH) &&
-          (tools.has("context.search@1") || Boolean(input.spaceId))
-        ) {
-          const lastUser = [...messages].reverse().find((m) => m.role === "user");
-          const rawQuery = lastUser && lastUser.role === "user" ? splitAttachments(lastUser.content).text.trim() : "";
-          if (rawQuery) {
-            try {
-              const retrieved = await contextRetrieval.retrieveContext({
-                runId: input.runId,
-                query: rawQuery.slice(0, 1000),
-                ...(input.threadId ? { threadId: input.threadId } : {}),
-                ...(input.kind === "harness" && !input.spaceId ? { conversationId } : {}),
-                turnSeq: t.responseSeq,
-                limit: 6,
-              });
-              if (retrieved.hits.length > 0) {
-                t.contextHits = retrieved.hits;
-                t.ambientSnippets = formatAmbientSnippetsBlock(retrieved.hits);
-                if (retrieved.containsSharedContext || retrieved.hits.some((h) => h.sensitivity === "confidential")) {
-                  t.untrustedContextRead = true;
-                }
-              } else {
-                t.ambientSnippets = "";
-              }
-            } catch (e) {
-              if (isCancellation(e)) throw e;
-              t.ambientSnippets = "";
-            }
-          } else {
-            t.ambientSnippets = "";
-          }
-        }
+        const context = query && prefetched && t.responseSeq === 1 && prefetched.query === query
+          ? prefetched.result
+          : query ? fetchContext() : null;
+        [extra, , retrieved] = await Promise.all([deviceTools, userIndex, context]);
+      } else if (query) {
+        retrieved = await fetchContext();
       }
+      if (shouldRetrieve) applyAmbientContext(t, retrieved);
+      const { tools, modelTools } = turnCatalogue(setup.tools, extra, input.verificationOnly);
 
-      if (input.verificationOnly) {
-        tools = new Map([...tools].filter(([, tool]) => tool.risk === "read" && !singleAttempt(tool) &&
-          !artifactTool(routeTool(tool.key)?.name) && tool.key !== "run_agent" && tool.key !== "create_watch" && tool.key !== "cancel_watch"));
-      }
       for (;;) {
         // Unfinished calls from the previous step (including after Continue-As-New) — finish them first.
         if (t.calls.length > 0) {
@@ -1156,14 +1047,8 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         const turnId = messages[t.responseSeq - 1]?.messageId;
         const responseId =
           t.recoveringResponseId ?? (turnId ? workflowId.slice(0, 140) + "#" + turnId + "-" + t.steps : `${workflowId}#${t.responseSeq}.${t.steps}`);
-        const visible = isHarness ? modelHistory(messages) : messages;
-        const contextual = t.ambientSnippets ? withTransientContext(visible, t.ambientSnippets) : visible;
-        const continuation: ChatMessageData[] = t.recoveryHint
-          ? [...(t.partialText ? [{ role: "assistant" as const, content: t.partialText }] : []), { role: "user", content: t.recoveryHint }]
-          : [];
-        const projection = guarded ? workingContext(contextual, t.responseSeq - 1, WINDOW_CHARS - JSON.stringify(continuation).length) : contextual;
-        if (!projection) return { kind: "limit", status: "limit_exceeded", message: "The active request is too large. Split it or attach the source as a file." };
-        const modelMessages = continuation.length ? [...projection, ...continuation] : projection;
+        const modelMessages = projectMessages(messages, t, isHarness, guarded);
+        if (!modelMessages) return { kind: "limit", status: "limit_exceeded", message: "The active request is too large. Split it or attach the source as a file." };
         const reviewing = reviewTool && team ? "\nAvailable specialists: " + JSON.stringify(team.candidates) +
           (replan ? "\nSome results are missing. Plan up to two read-only checks for gaps, or return empty assignments if no safe check is useful."
             : "\nIf the evidence conflicts or is incomplete, use verify_team_findings once before summarizing.") : "";
@@ -1179,28 +1064,9 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
               system: setup.system + (input.agentId==="harness" ? atlasPrompt : "") + UNTRUSTED_NOTE + (team ? teamInstructions(team, planning || replan) + reviewing : ""),
               ...(team && (planning || replan) ? { responseSchema: planSchema(team, replan ? 2 : undefined) } : {}),
               messages: modelMessages,
-              tools: t.partialText ? [] : team ? (reviewTool && !replan ? [reviewTool] : []) :
-                [...tools.values()].map((x) => ({ key: x.key, description: x.description, inputSchema: x.inputSchema })),
+              tools: t.partialText ? [] : team ? (reviewTool && !replan ? [reviewTool] : []) : modelTools,
             },
-            ...(streamStep
-              ? {
-                  stream: {
-                    key: streamStep,
-                    responseId,
-                    ...(independent ? {meta:{originConversationId:conversationId}} : {}),
-                    ...(input.spaceId
-                      ? {
-                          meta: {
-                            spaceId: input.spaceId,
-                            ...(input.threadId ? { threadId: input.threadId } : {}),
-                            runId: input.runId,
-                            ...(spaceAuthor ? { author: spaceAuthor } : {}),
-                          },
-                        }
-                      : {}),
-                  },
-                }
-              : {}),
+            ...(streamStep ? { stream: { key: streamStep, responseId, ...(streamMeta ? { meta: streamMeta } : {}) } } : {}),
           });
         } catch (e) {
           if (isCancellation(e)) throw e;
@@ -1920,16 +1786,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
       current = await run.currentAgentVersion({ agentId: input.agentId });
       const switchTo = isHarness && patched(VERSION_SWITCH_PATCH) ? current !== null && current !== agentVersion && current !== versionRefused : current !== null && current > agentVersion;
       if (switchTo && current !== null) {
-        await run.prepareRun({
-          runId: input.runId,
-          kind: input.kind,
-          tenant: input.tenant,
-          userId: input.userId,
-          agentId: input.agentId,
-          version: current,
-          ...(input.spaceId ? { spaceId: input.spaceId } : {}),
-          upgrade: true,
-        });
+        await run.prepareRun({ ...scope.setup, version: current, upgrade: true });
         nextVersion = current;
         nextRefused = undefined;
       }
