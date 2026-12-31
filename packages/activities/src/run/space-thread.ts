@@ -26,6 +26,7 @@ export interface SpaceThreadActivityDeps {
 export function createSpaceThreadActivities(deps: SpaceThreadActivityDeps) {
   return {
     async dispatchSpaceAgentRun(input: {
+      preferenceTurn?: { at: number; id: string; text: string };
       tenant: string;
       spaceId: string;
       threadId: string;
@@ -162,6 +163,8 @@ export function createSpaceThreadActivities(deps: SpaceThreadActivityDeps) {
               spaceId: input.spaceId,
               threadId: input.threadId,
               task: input.prompt,
+              ...(input.preferenceTurn && !input.teamParentRunId && !input.autoTeam && !input.parallel && input.agentId === "harness"
+                ? { preferenceTurn: input.preferenceTurn } : {}),
               ...(spaceTeam ? { spaceTeam } : {}),
               ...(input.teamParentRunId || input.parallel ? { teamBatch: input.teamParentRunId ?? input.clientMessageId } : {}),
               ...(input.teamParentRunId ? { teamParentRunId: input.teamParentRunId } : {}),

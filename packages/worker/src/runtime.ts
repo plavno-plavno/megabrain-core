@@ -1,3 +1,4 @@
+import { createResponsePreferences } from "./response-preferences.js";
 import { workspaceApi } from "./workspace-api.js";
 import { workspaceThreads } from "./workspace-threads.js";
 import { externalChatCall, externalChatEnabled } from "@megabrain/space";
@@ -770,6 +771,7 @@ export async function createRuntime(cfg: RuntimeConfig, o: RuntimeOverrides = {}
       act("system", systemActivities),
       act("llm", { ...createModelActivities({
         port: modelPort, engines: (signal) => runtimeCaches.getHarnessEngines(signal), sink: streamDeltaSink(stream),
+        ...(threadState instanceof PostgresThreadStateStore ? { preferences: createResponsePreferences(threadState.pool, permissions, cortex) } : {}),
         onFirstText: (timing) => console.info("model.first_text", JSON.stringify(timing)),
       }), ...tools, evaluateWatchCondition: watchActivities.evaluateWatchCondition, ...threadSummaryLlmActivities, ...participation }),
       act("mcp", tools),

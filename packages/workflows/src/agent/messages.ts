@@ -3,7 +3,7 @@ import type { CitationRef, ShownMessage } from "@megabrain/contracts";
 import type { ApprovalScope, ChatMessageData, PendingApproval, RunStatus, UsageData } from "./types.js";
 
 /** User utterance to harness (spec `client-gateway`, "Route only to own harness"). */
-export const userMessageSignal = defineSignal<[{ clientMessageId: string; text: string; attachments?: string[]; deviceId?: string }]>("userMessage");
+export const userMessageSignal = defineSignal<[{ interactiveAt?: number; clientMessageId: string; text: string; attachments?: string[]; deviceId?: string }]>("userMessage");
 
 export interface ApprovalDecisionInput {
   readonly requestId: string;

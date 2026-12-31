@@ -90,6 +90,7 @@ export interface ModelActivities {
   callModel(input: {
     agentId?: string;
     engine?: TurnState["engine"];
+    preferenceTurn?: NonNullable<TurnState["preferenceTurn"]> & { first: boolean };
     request: { model: RunSetup["model"]; system?: string; messages: readonly ChatMessageData[]; tools: readonly { key: string; description: string; inputSchema: Record<string, unknown> }[]; responseSchema?: Record<string, unknown> };
     stream?: {
       key: string;
@@ -682,6 +683,13 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
           content: withAttachments(next.text, next.attachments),
         }) - 1;
       turn = { steps: 0, tokens: 0, activeMs: 0, responseSeq: messages.length, localRead: false, calls: [], usageStart: usage };
+      if (isHarness && !input.spaceId && next.interactiveAt) {
+        turn.preferenceTurn = { at: next.interactiveAt, id: next.clientMessageId,
+          text: !next.attachments?.length && !next.meta?.replyTo && next.text.length <= 600 ? next.text : "" };
+      } else if (!isHarness && input.spaceId && !input.delegated && !input.teamBatch && !team &&
+                 next.clientMessageId === "task" && input.preferenceTurn) {
+        turn.preferenceTurn = input.preferenceTurn;
+      }
       currentDevice = next.deviceId;
       if (isHarness && patched(SEARCH_INDEX_PATCH)) {
         const ts = new Date(conversationUpdatedMs).toISOString();
@@ -1164,6 +1172,7 @@ export async function agentWorkflow(input: AgentRunInput): Promise<AgentRunResul
         let resp: ModelResponseData & { object?: unknown };
         try {
           resp = await model.callModel({
+            ...(streamStep && t.preferenceTurn ? { preferenceTurn: { ...t.preferenceTurn, first: t.steps === 0 } } : {}),
             ...(patched("harness-engine-v1") ? { agentId: isHarness ? "harness" : input.agentId, engine: t.engine } : {}),
             request: {
               model: setup.model,

@@ -360,6 +360,7 @@ describe("collaborative-spaces: SpaceThreadWorkflow", () => {
         userId: "user:2",
         userName: "user:2",
         text: "привет",
+        interactiveAt: 123,
         mentions: ["agent:harness"],
       });
       await waitUntil(async () => (await handle.query(threadSnapshotQuery)).activeRuns.length === 1);
@@ -385,6 +386,8 @@ describe("collaborative-spaces: SpaceThreadWorkflow", () => {
       });
       await waitUntil(async () => testEnv.dispatchCalls.length === 2);
 
+      expect(testEnv.dispatchCalls[0]?.preferenceTurn).toEqual({ at: 123, id: "m1", text: "привет" });
+      expect(testEnv.dispatchCalls[1]?.preferenceTurn).toBeUndefined();
       const secondDispatch = testEnv.dispatchCalls[1] as { prompt: string; taskTitle?: string };
       expect(secondDispatch.taskTitle).toBe("@sales-report покажи выручку");
       expect(secondDispatch.prompt).toContain("[Иван Сотрудник]: привет");

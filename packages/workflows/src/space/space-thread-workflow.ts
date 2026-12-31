@@ -36,6 +36,7 @@ import type { StreamPublish } from "../agent/types.js";
 import type { SummarizeThreadInput, ThreadSummaryMessagePayload } from "../context/summarize-thread-workflow.js";
 
 export interface ThreadMessageInput {
+  readonly interactiveAt?: number;
   readonly replyTo?: Quote;
   readonly clientMessageId: string;
   readonly userId: string;
@@ -100,6 +101,7 @@ export interface SpaceThreadResult {
 
 export interface SpaceThreadActivities {
   dispatchSpaceAgentRun(input: {
+    preferenceTurn?: { at: number; id: string; text: string };
     tenant: string;
     spaceId: string;
     threadId: string;
@@ -673,6 +675,9 @@ export async function spaceThreadWorkflow(input: SpaceThreadInput): Promise<Spac
             spaceId: input.spaceId,
             threadId: input.threadId,
             threadWorkflowId: workflowId,
+            ...(msg.interactiveAt && agentId === "harness" && !autoTeam && agents.length === 1
+              ? { preferenceTurn: { at: msg.interactiveAt, id: msg.clientMessageId,
+                  text: !msg.replyTo && !msg.attachments?.length && msg.text.length <= 600 ? msg.text : "" } } : {}),
             userId: msg.userId,
             agentId,
             prompt,

@@ -78,3 +78,24 @@ describe("orchestrator voice", () => {
     expect(call.mock.calls[1]![0].system).toContain("Личный диалог");
   });
 });
+
+it("handles settings locally and confines model guidance to interactive Atlas turns", async () => {
+  const env = new MockActivityEnvironment({workflowExecution: {workflowId: stream.key, runId:"run"}});
+  const preferences = vi.fn().mockResolvedValueOnce({reply:"Запомнил"}).mockResolvedValue({guidance:"private-style"});
+  const fake = new FakeLanguageModel([{ text:["OK"] }]);
+  const delta = vi.fn(async () => {}), flush = vi.fn(async () => {});
+  const { callModel } = createModelActivities({port:new AiSdkModelPort(() => fake), preferences, sink:{delta,flush,reset:vi.fn()}});
+  const input = {request, stream, agentId:"harness", preferenceTurn:{id:"a", at:1, text:"запомни, кратко", first:true}};
+  const local = await env.run(callModel, input);
+  expect(local.text).toBe("Запомнил");
+  expect(delta).toHaveBeenCalledOnce();
+  expect(flush).toHaveBeenCalledOnce();
+  expect(fake.calls).toHaveLength(0);
+  await env.run(callModel, {...input, preferenceTurn:{...input.preferenceTurn,text:"пример"}});
+  await env.run(callModel, {...input, preferenceTurn:undefined});
+  await env.run(callModel, {...input, agentId:"specialist"});
+  expect(preferences).toHaveBeenCalledTimes(2);
+  expect(preferences.mock.calls[0]?.[0]).toBe(stream.key);
+  expect(fake.calls.map(c => JSON.stringify(c.prompt).includes("private-style"))).toEqual([true,false,false]);
+  expect(request.system).not.toContain("private-style");
+});

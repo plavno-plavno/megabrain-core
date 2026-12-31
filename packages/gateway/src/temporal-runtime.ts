@@ -60,7 +60,7 @@ export class TemporalRuntime implements RuntimePort {
     msg: { clientMessageId: string; text: string; attachments?: string[]; deviceId?: string },
   ): Promise<boolean> {
     try {
-      await this.client.workflow.getHandle(harnessWorkflowId(tenant, userId)).signal(userMessageSignal, msg);
+      await this.client.workflow.getHandle(harnessWorkflowId(tenant, userId)).signal(userMessageSignal, { ...msg, interactiveAt: Date.now() });
       return true;
     } catch (e) {
       if (e instanceof WorkflowNotFoundError) return false;
@@ -70,7 +70,7 @@ export class TemporalRuntime implements RuntimePort {
 
   async sendSpaceMessage(tenant: string, spaceId: string, threadId: string, msg: ThreadMessageInput): Promise<boolean> {
     try {
-      await this.client.workflow.getHandle(spaceThreadWorkflowId(tenant, spaceId, threadId)).signal(threadMessageSignal, msg);
+      await this.client.workflow.getHandle(spaceThreadWorkflowId(tenant, spaceId, threadId)).signal(threadMessageSignal, { ...msg, interactiveAt: Date.now() });
       return true;
     } catch (e) {
       if (e instanceof WorkflowNotFoundError) return false;

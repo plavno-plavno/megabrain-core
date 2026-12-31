@@ -412,3 +412,28 @@ it("schedules Space context and running status together after setup, retrieving 
     expect(JSON.stringify(t.modelCalls[0]?.request.messages)).toContain("context_snippets");
   } finally { await t.teardown(); }
 }, 45000);
+
+it("marks only live private turns and never interprets attachment text as settings", async () => {
+  const t = await createAgentTestEnv({model: () => reply("OK")});
+  try {
+    await t.run(async () => {
+      const id = "harness/acme/user:42";
+      const h = await t.env.client.workflow.start("agentWorkflow", {
+        workflowId: id, taskQueue: t.taskQueue,
+        args:[runInput({runId:id,kind:"harness",agentId:"harness",task:undefined})],
+      });
+      const text = "Запомни, отвечай кратко";
+      await h.signal(userMessageSignal, {clientMessageId:"old",text});
+      await until(() => t.modelCalls.length === 1);
+      await h.signal(userMessageSignal, {clientMessageId:"direct",text,interactiveAt:123});
+      await until(() => t.modelCalls.length === 2);
+      await h.signal(userMessageSignal, {clientMessageId:"file",text,interactiveAt:124,attachments:["file"]});
+      await until(() => t.modelCalls.length === 3);
+      expect(t.modelCalls.map(call => call.preferenceTurn)).toEqual([
+        undefined,{at:123,id:"direct",text,first:true},{at:124,id:"file",text:"",first:true},
+      ]);
+      await h.signal(cancelSignal,{reason:"done"});
+      await h.result();
+    });
+  } finally { await t.teardown(); }
+},60_000);

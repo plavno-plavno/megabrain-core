@@ -107,6 +107,7 @@ export interface CallState {
 
 /** Unfinished turn — carried over if Continue-As-New occurred while awaiting approval. */
 export interface TurnState {
+  preferenceTurn?: PreferenceTurn;
   isolated?: boolean;
   /** Recovery hints never become user utterances in the durable transcript. */
   continuations?: number;
@@ -140,7 +141,14 @@ export interface TurnState {
   usageStart?: UsageData;
 }
 
+/** Only the gateway marks direct user input. Never infer commands from model history or tool output. */
+export interface PreferenceTurn {
+  readonly at: number;
+  readonly id: string;
+  readonly text: string;
+}
 export interface QueuedMessage {
+  readonly interactiveAt?: number;
   readonly meta?: MessageMeta;
   readonly siblings?: string[];
   readonly clientMessageId: string;
@@ -185,6 +193,7 @@ export interface ArchivedConversation {
 }
 
 export interface AgentRunInput {
+  readonly preferenceTurn?: PreferenceTurn;
   readonly runId: string;
   readonly kind: RunKind;
   readonly tenant: string;
