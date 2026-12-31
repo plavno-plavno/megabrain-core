@@ -65,34 +65,35 @@ export class WsMessageDispatcher {
   readonly maxReadConcurrency: number;
 
   constructor(
-    private readonly onMessage: (raw: string) => Promise<void>,
+    private readonly onMessage: (raw: string, received: number) => Promise<void>,
     maxReadConcurrency = 4,
   ) {
     this.maxReadConcurrency = Math.max(1, Math.trunc(maxReadConcurrency));
   }
 
   dispatch(raw: string): Promise<void> {
+    const received = performance.now();
     if (classifyWsMessageLane(raw) === "read") {
-      return this.enqueueRead(raw);
+      return this.enqueueRead(raw, received);
     }
-    const run = this.orderedChain.then(() => this.safeRun(raw));
+    const run = this.orderedChain.then(() => this.safeRun(raw, received));
     this.orderedChain = run;
     return run;
   }
 
-  private async safeRun(raw: string): Promise<void> {
+  private async safeRun(raw: string, received: number): Promise<void> {
     try {
-      await this.onMessage(raw);
+      await this.onMessage(raw, received);
     } catch {
       // `ClientConnection.onMessage` translates handler errors into protocol error frames; never stall the lane.
     }
   }
 
-  private enqueueRead(raw: string): Promise<void> {
+  private enqueueRead(raw: string, received: number): Promise<void> {
     return new Promise<void>((resolve) => {
       const start = () => {
         this.activeReads += 1;
-        void this.safeRun(raw).finally(() => {
+        void this.safeRun(raw, received).finally(() => {
           this.activeReads -= 1;
           const next = this.readQueue.shift();
           if (next) next();
@@ -172,7 +173,7 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
       );
       connections.add(conn);
       // Split frames into a strict FIFO ordered lane and a bounded-parallel read-only lane.
-      const dispatcher = new WsMessageDispatcher((raw) => conn.onMessage(raw), opts.readLaneConcurrency ?? 4);
+      const dispatcher = new WsMessageDispatcher((raw, received) => conn.onMessage(raw, received), opts.readLaneConcurrency ?? 4);
       ws.on("message", (data) => {
         void dispatcher.dispatch(data.toString());
       });

@@ -1,3 +1,4 @@
+import { latency } from "./space-latency.js";
 import { readThreadPage } from "./thread-history.js";
 import { randomUUID } from "node:crypto";
 import { CortexRefusedError } from "@megabrain/auth";
@@ -77,6 +78,7 @@ export const CLOSE_REVOKED = 4403;
 export class ClientConnection {
   readonly id = randomUUID();
   private deviceId: string | undefined;
+  private readonly sentAt = new Map<string, number>();
   private readonly subscriptions = new Map<string, () => void>();
   private readonly spaceRefs = new Map<string, Set<string>>();
   private readonly activitySubs = new Map<string, () => void>();
@@ -116,7 +118,7 @@ export class ClientConnection {
   }
 
   /** Raw client message. */
-  async onMessage(raw: string): Promise<void> {
+  async onMessage(raw: string, received = performance.now()): Promise<void> {
     if (this.closed) return;
     const parsed = parseClientMessage(raw);
     if (!parsed.ok) {
@@ -124,7 +126,9 @@ export class ClientConnection {
       return;
     }
     try {
-      await this.handle(parsed.message);
+      if (parsed.message.type === "user.message") latency.record("send.queue", received);
+      await this.handle(parsed.message, received);
+      if (parsed.message.type === "threads.list") latency.record("space.list", received);
     } catch (e) {
       if (e instanceof CortexRefusedError && e.code === "quota_exceeded") {
         this.error("quota_exceeded", e.message, parsed.message.type, e.quota);
@@ -134,7 +138,7 @@ export class ClientConnection {
     }
   }
 
-  private async handle(m: ClientMessage): Promise<void> {
+  private async handle(m: ClientMessage, received: number): Promise<void> {
     switch (m.type) {
       case "client.hello":
         return this.onHello(m);
@@ -146,6 +150,11 @@ export class ClientConnection {
           }
           const member = await this.requireSpaceMember(m.spaceId, m.type, true);
           if (!member) return;
+          const stream = spaceThreadWorkflowId(this.tenant, m.spaceId, m.threadId);
+          if (this.subscriptions.has(stream)) {
+            if (this.sentAt.size >= 128) this.sentAt.delete(this.sentAt.keys().next().value!);
+            this.sentAt.set(JSON.stringify([stream, m.clientMessageId]), received);
+          }
           const ok = await this.deps.runtime.sendSpaceMessage(this.tenant, m.spaceId, m.threadId, {
             clientMessageId: m.clientMessageId,
             userId: this.userId,
@@ -154,7 +163,11 @@ export class ClientConnection {
             ...(m.attachments?.length ? { attachments: m.attachments } : {}),
             ...(m.mentions?.length ? { mentions: m.mentions } : {}),
           });
-          if (!ok) this.error("not_found", "space thread not found", m.type);
+          if (ok) latency.record("space.signal", received);
+          else {
+            this.sentAt.delete(JSON.stringify([stream, m.clientMessageId]));
+            this.error("not_found", "space thread not found", m.type);
+          }
           return;
         }
         // Recipient is strictly the harness from the verified token; values from the message body are ignored.
@@ -164,7 +177,8 @@ export class ClientConnection {
           ...(m.attachments?.length ? { attachments: m.attachments } : {}),
           ...(this.deviceId ? { deviceId: this.deviceId } : {}),
         });
-        if (!ok) this.error("unavailable", "personal agent is not provisioned yet", m.type);
+        if (ok) latency.record("personal.signal", received);
+        else this.error("unavailable", "personal agent is not provisioned yet", m.type);
         return;
       }
       case "approval.decision":
@@ -185,7 +199,7 @@ export class ClientConnection {
       case "stream.resume":
         return this.onResume(m.cursor, m.approvalInbox === true);
       case "space.subscribe":
-        return this.onSpaceSubscribe(m);
+        return this.onSpaceSubscribe(m, received);
       case "space.unsubscribe":
         return this.onSpaceUnsubscribe(m);
       case "threads.list":
@@ -257,7 +271,9 @@ export class ClientConnection {
       this.error("unavailable", "shared spaces are not configured", ref);
       return undefined;
     }
+    const started = performance.now();
     const member = await access.getMember(this.tenant, spaceId, this.userId);
+    latency.record("space.access", started);
     if (!member) {
       this.error("forbidden", "not a member of this space", ref);
       return undefined;
@@ -269,7 +285,7 @@ export class ClientConnection {
     return member;
   }
 
-  private async onSpaceSubscribe(m: Extract<ClientMessage, { type: "space.subscribe" }>): Promise<void> {
+  private async onSpaceSubscribe(m: Extract<ClientMessage, { type: "space.subscribe" }>, received: number): Promise<void> {
     const member = await this.requireSpaceMember(m.spaceId, m.type);
     if (!member) return;
     const streamKey = spaceThreadWorkflowId(this.tenant, m.spaceId, m.threadId);
@@ -294,6 +310,14 @@ export class ClientConnection {
         this.socket.send(safe);
         return;
       }
+      if (this.sentAt.size && e.type === "thread.message" && e.author.id === this.userId) {
+        const key = JSON.stringify([streamKey, e.messageId]);
+        const started = this.sentAt.get(key);
+        if (started !== undefined) {
+          this.sentAt.delete(key);
+          latency.record("space.echo", started);
+        }
+      }
       const ids = e.type === "thread.message" && !e.addressedAgentIds ? recipients.get(e.messageId) : undefined;
       this.socket.send(ids && e.type === "thread.message" ? { ...e, addressedAgentIds: ids } : e);
     };
@@ -316,7 +340,7 @@ export class ClientConnection {
       });
       sub = live;
       const current = () => !this.closed && this.subscriptions.get(streamKey) === live.unsubscribe;
-      void this.sendThreadSnapshot(m, streamKey, cursor, current).then(() => {
+      void this.sendThreadSnapshot(m, streamKey, cursor, current, received).then(() => {
         if (!current()) return;
         const queue = pending;
         pending = undefined;
@@ -328,7 +352,7 @@ export class ClientConnection {
       });
     } else if (sub.stale) {
       const last = await this.deps.hub.lastCursor(streamKey);
-      await this.sendThreadSnapshot(m, streamKey, last ?? "0-0", () => !this.closed);
+      await this.sendThreadSnapshot(m, streamKey, last ?? "0-0", () => !this.closed, received);
       sub = await this.deps.hub.subscribe(streamKey, last, send);
       if (sub.stale) return;
     }
@@ -365,9 +389,10 @@ export class ClientConnection {
   }
 
   private async sendThreadSnapshot(
-    m: Extract<ClientMessage, { type: "space.subscribe" }>, streamKey: string, cursor: string, current: () => boolean,
+    m: Extract<ClientMessage, { type: "space.subscribe" }>, streamKey: string, cursor: string, current: () => boolean, received: number,
   ): Promise<void> {
     const window = m.pageSize ? { limit: m.pageSize } : undefined;
+    const pageStarted = performance.now();
     const [snap, meta] = await Promise.all([
       this.spaceThreadSnapshotWhenReady(m.spaceId, m.threadId, window, cursor),
       this.deps.threadState?.getThreadReadMeta({
@@ -375,6 +400,7 @@ export class ClientConnection {
       }).catch(() => undefined),
     ]);
     if (!current()) return;
+    latency.record("space.page", pageStarted);
     if (snap && !snap.ready && m.pageSize) throw new Error("thread not ready");
     if (m.pageSize && (!snap || snap.archived)) {
       await this.onSpaceUnsubscribe({ type: "space.unsubscribe", spaceId: m.spaceId, threadId: m.threadId });
@@ -389,7 +415,9 @@ export class ClientConnection {
       }).catch(() => undefined);
     }
     const runs = (snap?.activeRuns ?? []).slice(-500);
+    const cardsStarted = performance.now();
     const artifacts = m.pageSize ? await this.threadArtifacts(streamKey, messages, runs.map((r) => r.runId)) : [];
+    if (m.pageSize) latency.record("space.artifacts", cardsStarted);
     // Access may have changed while the cursor was being captured, before
     // revokeSpace could see the subscription in spaceRefs.
     if (m.pageSize && current() && !(await this.requireSpaceMember(m.spaceId, m.type))) {
@@ -397,6 +425,7 @@ export class ClientConnection {
       return;
     }
     if (!current()) return;
+    latency.record("space.history", received);
     this.socket.send({
       type: "stream.snapshot", cursor, spaceId: m.spaceId, threadId: m.threadId, messages,
       ...(m.pageSize ? { hasOlder: !!snap?.hasOlder, artifacts } : {}),
